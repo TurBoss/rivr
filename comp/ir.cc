@@ -100,12 +100,6 @@ void irCopyRegion(IRFunc* f, const Vec<Block*>& body, const Vec<Block*>& cb, Vec
   }
 }
 
-template <class T>
-static inline void trimVec(Vec<T>& v, u32 maxBytes = 65536) {
-  if ((size_t)v.cap * sizeof(T) > maxBytes)
-    v.reset();
-}
-
 static constexpr char opNames[] =
     "const\0"
     "arg\0"
@@ -445,12 +439,25 @@ bool addressEscapes(Inst* x, Vec<Inst*>* uses, const IRModule* m) {
     for (Inst* u : v->users) {
       switch (u->op) {
       case Op::DbgValue:
+      case Op::Prefetch:
       case Op::Eq:
       case Op::Ne:
       case Op::LtS:
       case Op::LeS:
       case Op::LtU:
       case Op::LeU:
+        break;
+      case Op::MemCopy:
+        if ((u->vol || u->args[2] == v) && escape(u)) {
+          clearHt();
+          return true;
+        }
+        break;
+      case Op::MemSet:
+        if ((u->vol || u->args[0] != v || u->args[1] == v || u->args[2] == v) && escape(u)) {
+          clearHt();
+          return true;
+        }
         break;
       // volatile accesses: memory others (devices) may access as well
       case Op::Load:

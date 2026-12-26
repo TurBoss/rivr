@@ -1445,7 +1445,7 @@ void Opt::slotEscapeAnalysis() {
         if (Block* x = f->padOf(b))
           reach(x);
       }
-      trimScratchVec(work);
+      trimVec(work);
     } else if (cands.n > 1) {
       // bit-parallel forward reachability over all escaping slots at once: a
       // block reaches what its predecessors do, in reverse postorder (then the
@@ -1494,8 +1494,8 @@ void Opt::slotEscapeAnalysis() {
             join(x, b);
         }
       }
-      trimScratchVec(ord);
-      trimScratchVec(inOrd);
+      trimVec(ord);
+      trimVec(inOrd);
     }
     // A noncapturing call can still read and write its arguments in this block.
     for (LocalUse u : local) {
@@ -1503,8 +1503,8 @@ void Opt::slotEscapeAnalysis() {
       if (bit >= 0)
         slotReachBits[u.block * slotReachW + ((u32)bit >> 6)] |= 1ull << (bit & 63);
     }
-    trimScratchVec(cands);
-    trimScratchVec(local);
+    trimVec(cands);
+    trimVec(local);
   }
   trimNestedVec(esc, 64, 1024);
   escEpoch = memEpoch;
@@ -3256,22 +3256,25 @@ RIVR_NOINLINE Inst* Opt::insertAt(Block* b, u32 at, Op op, u8 ty, const Loc& loc
 RIVR_NOINLINE void Opt::inlineMemCalls() {
   if (M.level < 2)
     return;
+  ensureBlkMem();
+  if (!(fnMemFlags & BM_CALL))
+    return;
   bool mis = (M.features & FT_MISALIGNED) != 0;
   u32 maxChunk = mis ? M.wordBits / 8 : 1;
   u32 maxCopy = mis ? 8 * maxChunk : 8;
   u32 maxSet = mis && !M.size ? 16 * maxChunk : maxCopy;
   u32 maxMove = mis ? 4 * maxChunk : 8;
-  ::Sym sMemcpy = strtab.intern("memcpy");
-  ::Sym sMemset = strtab.intern("memset");
-  ::Sym sMemmove = strtab.intern("memmove");
-  ::Sym sMemcmp = strtab.intern("memcmp");
-  ::Sym sStrlen = strtab.intern("strlen");
-  ::Sym sStrcpy = strtab.intern("strcpy");
-  ::Sym sStpcpy = strtab.intern("stpcpy");
-  ::Sym sStrncpy = strtab.intern("strncpy");
-  ::Sym sStrcmp = strtab.intern("strcmp");
-  ::Sym sStrncmp = strtab.intern("strncmp");
-  ::Sym sStrchr = strtab.intern("strchr");
+  static const ::Sym sMemcpy = strtab.intern("memcpy");
+  static const ::Sym sMemset = strtab.intern("memset");
+  static const ::Sym sMemmove = strtab.intern("memmove");
+  static const ::Sym sMemcmp = strtab.intern("memcmp");
+  static const ::Sym sStrlen = strtab.intern("strlen");
+  static const ::Sym sStrcpy = strtab.intern("strcpy");
+  static const ::Sym sStpcpy = strtab.intern("stpcpy");
+  static const ::Sym sStrncpy = strtab.intern("strncpy");
+  static const ::Sym sStrcmp = strtab.intern("strcmp");
+  static const ::Sym sStrncmp = strtab.intern("strncmp");
+  static const ::Sym sStrchr = strtab.intern("strchr");
 
   auto roString = [&](Inst* p, const u8*& data, u64& len) -> bool {
     i64 off = 0;
@@ -3325,7 +3328,10 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
     return true;
   };
 
-  for (Block* b : f->blocks) {
+  for (u32 bi = 0; bi < f->blocks.n; bi++) {
+    if (!(blkMem[bi].flags & BM_CALL))
+      continue;
+    Block* b = f->blocks[bi];
     for (u32 j = 0; j < b->insts.n; j++) {
       Inst* i = b->insts[j];
       if (i->dead || i->op != Op::Call || (u32)i->imm >= M.funcs.n)
@@ -3370,13 +3376,8 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
         c->imm = canonW(val, M.wordBits);
         return c;
       };
-      auto emitCopy = [&](Inst* dst, Inst* src, u64 n) {
-        // Load all chunks before storing so memmove is overlap-safe.
-        Inst* vals[16];
-        u32 sz[16];
-        u64 offs[16];
-        u32 nc = 0;
-        for (u64 off = 0; off < n && nc < countof(vals);) {
+      auto forChunk = [&](u64 n, auto&& fn) {
+        for (u64 off = 0; off < n;) {
           u32 c = maxChunk;
           while (c > n - off)
             c >>= 1;
@@ -3385,6 +3386,19 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
             c *= 2;
             off = n - c;
           }
+          fn(off, c);
+          off += c;
+        }
+      };
+      auto emitCopy = [&](Inst* dst, Inst* src, u64 n) {
+        // Load all chunks before storing so memmove is overlap-safe.
+        Inst* vals[16];
+        u32 sz[16];
+        u64 offs[16];
+        u32 nc = 0;
+        forChunk(n, [&](u64 off, u32 c) {
+          if (nc >= countof(vals))
+            return;
           Inst* ld = ins(Op::Load, IT_W, ptrAt(src, off));
           ld->size = (u8)c;
           ld->aux = 1;
@@ -3393,8 +3407,7 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
           sz[nc] = c;
           offs[nc] = off;
           nc++;
-          off += c;
-        }
+        });
         for (u32 k = 0; k < nc; k++) {
           Inst* st = ins(Op::Store, IT_VOID, ptrAt(dst, offs[k]), vals[k]);
           st->size = (u8)sz[k];
@@ -3403,10 +3416,7 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
         }
       };
       auto emitData = [&](Inst* dst, const u8* src, u64 copyN, u64 totalN) {
-        for (u64 off = 0; off < totalN;) {
-          u32 c = maxChunk;
-          while (c > totalN - off)
-            c >>= 1;
+        forChunk(totalN, [&](u64 off, u32 c) {
           u64 v = 0;
           for (u32 k = 0; k < c; k++) {
             u64 idx = off + (M.bigEndian ? k : c - 1 - k);
@@ -3417,31 +3427,30 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
           st->size = (u8)c;
           st->aux = 1;
           st->tc = TC_ANY;
-          off += c;
-        }
+        });
       };
-      auto emitSet = [&](Inst* dst, u8 byte, u64 n) {
-        u64 pat = (u64)byte * 0x0101010101010101ull;
-        for (u64 off = 0; off < n;) {
-          u32 c = maxChunk;
-          while (c > n - off)
-            c >>= 1;
-          Inst* v = emitConst((i64)(pat & lowMask(c * 8)));
+      auto emitSet = [&](Inst* dst, Inst* src, u64 n) {
+        bool cst = isC(src);
+        u64 cpat = cst ? (u64)(u8)src->imm * 0x0101010101010101ull : 0;
+        Inst* vpat = nullptr;
+        if (!cst && maxChunk > 1 && n >= 2) {
+          Inst* b8 = ins(Op::And, IT_W, src, emitConst(0xff));
+          i64 mul = M.wordBits == 64 ? (i64)0x0101010101010101ull : (i64)0x01010101u;
+          vpat = ins(Op::Mul, IT_W, b8, emitConst(mul));
+        }
+        forChunk(n, [&](u64 off, u32 c) {
+          Inst* v = cst ? emitConst((i64)(cpat & lowMask(c * 8))) : (vpat ? vpat : src);
           Inst* st = ins(Op::Store, IT_VOID, ptrAt(dst, off), v);
           st->size = (u8)c;
           st->aux = 1;
           st->tc = TC_ANY;
-          off += c;
-        }
+        });
       };
       auto emitCmpEq = [&](Inst* a, Inst* bPtr, u64 n) -> Inst* {
         Inst* diff = nullptr;
         Inst *la0 = nullptr, *lb0 = nullptr;
         u32 nc = 0;
-        for (u64 off = 0; off < n;) {
-          u32 c = maxChunk;
-          while (c > n - off)
-            c >>= 1;
+        forChunk(n, [&](u64 off, u32 c) {
           Inst* la = ins(Op::Load, IT_W, ptrAt(a, off));
           la->size = (u8)c;
           la->aux = 1;
@@ -3460,8 +3469,7 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
             diff = insertAt(b, at++, Op::Or, IT_W, i->loc, diff, x);
           }
           nc++;
-          off += c;
-        }
+        });
         return nc == 1 ? insertAt(b, at++, Op::Ne, IT_W, i->loc, la0, lb0)
                        : ins(Op::Ne, IT_W, diff, emitConst(0));
       };
@@ -3602,10 +3610,11 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
         replace(i, res);
         continue;
       }
-      if ((isCopy && n > maxCopy) || (isMove && n > maxMove) || (isSet && (n > maxSet || !isC(src))))
+      bool okVarSet = n == 1 || (n >= 4 && (!mis || (M.features & FT_MUL)));
+      if ((isCopy && n > maxCopy) || (isMove && n > maxMove) || (isSet && (n > maxSet || (!isC(src) && !okVarSet))))
         continue;
       if (isSet)
-        emitSet(dst, (u8)src->imm, n);
+        emitSet(dst, src, n);
       else
         emitCopy(dst, src, n);
       j = at;

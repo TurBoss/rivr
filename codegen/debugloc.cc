@@ -85,8 +85,8 @@ struct Flow {
         return true;
     return false;
   }
-  bool clobbered(u32 r) {
-    if (T.ri.hasAny(f.callPreserved, r))
+  bool clobbered(const RegSet& kept, u32 r) {
+    if (T.ri.hasAny(kept, r))
       return false;
     return T.ri.hasAny(T.ri.callerSaved, r) || T.ri.hasAny(T.ri.vecClobbered, r);
   }
@@ -144,11 +144,12 @@ struct Flow {
     u32 cd = NOREG, cs = NOREG;
     if (!beforeInst && (m.pred || !T.isCopy(m, cd, cs)))
       cd = cs = NOREG;
+    RegSet kept = clob ? (f.callKnown ? callPreservedOf(f, m, T.ri.directCall) : f.callPreserved) : RegSet{};
     bool changed = false;
     for (u32 k = 0; k < l.pieces(); k++) {
       if (!l.reg(k))
         continue;
-      auto gone = [&](u32 r) { return beforeInst ? clobbered(r) : defined(r); };
+      auto gone = [&](u32 r) { return beforeInst ? clobbered(kept, r) : !(clob && T.ri.hasAny(kept, r)) && defined(r); };
       if (l.alt[k] != NOREG && gone(l.alt[k]))
         l.alt[k] = NOREG;
       if (gone(l.r[k])) {

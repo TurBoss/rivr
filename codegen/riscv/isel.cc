@@ -206,7 +206,8 @@ struct Sel : ISel {
     lafOp = P_LAF;
     tlsOp = P_TLS;
     findLoops();
-    if (f.nextId) {
+    hasVec = rvv() && f.nextId && hasVecOps();
+    if (hasVec) {
       vmacMul.resize(f.nextId);
       vmulFused.resize(f.nextId);
       vwidenMul.resize(f.nextId);
@@ -400,6 +401,7 @@ struct Sel : ISel {
     }
   }
 
+  bool hasVec = false;
   Vec<Inst*> vmacMul;
   Vec<u8> vmulFused, vwidenMul, vwidenAdd, vloadNarrow, vnarrowNot;
   Vec<u32> slpLanes;  // an SLP vector's lane count (0: none, a loop's vl)
@@ -2798,7 +2800,7 @@ RIVR_NOINLINE void elimRedundantVsetvli(MFunc& mf, bool preAlloc) {
 void RISCV::isel(IRModule& m, IRFunc& f, MFunc& mf) {
   Sel s(m, f, mf, ext, this);
   // the largest register groups the function's simultaneous live vector values fit in
-  u32 need = s.rvv() ? vecMaxLive(f, s) : 0;
+  u32 need = s.hasVec ? vecMaxLive(f, s) : 0;
   if (need) {
     static const u32 groups[] = {31, 15, 7, 3};
     u32 l = countof(groups) - 1;

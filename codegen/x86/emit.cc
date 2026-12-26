@@ -835,6 +835,16 @@ bool X86::foldSpill(const MFunc& f, MInst& m, u32 j, u32 slot) {
     x.aux = m.aux;
     break;
   }
+  case CMOVCC:
+    if (m.nu != 2 || j != 2 || m.r[0] != m.r[1] || m.aux > 1)
+      return false;
+    x.op = CMOVCCM;
+    x.nd = 1;
+    x.nu = 2;
+    x.r[0] = x.r[1] = m.r[0];
+    x.r[2] = RSP;
+    x.aux = (u32)m.imm << 1 | m.aux;
+    break;
   case UCOMI:
     if (j != 1 || m.aux > 1)
       return false;
@@ -1187,17 +1197,22 @@ void X86::optCompare(MFunc& f, const Vec<u64>& in) {
       setsAlways = true;
     }
     static bool hasCc(const MInst& u) { return u.op == JCC || u.op == CMOVCC || u.op == CMOVCCM || u.op == SETCC; }
+    static u8 getCc(const MInst& u) { return u.op == CMOVCCM ? (u8)(u.aux >> 1) : (u8)u.imm; }
     int flagsRW(const MInst& u) override { return T.flagsRW(u); }
     bool swapUse(MInst& u, bool set) override {
-      i32 cc = hasCc(u) ? swappedCc((u8)u.imm) : -1;
-      if (set)
-        u.imm = cc;
+      i32 cc = hasCc(u) ? swappedCc(getCc(u)) : -1;
+      if (set) {
+        if (u.op == CMOVCCM)
+          u.aux = (u32)cc << 1 | (u.aux & 1);
+        else
+          u.imm = cc;
+      }
       return cc >= 0;
     }
     u8 condUse(const MInst& u) override {
       if (!hasCc(u))
         return CU_OTHER;
-      switch (u.imm) {
+      switch (getCc(u)) {
       case CE:
       case CNE:
       case CS:

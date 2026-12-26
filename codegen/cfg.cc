@@ -21,12 +21,6 @@ u32 Target::startFn(const Obj& o, bool optional) const {
 }
 
 template <class T>
-static inline void trimVec(Vec<T>& v, u32 maxBytes = 16384) {
-  if ((size_t)v.cap * sizeof(T) > maxBytes)
-    v.reset();
-}
-
-template <class T>
 static bool same(const Vec<T>& a, const Vec<T>& b) {
   bool eq = a.n == b.n;
   for (u32 k = 0; k < a.n && eq; k++)

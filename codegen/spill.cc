@@ -153,10 +153,25 @@ struct Values {
       }
     }
     InstOpsView ov = instOperandsView(T, f, m, uses, defs);
-    if (ov.clobber)
-      ev.push(Event{at, 0, 0, EV_CLOBBER});
+    RegSet kept = ov.clobber ? (f.callKnown ? callPreservedOf(f, m, T.ri.directCall) : f.callPreserved) : RegSet{};
+    if (ov.clobber) {
+      bool diff = false;
+      for (u32 w = 0; w < countof(kept.w); w++)
+        diff |= kept.w[w] != f.callPreserved.w[w];
+      if (!diff)
+        ev.push(Event{at, 0, 0, EV_CLOBBER});
+      else
+        for (u32 r : regs) {
+          auto lost = [&](u32 q) { return !kept.has(q) && (!T.ri.calleeSaved.has(q) || T.ri.vecClobbered.has(q)); };
+          bool c = lost(r);
+          for (u32 a : T.ri.alias[r])
+            c |= lost(a);
+          if (c)
+            ev.push(Event{at, ix[r], 0, EV_KILL});
+        }
+    }
     for (u32 j = 0; j < ov.dn; j++)
-      if (ov.dp[j] < NPHYS && !(ov.clobber && f.callPreserved.has(ov.dp[j])))
+      if (ov.dp[j] < NPHYS && !(ov.clobber && kept.has(ov.dp[j])))
         kill(ov.dp[j], to);
   }
   void step(const Event& e) {
@@ -333,8 +348,9 @@ struct Spills {
       set(g, x);
     }
     InstOpsView ov = instOperandsView(T, f, m, v.uses, v.defs);
+    RegSet kept = ov.clobber ? (f.callKnown ? callPreservedOf(f, m, T.ri.directCall) : f.callPreserved) : RegSet{};
     for (u32 j = 0; j < ov.dn; j++)
-      if (ov.dp[j] < NPHYS && !m.pred && !(ov.clobber && f.callPreserved.has(ov.dp[j])))
+      if (ov.dp[j] < NPHYS && !m.pred && !(ov.clobber && kept.has(ov.dp[j])))
         write(ns + ov.dp[j]);
     for (u32 j = 0; j < ov.un; j++)
       if (ov.up[j] < NPHYS)

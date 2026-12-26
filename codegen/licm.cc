@@ -95,7 +95,7 @@ struct Licm {
   Vec<u32>& ds;
   Vec<u32>& touched;
   bool clob = false, calls = false, markers = false;
-  RegSet defd;
+  RegSet defd, callKept;
   Vec<VReg>& v;
   Vec<u64>& live;
   Vec<u64>& inLoop;
@@ -111,6 +111,17 @@ struct Licm {
     us.clear();
     ds.clear();
     instOperands(T, f, m, us, ds, clob);
+  }
+  void noteCall(const MInst& m) {
+    if (!clob)
+      return;
+    RegSet kept = f.callKnown ? callPreservedOf(f, m, T.ri.directCall) : f.callPreserved;
+    if (!calls) {
+      calls = true;
+      callKept = kept;
+    } else
+      for (u32 w = 0; w < countof(callKept.w); w++)
+        callKept.w[w] &= kept.w[w];
   }
   RIVR_NOINLINE void liveness() {
     lv = &vregLiveness(f, T);
@@ -203,7 +214,7 @@ struct Licm {
         good &= v[d - VREG0].ok;
       for (u32 u : us)
         if (!isVreg(u))
-          good &= !T.ri.allocatable.has(u) && !defd.has(u) && !(calls && T.ri.callerSaved.has(u) && !f.callPreserved.has(u));
+          good &= !T.ri.allocatable.has(u) && !defd.has(u) && !(calls && T.ri.callerSaved.has(u) && !callKept.has(u));
         else if (v[u - VREG0].nIn)
           good &= v[u - VREG0].ok;
         else if (sc.pathDef.n && sc.pathDef[u - VREG0])
@@ -335,6 +346,7 @@ struct Licm {
     // the loop's definitions and reads, none between those of a chain;
     // candidates in the blocks each iteration runs (dominating the latches)
     defd = RegSet();
+    callKept = RegSet();
     calls = false;
     if (!hasPre) {
       pathDef.assign(nv, 0);
@@ -343,7 +355,7 @@ struct Licm {
           if (is[k].flags & MF_DBG)
             continue;
           ops(is[k]);
-          calls |= clob;
+          noteCall(is[k]);
           for (u32 d : ds)
             if (isVreg(d))
               pathDef[d - VREG0] = 1;
@@ -367,7 +379,7 @@ struct Licm {
         if (is[k].flags & MF_DBG)
           continue;
         ops(is[k]);
-        calls |= clob;
+        noteCall(is[k]);
         bool c = is[k].op != OP_ASM && (every || T.rematCost(is[k]) > 1) && !(is[k].flags & (MF_VOL | MF_HERE)) && !is[k].pred && !clob && ds.n && T.invariant(is[k]);
         if (c && !hasPre) {
           csi.reset();
@@ -456,13 +468,13 @@ struct Licm {
       walk(b, most, &inLoop);
     for (u32 c = 0; c < RC_COUNT; c++)
       for (u32 r : f.order[c].n ? f.order[c] : T.ri.order[c])
-        room[c] += !calls || f.callPreserved.has(r) || !(T.ri.callerSaved.has(r) || (c == RC_VEC && T.ri.vecClobbered.has(r)));
+        room[c] += !calls || callKept.has(r) || !(T.ri.callerSaved.has(r) || (c == RC_VEC && T.ri.vecClobbered.has(r)));
     // and the scratch registers the allocator takes while nothing spills
     for (u32 c = 0; c < RC_COUNT; c++)
       for (u32 k = 0; k < countof(T.ri.scratch[c]) && T.ri.scratch[c][0] != T.ri.scratch[c][1]; k++) {
         u32 r = T.ri.scratch[c][k];
         room[c] += (T.ri.scratchFree[c] >> k & 1) &&
-                   (!calls || f.callPreserved.has(r) || !(T.ri.callerSaved.has(r) || (c == RC_VEC && T.ri.vecClobbered.has(r))));
+                   (!calls || callKept.has(r) || !(T.ri.callerSaved.has(r) || (c == RC_VEC && T.ri.vecClobbered.has(r))));
       }
     // a one-instruction chain equal to a held one merges into it: no register
     Vec<u32> kept;
@@ -659,6 +671,7 @@ struct Licm {
       return;
     bool single = nb == 1 && !f.blocks[0].succs.n;
     defd = RegSet();
+    callKept = RegSet();
     calls = false;
     v.resize(nv);
     for (u32 x = 0; x < nv; x++)
@@ -690,7 +703,7 @@ struct Licm {
         if (is[k].flags & MF_DBG)
           continue;
         ops(is[k]);
-        calls |= clob;
+        noteCall(is[k]);
         bool inv = is[k].op != OP_ASM && !(is[k].flags & (MF_VOL | MF_HERE)) && !is[k].pred && !clob && ds.n == 1 && T.invariant(is[k]);
         for (u32 u : us)
           if (isVreg(u)) {
@@ -790,7 +803,7 @@ struct Licm {
           ops(is[j]);
           for (u32 u : us)
             if (!isVreg(u))
-              good &= !T.ri.allocatable.has(u) && !defd.has(u) && !(calls && T.ri.callerSaved.has(u) && !f.callPreserved.has(u));
+              good &= !T.ri.allocatable.has(u) && !defd.has(u) && !(calls && T.ri.callerSaved.has(u) && !callKept.has(u));
             else if (!self(u))
               good &= once(u - VREG0);
           kx.resize(kx.n + KEY_WORDS);

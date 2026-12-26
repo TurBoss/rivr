@@ -1029,6 +1029,66 @@ static RegSet preservedRegs(Target& T, const MFunc& f, const Vec<RegSet>& known,
   return keep;
 }
 
+static bool regSetAny(const RegSet& s) {
+  for (u32 w = 0; w < countof(s.w); w++)
+    if (s.w[w])
+      return true;
+  return false;
+}
+
+static void trimMFunc(MFunc& mf, Vec<MBlock>& blockPool) {
+  for (u32 k = 0; k < mf.blocks.n; k++) {
+    if (blockPool.n < 128) {
+      MBlock b = std::move(mf.blocks[k]);
+      b.insts.clear();
+      trimVec(b.insts, 32768);
+      b.succs.clear();
+      trimVec(b.succs, 1024);
+      b.weight.clear();
+      trimVec(b.weight, 1024);
+      b.rem = b.isEhPad = false;
+      b.ehPad = -1;
+      b.ehAction = b.savedIn = b.savedOut = 0;
+      blockPool.push(std::move(b));
+    }
+  }
+  mf.blocks.clear();
+  if (mf.blocks.cap > 256)
+    mf.blocks.reset();
+  mf.callKnown = nullptr;
+  mf.an.valid = 0;
+  trimNestedVec(mf.an.loops, 64, 1024);
+  trimNestedVec(mf.an.nest.exits, 64, 1024);
+  const TrimVec vecs[] = {
+      TRIM_VEC(mf.vclass),
+      TRIM_VEC(mf.vsub),
+      TRIM_VEC(mf.slots),
+      TRIM_VEC(mf.frameAt),
+      TRIM_VEC(mf.cfiBody),
+      TRIM_VEC(mf.cfiEntry),
+      TRIM_VEC(mf.savedSets),
+      TRIM_VEC(mf.savedCfi),
+      TRIM_VEC(mf.an.preds.off),
+      TRIM_VEC(mf.an.preds.data),
+      TRIM_VEC(mf.an.doms.idom),
+      TRIM_VEC(mf.an.doms.place),
+      TRIM_VEC(mf.an.doms.rpo),
+      TRIM_VEC(mf.an.doms.in),
+      TRIM_VEC(mf.an.doms.out),
+      TRIM_VEC(mf.an.freqs.depth),
+      TRIM_VEC(mf.an.freqs.freq),
+      TRIM_VEC(mf.an.live.inOff),
+      TRIM_VEC(mf.an.live.in),
+      TRIM_VEC(mf.an.live.outOff),
+      TRIM_VEC(mf.an.live.out),
+      TRIM_VEC(mf.an.nest.in),
+      TRIM_VEC(mf.an.nest.inner),
+      TRIM_VEC(mf.an.nest.parent),
+      TRIM_VEC(mf.an.nest.pre),
+  };
+  trimVecs(vecs, countof(vecs));
+}
+
 RIVR_NOINLINE static void codegenFunc(IRModule& M, Target& T, const CompileOptions& opt, Obj& o, IRFunc* f, const IRStats* stats,
                                       Vec<RegSet>& known) {
   u32 expanded = 0, vectors = 0;
@@ -1042,24 +1102,6 @@ RIVR_NOINLINE static void codegenFunc(IRModule& M, Target& T, const CompileOptio
   splitCriticalEdges(M, f);
   static MFunc mf;
   static Vec<MBlock> blockPool;
-  for (u32 k = 0; k < mf.blocks.n; k++) {
-    if (blockPool.n < 256) {
-      MBlock b = std::move(mf.blocks[k]);
-      if (b.insts.cap > 4096)
-        b.insts.reset();
-      else
-        b.insts.clear();
-      if (b.succs.cap > 256)
-        b.succs.reset();
-      else
-        b.succs.clear();
-      b.weight.clear();
-      b.rem = b.isEhPad = false;
-      b.ehPad = -1;
-      b.ehAction = b.savedIn = b.savedOut = 0;
-      blockPool.push(std::move(b));
-    }
-  }
   mf.blocks.clear();
   for (u32 k = 0; k < f->blocks.n && blockPool.n; k++) {
     mf.blocks.push(std::move(blockPool.back()));
@@ -1078,6 +1120,7 @@ RIVR_NOINLINE static void codegenFunc(IRModule& M, Target& T, const CompileOptio
   mf.callWord = false;
   mf.usedRegs = RegSet{};
   mf.callPreserved = RegSet{};
+  mf.callKnown = nullptr;
   for (u32 c = 0; c < RC_COUNT; c++)
     mf.order[c].clear();
   mf.frameSize = mf.cfaFromSP = 0;
@@ -1127,8 +1170,10 @@ RIVR_NOINLINE static void codegenFunc(IRModule& M, Target& T, const CompileOptio
     printMFunc(T, M, mf, stdout);
   if (opt.optLevel || opt.verifyMir)
     checkDefined(mf, T, f);
-  if (mf.hasCalls && known.n)
+  if (mf.hasCalls && known.n) {
     mf.callPreserved = preservedRegs(T, mf, known, true);
+    mf.callKnown = opt.optLevel >= 2 && regSetAny(T.ri.localRegs) ? &known : nullptr;
+  }
   SpillStats spill;
   u32 slots = regalloc(mf, T, stats ? &spill : nullptr);
   T.afterAlloc(mf);
@@ -1192,6 +1237,7 @@ RIVR_NOINLINE static void codegenFunc(IRModule& M, Target& T, const CompileOptio
       o.funcs[f->index].ehActions.push(a);
   }
   callIslands(T, o, false);
+  trimMFunc(mf, blockPool);
 }
 
 static void checkPureConstFunc(const IRModule& M, IRFunc* f, const Vec<u32>* sccId, u32 sid,
@@ -1514,72 +1560,49 @@ RIVR_NOINLINE static void compileFused(IRModule& M, Target& T, const CompileOpti
   computeMainCalled(M, done);
   Vec<RegSet> known;
   initObj(M, T, opt, o);
-  Vec<u32> fnWork, fnSize, fnRank;
-  fnSize.assign(M.funcs.n, 0);
-  for (IRFunc* g : M.funcs)
-    if (done[g->index])
-      fnSize[g->index] = irSize(g);
+  Vec<u8> liveGlob;
+  Vec<u32> work;
+  reachRoots(M, lib, false, live, liveGlob, work);
+  auto pushWork = [&](u32 fi) { work.push(fi); };
+  while (work.n) {
+    IRFunc* f = M.funcs[work.back()];
+    work.pop();
+    for (Block* b : f->blocks)
+      for (Inst* i : b->insts) {
+        if (i->dead)
+          continue;
+        if ((i->op == Op::Call || i->op == Op::Func) && !live[i->imm] &&
+            !(i->op == Op::Call && inlineHelper(M, (u32)i->imm))) {
+          live[i->imm] = 1;
+          work.push((u32)i->imm);
+        } else if (i->op == Op::Global) {
+          markGlobalLive(M, (u32)i->imm, liveGlob, live, pushWork);
+        }
+      }
+  }
+  Vec<u32> ord;
   bool useCallOrder = opt.optLevel >= 2 || M.hasPgo;
   if (useCallOrder) {
-    Vec<u32> ord;
-    orderFunctions(M, done, ord);
-    fnRank.assign(M.funcs.n, ~0u);
-    for (u32 k = 0; k < ord.n; k++)
-      fnRank[ord[k]] = k;
+    orderFunctions(M, live, ord);
+  } else {
+    for (u32 fi = 0; fi < M.funcs.n; fi++)
+      if (live[fi] && done[fi])
+        ord.push(fi);
   }
-  Vec<u8> liveGlob;
-  reachRoots(M, lib, false, live, liveGlob, fnWork);
-  // At -O2+ / PGO: Pettis-Hansen / C3 call-graph order (hot clusters first, cold last);
-  // otherwise min-heap by IR size (excluding DbgValue so -g cannot change order).
-  auto fnBetter = [&](u32 a, u32 b) {
-    if (useCallOrder && fnRank[a] != fnRank[b])
-      return fnRank[a] < fnRank[b];
-    u32 sa = fnSize[a], sb = fnSize[b];
-    return sa != sb ? sa < sb : a < b;
-  };
-  auto siftDown = [&](u32 i) {
-    u32 v = fnWork[i];
-    for (;;) {
-      u32 c = 2 * i + 1;
-      if (c >= fnWork.n)
-        break;
-      if (c + 1 < fnWork.n && fnBetter(fnWork[c + 1], fnWork[c]))
-        c++;
-      if (!fnBetter(fnWork[c], v))
-        break;
-      fnWork[i] = fnWork[c];
-      i = c;
-    }
-    fnWork[i] = v;
-  };
-  auto heapPush = [&](u32 idx) {
-    u32 i = fnWork.n;
-    fnWork.push(idx);
-    while (i > 0) {
-      u32 p = (i - 1) / 2;
-      if (!fnBetter(idx, fnWork[p]))
-        break;
-      fnWork[i] = fnWork[p];
-      i = p;
-    }
-    fnWork[i] = idx;
-  };
-  for (u32 i = fnWork.n / 2; i-- > 0;)
-    siftDown(i);
-  Vec<u8> bcolor;
-  while (fnWork.n) {
-    u32 idx = fnWork[0];
-    fnWork[0] = fnWork.back();
-    fnWork.pop();
-    if (fnWork.n)
-      siftDown(0);
+  Vec<u8> bcolor, compiled;
+  compiled.assign(M.funcs.n, 0);
+  Vec<u32> extra;
+  auto pushExtra = [&](u32 fi) { extra.push(fi); };
+  auto compileOne = [&](u32 idx) {
+    if (idx >= done.n || !done[idx] || compiled[idx])
+      return;
+    compiled[idx] = 1;
     IRFunc* f = M.funcs[idx];
-    if (!done[idx])
-      continue;
+    u32 before = opt.optStats ? irSize(f) : 0;
     optimize(M, f, opt.optLevel);
     IRStats stats{};
     if (opt.optStats)
-      stats = {fnSize[idx], irSize(f)};
+      stats = {before, irSize(f)};
     if (opt.verifyIr)
       irVerify(M, f, "opt");
     if (opt.optLevel && !f->exported && f->blocks.n && !f->isConst) {
@@ -1602,15 +1625,19 @@ RIVR_NOINLINE static void compileFused(IRModule& M, Target& T, const CompileOpti
         if ((i->op == Op::Call || i->op == Op::Func) && !live[i->imm] &&
             !(i->op == Op::Call && inlineHelper(M, (u32)i->imm))) {
           live[i->imm] = 1;
-          heapPush((u32)i->imm);
+          extra.push((u32)i->imm);
         } else if (i->op == Op::Global) {
-          markGlobalLive(M, (u32)i->imm, liveGlob, live, heapPush);
+          markGlobalLive(M, (u32)i->imm, liveGlob, live, pushExtra);
         }
       }
     if (opt.optLevel)
       updateNoCapture(M, f);
     codegenFunc(M, T, opt, o, f, opt.optStats ? &stats : nullptr, known);
-  }
+  };
+  for (u32 idx : ord)
+    compileOne(idx);
+  for (u32 ei = 0; ei < extra.n; ei++)
+    compileOne(extra[ei]);
   exitOnErrors();
   for (IRFunc* f : M.funcs)
     if (!live[f->index])

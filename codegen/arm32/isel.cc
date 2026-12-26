@@ -874,6 +874,8 @@ struct Sel : ISel {
   void call(Inst* i) { stdCall(i, P_CALL, P_CALLR); }
 
   bool tailOk(Inst* i) override { return true; }
+  bool tailStack() override { return true; }
+  u32 tailReg() override { return R12; }
   void tailCall(Inst* i) override { stdTailCall(i, P_TAIL); }
 
   // the number in r7, arguments in r0-r5

@@ -5,18 +5,13 @@
 
 DomScratch domScratch;
 
-template <class T>
-static void trimmed(Vec<T>& v) {
-  trimVecRaw(v.raw(), sizeof(T), 16384);
-}
-
 void DomScratch::trim() {
-  trimmed(num);
-  trimmed(vertex);
-  trimmed(post);
-  trimmed(node);
-  trimmed(edge);
-  trimmed(stack);
+  trimVec(num);
+  trimVec(vertex);
+  trimVec(post);
+  trimVec(node);
+  trimVec(edge);
+  trimVec(stack);
 }
 
 // the smallest semidominator on the path of linked ancestors, compressed
@@ -83,6 +78,6 @@ void graphIntervals(const Vec<i32>& idom, u32 root, Vec<u32>& in, Vec<u32>& out)
       break;
     v = (u32)idom[v];
   }
-  trimmed(kid);
-  trimmed(sib);
+  trimVec(kid);
+  trimVec(sib);
 }

@@ -837,9 +837,9 @@ RIVR_NOINLINE void Opt::solveBounds(Inst* root) {
       tab[open[j]->id].st = DONE;
     open.n = first;
   }
-  trimScratchVec(dfs);
-  trimScratchVec(open);
-  trimScratchVec(wl);
+  trimVec(dfs);
+  trimVec(open);
+  trimVec(wl);
 }
 
 Opt::ValBounds Opt::bounds(Inst* x) {
@@ -3162,8 +3162,8 @@ RIVR_NOINLINE void Opt::place(Block* b, u32 lo, u32 from, u32 to) {
     at[old[p]->id] = 0;
     b->insts[j++] = old[p];
   }
-  trimScratchVec(nd);
-  trimScratchVec(old);
+  trimVec(nd);
+  trimVec(old);
 }
 
 // the most leaves of b[lo..k] live at once, from definition to use: the
@@ -3402,7 +3402,7 @@ bool Opt::reassociateByRank() {
       k = j;
       any = true;
     }
-  trimScratchVec(placeAt);
+  trimVec(placeAt);
   return any;
 }
 
@@ -4697,14 +4697,14 @@ void Opt::mergeConditions() {
       break;
     }
   }
-  trimScratchVec(chain);
-  trimScratchVec(finals);
+  trimVec(chain);
+  trimVec(finals);
   trimNestedVec(sets);
-  trimScratchVec(q);
-  trimScratchVec(cur);
-  trimScratchVec(neg);
-  trimScratchVec(ts);
-  trimScratchVec(tn);
+  trimVec(q);
+  trimVec(cur);
+  trimVec(neg);
+  trimVec(ts);
+  trimVec(tn);
 }
 
 // a block ending in a jump to its only successor, which has no other
@@ -6358,15 +6358,13 @@ void Opt::dominatingConditions() {
     popEqs(marks.back().eqs);
     marks.pop();
   });
-  trimScratchVec(marks);
-  trimScratchVec(eqs);
-  trimScratchVec(swFrom);
-  trimScratchVec(swHits);
-  trimScratchVec(swHit);
-  if (eqSlot.cap > 65536)
-    eqSlot.reset();
-  if (factCnt.cap > 65536)
-    factCnt.reset();
+  trimVec(marks);
+  trimVec(eqs);
+  trimVec(swFrom);
+  trimVec(swHits);
+  trimVec(swHit);
+  trimVec(eqSlot);
+  trimVec(factCnt);
   wKeep = false;
 }
 
@@ -7290,7 +7288,7 @@ RIVR_NOINLINE void Opt::narrow() {
         }
       }
     }
-    trimScratchVec(us);
+    trimVec(us);
   }
   bool needSign = false;
   if (hasSExt)
@@ -7331,7 +7329,7 @@ RIVR_NOINLINE void Opt::narrow() {
       if (i->ptr)
         i->noOvf = false;
     }
-  trimScratchVec(narrowList);
+  trimVec(narrowList);
   for (Inst* i : cands) {
     if (i->dead)
       continue;
@@ -7352,7 +7350,7 @@ RIVR_NOINLINE void Opt::narrow() {
     dominators();
     splitPhis(dem);
   }
-  trimScratchVec(cands);
+  trimVec(cands);
 }
 
 // A loop header's phi of b-bit extended values, some of them extensions,
@@ -9111,6 +9109,16 @@ RIVR_NOINLINE void Opt::fixpoint(bool late, bool mem) {
       if (!changed)
         break;
       irCleanup(f);
+      if (f->hasEh && pruneDeadEh(f)) {
+        irCleanup(f);
+        if (!f->hasEh) {
+          changed = false;
+          PASS(sroa);
+          PASS(promote);
+          if (changed)
+            irCleanup(f);
+        }
+      }
     }
     changed = false;
     PASS(cse);
@@ -9142,6 +9150,11 @@ RIVR_NOINLINE void Opt::fixpoint(bool late, bool mem) {
     PASS(mergeBlocks);
     PASS(forward);
     cleanCfg();
+    if (f->hasEh && pruneDeadEh(f)) {
+      changed = true;
+      any |= clean();
+      c = f->cfgEpoch;
+    }
     PASS(cse);
     PASS(hoistCommon);
     if (!late) {
@@ -9213,6 +9226,8 @@ void Opt::run() {
   laneReads = false;
   if (!f->blocks.n)
     return;
+  if (f->hasEh && pruneDeadEh(f))
+    irCleanup(f);
   auto verify = [&](const char* stage) {
     if (M.verifyIr)
       irVerify(M, f, stage);
@@ -9267,6 +9282,8 @@ void Opt::run() {
     if (vec && PASS(hoistOuterVRed))
       follow(FIX);
     if (PASS(promoteLoops))
+      follow(RELOAD);
+    if (PASS(sinkLoopStores))
       follow(RELOAD);
     if (PASS(unswitchLoops, unswitchBudget, false)) {
       follow(FIX_PURE);
@@ -9436,6 +9453,7 @@ void Opt::trimScratch() {
       TRIM_VEC(objMark),
       TRIM_VEC(sideInsts),
       TRIM_VEC(objAddrs),
+      TRIM_VEC(objFound),
       TRIM_VEC(addrSeen),
       TRIM_VEC(aoVal),
       TRIM_VEC(blkMem),
@@ -9480,7 +9498,7 @@ void Opt::trimScratch() {
     aoGen = 0;
 }
 
-static Opt& getOpt(IRModule& m, IRFunc* f) {
+Opt& getOpt(IRModule& m, IRFunc* f) {
   static Opt* pool = nullptr;
   if (!pool || &pool->M != &m) {
     delete pool;

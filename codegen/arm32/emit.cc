@@ -103,7 +103,7 @@ ARM32::ARM32(bool krnl) : krnl(krnl) {
   // no integer division in ARMv7-A (the idiv extension), no fused
   // multiply-add in VFPv3 (vfpv4)
   schedModel = "armv6";
-  shAdd = 0xfffffffe;  // add with a shifted register
+  shAdd = shSub = 0xfffffffe;  // add/sub/rsb with a shifted register
   shAddCls = OC_SHIFT;
   // without a vector unit: lanes in integer words
   wordLanes = 8;
@@ -145,9 +145,9 @@ ARM32::ARM32(bool krnl) : krnl(krnl) {
     // r12 and lr are scratch; d0-d7 alias odd singles s1-s15
     setRange(ri.localRegs, R0, R0 + 3);
     ri.directCall = P_CALL;
-    ri.tailCall = P_TAIL;
     ri.entry = P_ENTRY;
   }
+  ri.tailCall = P_TAIL;
   static constexpr ImpOpBits imp = ops;
   impOpBits = imp.w;
 }
@@ -1063,16 +1063,19 @@ struct A32Emitter : Emitter {
       dpi(op == DP_ADD ? DP_SUB : DP_ADD, d, n, (u32)e, cond, s);
       return;
     }
-    if (d == n && d == R12) {
-      if (op == DP_SUB)
+    if (d == n && (d == R12 || d == SP)) {
+      auto bytes = [](u32 x) { return ((x & 0xffu) != 0) + ((x & 0xff00u) != 0) + ((x & 0xff0000u) != 0) + ((x & 0xff000000u) != 0); };
+      if (d != SP && bytes(-v) < bytes(v)) {
+        op = op == DP_ADD ? DP_SUB : DP_ADD;
         v = -v;
+      }
       u32 last = 0;
       for (u32 sh = 0; sh < 32; sh += 8)
         if (v & (0xffu << sh))
           last = sh;
       for (u32 sh = 0; sh < 32; sh += 8)
         if (u32 part = v & (0xffu << sh))
-          dpi(DP_ADD, d, d, (u32)armImm(part), cond, sh == last ? s : 0);
+          dpi(op, d, d, (u32)armImm(part), cond, sh == last ? s : 0);
       return;
     }
     u32 t = d != n && d != SP ? d : R12;
@@ -1438,6 +1441,10 @@ struct A32Emitter : Emitter {
       w(AL, 0x0B000000);
       break;
     case P_TAIL:
+      if (m.nu) {
+        w(AL, 0x012FFF10 | m.r[0]);  // bx r12
+        break;
+      }
       reloc(REL_JUMP, RS_FUNC, m.sym);
       w(AL, 0x0A000000);
       break;

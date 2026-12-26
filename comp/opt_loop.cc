@@ -605,6 +605,11 @@ RIVR_NOINLINE bool Opt::known(const EVal& a, u32 n, u64& v) {
 // its constant offset in it when known (-1 otherwise)
 RIVR_NOINLINE bool Opt::writes(Inst* i, bool slot, u32 obj, i64& off) {
   off = -1;
+  if (i->op == Op::MemCopy || i->op == Op::MemSet) {
+    Inst* o = addrObj(i->args[0]);
+    if (o)
+      return o->op == (slot ? Op::Slot : Op::Global) && (u32)o->imm == obj;
+  }
   if (isMemEffect(i->op))
     return !slot || (objAt == OBJ_ANALYSIS ? !slotPrivateAt(obj, i->bb) : objAt == OBJ_MARK ? objMark[i->bb->id] != 0
                                                                                             : objAt == OBJ_NONE);
@@ -663,12 +668,11 @@ Inst* const* Opt::objectAddrs(bool slot, u32 obj, u32& n) {
     else
       hi = mid;
   }
-  static Vec<Inst*> found;
-  found.clear();
+  objFound.clear();
   for (u32 k = lo; k < objAddrs.n && objAddrs[k].key == key; k++)
-    found.push(objAddrs[k].i);
-  n = found.n;
-  return found.p;
+    objFound.push(objAddrs[k].i);
+  n = objFound.n;
+  return objFound.p;
 }
 
 // privateAtLoop or globalPrivate of one object by its own address uses
@@ -683,6 +687,11 @@ bool Opt::objectPrivateAtLoop(bool slot, u32 obj) {
   if (slot ? obj >= f->slots.n : obj >= M.escapes.n || M.escapes[obj])
     return false;
   static Vec<Inst*> esc;
+  static Vec<Block*> work;
+  ScopeExit trim{[&] {
+    trimVec(esc);
+    trimVec(work);
+  }};
   esc.clear();
   u32 n;
   for (Inst* const* a = objectAddrs(slot, obj, n); n--; a++)
@@ -697,7 +706,6 @@ bool Opt::objectPrivateAtLoop(bool slot, u32 obj) {
     return true;
   // 2: reached from an escape, 1: a block with a transient call of the slot
   objMark.assign(f->blocks.n, 0);
-  static Vec<Block*> work;
   work.clear();
   for (Inst* u : esc)
     if (transientUse(u, obj))
@@ -761,6 +769,12 @@ RIVR_NOINLINE bool Opt::memoryAt(KnownMem& km) {
   u32 nb = f->blocks.n, sz = (u32)size;
   static Vec<u8> anc;
   static Vec<Block*> work;
+  static Vec<Inst*> addrs;
+  ScopeExit trim{[&] {
+    trimVec(anc);
+    trimVec(work);
+    trimVec(addrs);
+  }};
   anc.assign(nb, 0);
   work.clear();
   anc[evalP->id] = 1;
@@ -782,7 +796,6 @@ RIVR_NOINLINE bool Opt::memoryAt(KnownMem& km) {
   };
   for (Inst* i : sideInsts)
     mark(i);
-  static Vec<Inst*> addrs;
   addrs.clear();
   if (++addrGen == 0) {
     addrSeen.fill(0);
@@ -911,14 +924,14 @@ RIVR_NOINLINE bool Opt::unroll(Block* H, bool onlyDriven) {
   static Vec<u32> starts;
   static Vec<i8> stay;  // per path block: the target an undecided branch stays in the loop by, or -1
   ScopeExit trim{[&] {
-    trimScratchVec(latches);
-    trimScratchVec(outside);
-    trimScratchVec(work);
-    trimScratchVec(loop);
-    trimScratchVec(path);
-    trimScratchVec(phis);
-    trimScratchVec(starts);
-    trimScratchVec(stay);
+    trimVec(latches);
+    trimVec(outside);
+    trimVec(work);
+    trimVec(loop);
+    trimVec(path);
+    trimVec(phis);
+    trimVec(starts);
+    trimVec(stay);
   }};
   splitPreds(H, latches, outside);
   if (!latches.n || !outside.n)
@@ -1527,7 +1540,7 @@ bool Opt::unrollLoops(Unroll which) {
     foldBranches();
     irCleanup(f, false);
   }
-  trimScratchVec(unrollEnv);
+  trimVec(unrollEnv);
   unrollMark.trim();
   return any;
 }
@@ -1556,9 +1569,9 @@ RIVR_NOINLINE bool Opt::rotate(Block* H) {
     return false;
   static Vec<Block*> latches, outside, work;
   ScopeExit trim{[&] {
-    trimScratchVec(latches);
-    trimScratchVec(outside);
-    trimScratchVec(work);
+    trimVec(latches);
+    trimVec(outside);
+    trimVec(work);
   }};
   splitPreds(H, latches, outside);
   if (!latches.n || !outside.n)
@@ -2215,6 +2228,10 @@ bool Opt::overwrites(Inst* i, Inst* x, Inst* obj, bool tbaa) {
     return false;
   if (i->op == Op::SlotEnd)
     return obj && obj->op == Op::Slot && i->imm == obj->imm;
+  if ((i->op == Op::MemCopy || i->op == Op::MemSet) && !i->vol) {
+    u32 sz = isC(i->args[2]) && i->args[2]->imm > 0 && i->args[2]->imm <= 0x7fffffff ? (u32)i->args[2]->imm : 0;
+    return mayAlias(i->args[0], sz, x->args[0], x->size, i->bb);
+  }
   if (isMemBarrier(i->op) || isVolatileMem(i))
     return !readOnlyObject(M, obj) && !(obj && obj->op == Op::Slot && slotPrivateAt((u32)obj->imm, i->bb));
   return (i->op == Op::Store || i->op == Op::VStore) &&
@@ -4693,7 +4710,12 @@ bool Opt::sinkLoopStores() {
             continue;
           }
           bool mr = false, mw = false;
-          if (isMemBarrier(i->op) || i->vol) {
+          if ((i->op == Op::MemCopy || i->op == Op::MemSet) && !i->vol) {
+            u32 msz = isC(i->args[2]) && i->args[2]->imm > 0 && i->args[2]->imm <= 0x7fffffff ? (u32)i->args[2]->imm : 0;
+            mw = mayAlias(i->args[0], msz, X, sz, b);
+            if (i->op == Op::MemCopy)
+              mr = mayAlias(X, sz, i->args[1], msz, b);
+          } else if (isMemBarrier(i->op) || i->vol) {
             if (!(base->op == Op::Slot && slotPrivateAt((u32)base->imm, b)))
               mr = mw = true;
           } else if (i->op == Op::SlotEnd && base->op == Op::Slot && i->imm == base->imm) {

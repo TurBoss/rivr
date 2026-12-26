@@ -523,28 +523,37 @@ void Arena::reset() {
 }
 
 void* Arena::alloc(size_t sz, size_t align) {
-  if (head) {
-    uintptr_t base = (uintptr_t)(head + 1);
-    uintptr_t p = (base + head->used + align - 1) & ~(uintptr_t)(align - 1);
-    if (p >= base && sz <= head->size && p - base <= head->size - sz) {
-      head->used = p - base + sz;
+  auto allocFrom = [](Chunk* c, size_t sz, size_t align) -> void* {
+    uintptr_t base = (uintptr_t)(c + 1);
+    uintptr_t p = (base + c->used + align - 1) & ~(uintptr_t)(align - 1);
+    if (p >= base && sz <= c->size && p - base <= c->size - sz) {
+      c->used = p - base + sz;
       return (void*)p;
     }
-  }
-  size_t next = head ? head->size * 2 : 4096;
-  if (next > 64 * 1024)
-    next = 64 * 1024;
+    return nullptr;
+  };
+  if (head)
+    if (void* p = allocFrom(head, sz, align))
+      return p;
+  size_t next = !head ? 4096 : head->size >= 32 * 1024 ? 64 * 1024
+                                                       : head->size * 2;
   if (align > SIZE_MAX - sizeof(Chunk) || sz > SIZE_MAX - sizeof(Chunk) - align)
     fatal("out of memory");
+  bool over = head && sz + align > next;
   size_t csz = sz + align > next ? sz + align : next;
   Chunk* c = (Chunk*)malloc(sizeof(Chunk) + csz);
   if (!c)
     fatal("out of memory");
-  c->next = head;
   c->size = csz;
   c->used = 0;
+  if (over) {
+    c->next = head->next;
+    head->next = c;
+    return allocFrom(c, sz, align);
+  }
+  c->next = head;
   head = c;
-  return alloc(sz, align);
+  return allocFrom(c, sz, align);
 }
 
 void* Arena::copySlice(const void* p, u32 n, size_t sz, size_t align) {

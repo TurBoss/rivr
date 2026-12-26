@@ -164,7 +164,7 @@ u32 cost(const IRModule& M, IRFunc* f) {
 // f has them), a call the call sequence; runs: by block, how often it runs
 // in SITE_FREQ iterations of its innermost loop, outside loops per run of f
 static double timeOf(IRModule& M, IRFunc* f, Vec<double>& freq, Vec<double>* runs = nullptr) {
-  Opt opt(M, f);
+  Opt& opt = getOpt(M, f);
   if (M.hasPgo && f->pgoCounts.n == f->blocks.n) {
     freq.clear();
     for (u64 c : f->pgoCounts)

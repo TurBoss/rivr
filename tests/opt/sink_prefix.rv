@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // exit: 0
 // ir-target: x86-64
+// ir-flags: --unroll 0
 // ir-count: 1 = shl %
 // ir-count: 1 = or %
 // A word read spanning both halves need not keep the first half in memory.

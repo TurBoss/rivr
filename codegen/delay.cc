@@ -74,9 +74,11 @@ struct Filler {
     e.dsInfo(m, d);
     // a call keeps what its callees leave alone (the allocator's view)
     if (d.call) {
+      const RegInfo* ri = e.regInfo();
+      RegSet kept = f.callKnown && ri ? callPreservedOf(f, m, ri->directCall) : f.callPreserved;
       u32 n = 0;
       for (u32 r : d.defs)
-        if (!f.callPreserved.has(r))
+        if (!kept.has(r))
           d.defs[n++] = r;
       d.defs.resize(n);
     }

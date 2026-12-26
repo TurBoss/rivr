@@ -37,6 +37,9 @@ u32 Type::align() const {
 
 RIVR_NOINLINE void Types::init(u32 pb, u32 ma) {
   multis.clear();
+  fnTab.clear();
+  arrTab.clear();
+  fnCount = arrCount = 0;
   A.reset();
   ptrBytes = pb;
   maxAlign = ma;
@@ -211,14 +214,69 @@ bool Type::anyVol() const {
   return false;
 }
 
+static u64 fnHash(Type* ret, const Vec<Type*>& ps, bool variadic, bool cConv) {
+  u64 h = (uintptr_t)ret ^ ((u64)ps.n << 1) ^ ((u64)variadic << 32) ^ ((u64)cConv << 33);
+  h *= 0x9e3779b97f4a7c15ull;
+  for (Type* p : ps) {
+    h ^= (uintptr_t)p;
+    h *= 0x9e3779b97f4a7c15ull;
+  }
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdull;
+  h ^= h >> 33;
+  return h;
+}
+
+static u64 arrHash(Type* e, u64 n) {
+  u64 h = ((uintptr_t)e * 0x9e3779b97f4a7c15ull) ^ n;
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdull;
+  h ^= h >> 33;
+  return h;
+}
+
+template <class H>
+static void typeTabInsert(Vec<Type*>& tab, u32& count, Type* t, u64 h, H hashOf) {
+  if ((u64)(count + 1) * 10 > (u64)tab.n * 7) {
+    u32 cap = tab.n ? tab.n * 2 : 64;
+    Vec<Type*> nt;
+    nt.resize(cap);
+    u32 mask = cap - 1;
+    for (Type* x : tab) {
+      if (!x)
+        continue;
+      u32 s = (u32)hashOf(x) & mask;
+      while (nt[s])
+        s = (s + 1) & mask;
+      nt[s] = x;
+    }
+    tab = std::move(nt);
+  }
+  u32 mask = tab.n - 1;
+  u32 s = (u32)h & mask;
+  while (tab[s])
+    s = (s + 1) & mask;
+  tab[s] = t;
+  count++;
+}
+
 Type* Types::fn(Type* ret, const Vec<Type*>& ps, bool variadic, bool cConv) {
-  Type*& first = (ps.n ? ps[0] : ret)->fns;
-  for (Type* f = first; f; f = f->nextFn) {
-    bool same = f->elem == ret && f->variadic == variadic && f->cConv == cConv && f->params.n == ps.n;
-    for (u32 k = 0; same && k < ps.n; k++)
-      same = f->params[k] == ps[k];
-    if (same)
-      return f;
+  u64 h = fnHash(ret, ps, variadic, cConv);
+  if (fnTab.n) {
+    u32 mask = fnTab.n - 1;
+    for (u32 s = (u32)h & mask; fnTab[s]; s = (s + 1) & mask) {
+      Type* f = fnTab[s];
+      if (f->elem == ret && f->variadic == variadic && f->cConv == cConv && f->params.n == ps.n) {
+        bool same = true;
+        for (u32 k = 0; k < ps.n; k++)
+          if (f->params[k] != ps[k]) {
+            same = false;
+            break;
+          }
+        if (same)
+          return f;
+      }
+    }
   }
   Type* t = A.make<Type>();
   t->kind = Type::Fn;
@@ -236,8 +294,7 @@ Type* Types::fn(Type* ret, const Vec<Type*>& ps, bool variadic, bool cConv) {
       rs.push(p->code());
     t->base = t->rep = fn(ret->code(), rs, variadic, cConv);
   }
-  t->nextFn = first;
-  first = t;
+  typeTabInsert(fnTab, fnCount, t, h, [](Type* f) { return fnHash(f->elem, f->params, f->variadic, f->cConv); });
   return t;
 }
 
@@ -287,16 +344,20 @@ Type* Types::multi(const Vec<Type*>& rs) {
 Type* Types::array(Type* e, u64 n) {
   if (e->isErr())
     return e;
-  for (Type* a : e->arrays)
-    if (a->len == n)
-      return a;
+  u64 h = arrHash(e, n);
+  if (arrTab.n) {
+    u32 mask = arrTab.n - 1;
+    for (u32 s = (u32)h & mask; arrTab[s]; s = (s + 1) & mask)
+      if (arrTab[s]->elem == e && arrTab[s]->len == n)
+        return arrTab[s];
+  }
   Type* t = A.make<Type>();
   t->kind = Type::Array;
   t->elem = e;
   t->len = n;
   if (e->rep)
     t->base = t->rep = array(e->rep, n);
-  e->arrays.push(t);
+  typeTabInsert(arrTab, arrCount, t, h, [](Type* a) { return arrHash(a->elem, a->len); });
   return t;
 }
 

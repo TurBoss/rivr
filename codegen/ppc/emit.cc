@@ -61,7 +61,7 @@ static const RelocRow relocRows[] = {
 PPC::PPC(bool be, bool word32, bool krnl, bool macos) : w32(word32), krnl(krnl) {
   setRelocs(relocRows);
   stackOps = true;
-  frameEdges = true;
+  frameEdges = saveApart = true;
   froundModes = 0x0f;  // frin rounds halves away from zero, none to even
   trap = 0x7fe00008;   // trap
   trapBytes = 4;
@@ -589,6 +589,19 @@ void PPC::finalize(MFunc& f) {
   }
   if (!F)
     return;
+  SavePlan plan;
+  Vec<RegSave> apart;
+  RegSet cand;
+  if (saveApart && !f.hasAlloca)
+    for (auto& s : fr.saved)
+      cand.set(s.first);
+  planFrame(f, *this, fr.need, cand, plan);
+  auto own = [&](u32 r) {
+    for (u32 a : plan.apart)
+      if (a == r)
+        return true;
+    return false;
+  };
   i64 lrOff = w32 ? 4 : 16;
   Vec<MInst> pro, epi;
   if (f.hasCalls) {
@@ -599,14 +612,19 @@ void PPC::finalize(MFunc& f) {
     markCfiSave(pushS(pro, w32 ? STW : STD, R1, R0, lrOff), LR_DWARF, lrOff);
   }
   markCfiDef(pushS(pro, w32 ? STWU : STDU, R1, R1, -F), F);
-  for (auto& s : fr.saved)
-    saveReg(pro, s.first, s.second, F, false);
+  for (auto& s : fr.saved) {
+    Vec<MInst>& to = own(s.first) ? (apart.add().reg = s.first, apart.back().save) : pro;
+    saveReg(to, s.first, s.second, F, false);
+  }
   if (f.hasAlloca) {
     markCfiCfaReg(pushI(pro, P_MV, R31, R1, 0), dwarfReg(R31), F);
     markCfiCfaReg(pushI(epi, P_MV, R1, R31, 0), dwarfReg(R1), F);
   }
-  for (auto& s : fr.saved)
-    saveReg(epi, s.first, s.second, F, true);
+  u32 na = 0;
+  for (auto& s : fr.saved) {
+    Vec<MInst>& to = own(s.first) ? apart[na++].restore : epi;
+    saveReg(to, s.first, s.second, F, true);
+  }
   markCfiDef(pushI(epi, ADDI, R1, R1, F), 0);
   if (f.hasCalls) {
     pushI(epi, w32 ? LWZ : LD, R0, R1, lrOff);
@@ -615,7 +633,7 @@ void PPC::finalize(MFunc& f) {
     mt.r[0] = R0;
     markCfiRestore(mt, LR_DWARF);
   }
-  insertFrame(f, *this, pro, epi, P_RET, P_TAIL, fr.need, P_J);
+  insertFrame(f, *this, pro, epi, P_RET, P_TAIL, plan, apart, P_J);
 }
 
 // a callee saved register at r1 + off of a frame of F bytes stored or

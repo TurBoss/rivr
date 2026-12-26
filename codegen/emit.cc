@@ -974,16 +974,22 @@ void Emitter::run() {
   Vec<u32> res;
   aligns.assign(nb, AL_NONE);
   res.assign(nb, 0);
-  for (u32 b = 0, pair = 0; shrink && la > 4 && b < nb; b++) {
-    if (pair) {
-      if (head[b] && !f.blocks[b].rem && (host[b] == b || (host[b] == ~0u && !outer[b])))
-        aligns[b] = host[b] == b ? AL_JUMPS : AL_FALLS;
-      for (u32 h = b + 1; h < nb; h++)
-        if (head[h] && host[h] == b)
-          aligns[b] = AL_JUMPS;
+  if (shrink && la > 4) {
+    u32 firstPair = nb;
+    for (u32 b = 0; b < nb && firstPair == nb; b++)
+      for (const MInst& m : f.blocks[b].insts)
+        if (!(m.flags & MF_DBG) && isPair(m)) {
+          firstPair = b;
+          break;
+        }
+    if (firstPair < nb) {
+      for (u32 b = firstPair + 1; b < nb; b++)
+        if (head[b] && !f.blocks[b].rem && (host[b] == b || (host[b] == ~0u && !outer[b])))
+          aligns[b] = host[b] == b ? AL_JUMPS : AL_FALLS;
+      for (u32 h = 0; h < nb; h++)
+        if (head[h] && host[h] < h && host[h] > firstPair)
+          aligns[host[h]] = AL_JUMPS;
     }
-    for (const MInst& m : f.blocks[b].insts)
-      pair |= !(m.flags & MF_DBG) && isPair(m);
   }
   constexpr u32 placementRounds = 8;
   bool moved = false;
@@ -1370,6 +1376,23 @@ void Emitter::run() {
       cover(boff[b + 1]);
     }
   }
+  const TrimVec vecs[] = {
+      TRIM_VEC(head),
+      TRIM_VEC(last),
+      TRIM_VEC(back),
+      TRIM_VEC(inner),
+      TRIM_VEC(outer),
+      TRIM_VEC(host),
+      TRIM_VEC(carry),
+      TRIM_VEC(apart),
+      TRIM_VEC(span),
+      TRIM_VEC(from),
+      TRIM_VEC(icnt),
+      TRIM_VEC(bstart),
+      TRIM_VEC(tmp),
+      TRIM_VEC(dummy),
+  };
+  trimVecs(vecs, countof(vecs));
 }
 
 void printMFunc(Target& T, IRModule& M, MFunc& f, FILE* out) {

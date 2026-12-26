@@ -801,7 +801,7 @@ struct Allocator {
   Ranges& calls;
   Ranges& nonSplitCalls;
   RegSet& prevAlloc;
-  RegSet allocCallerSaved, callClobSet;
+  RegSet allocCallerSaved, callClobSet, partClob;
   // of the function as walked
   u32 nb = 0, nv = 0, slots0 = 0;
   const DomTree& dom;
@@ -1177,8 +1177,18 @@ void Allocator::walk() {
   nonSplitCalls.clear();
   allocCallerSaved = {};
   callClobSet = {};
-  for (u32 w = 0; w < countof(allocSet.w); w++)
-    allocCallerSaved.w[w] = allocSet.w[w] & ri.callerSaved.w[w] & ~f.callPreserved.w[w];
+  partClob = {};
+  RegSet somePreserved = f.callPreserved;
+  if (f.callKnown)
+    for (const MBlock& mb : f.blocks)
+      for (const MInst& m : mb.insts)
+        if (m.op == ri.directCall && m.sym < f.callKnown->n)
+          for (u32 w = 0; w < countof(somePreserved.w); w++)
+            somePreserved.w[w] |= (*f.callKnown)[m.sym].w[w];
+  for (u32 w = 0; w < countof(allocSet.w); w++) {
+    allocCallerSaved.w[w] = allocSet.w[w] & ri.callerSaved.w[w] & ~somePreserved.w[w];
+    partClob.w[w] = allocSet.w[w] & ri.callerSaved.w[w] & somePreserved.w[w] & ~f.callPreserved.w[w];
+  }
   for (u32 r = 0; r < NPHYS; r++)
     if (ri.hasAny(allocCallerSaved, r))
       callClobSet.set(r);
@@ -1227,6 +1237,7 @@ void Allocator::walk() {
         if (isVreg(cs))
           copies.push(CopyHint{cs - VREG0, cd, bfreq[b], dead});
       }
+      RegSet kept = ov.clobber ? (f.callKnown ? callPreservedOf(f, m, ri.directCall) : f.callPreserved) : RegSet{};
       for (u32 j = 0; j < ov.dn; j++) {
         u32 d = ov.dp[j];
         if (isVreg(d)) {
@@ -1257,7 +1268,7 @@ void Allocator::walk() {
         } else if (allocSet.has(d)) {
           bool open = fixOpen.has(d);
           // A call lists every possible return register. Keep actual result uses fixed.
-          if (ov.clobber && !open && f.callPreserved.has(d))
+          if (ov.clobber && !open && kept.has(d))
             continue;
           u32 fe = open ? fixEnd[d] : pd;
           if (open && ov.dn == 1 && !m.pred && T.isCopy(m, cd, cs) && cd == d && isVreg(cs) && openEnd[cs - VREG0] != NONE &&
@@ -1275,9 +1286,16 @@ void Allocator::walk() {
         if (!splitCall) {
           nonSplitCalls.push(Range{pd, pd});
           for (u32 w = 0; w < countof(allocCallerSaved.w); w++)
-            for (u64 m = allocCallerSaved.w[w]; m; m &= m - 1)
-              fixedNoCall[w * 64 + (u32)__builtin_ctzll(m)].push(Range{pd, pd});
+            for (u64 bits = allocCallerSaved.w[w]; bits; bits &= bits - 1)
+              fixedNoCall[w * 64 + (u32)__builtin_ctzll(bits)].push(Range{pd, pd});
         }
+        for (u32 w = 0; w < countof(partClob.w); w++)
+          for (u64 bits = partClob.w[w] & ~kept.w[w]; bits; bits &= bits - 1) {
+            u32 r = w * 64 + (u32)__builtin_ctzll(bits);
+            fixed[r].push(Range{pd, pd});
+            if (!splitCall)
+              fixedNoCall[r].push(Range{pd, pd});
+          }
       }
       for (u32 j = 0; j < ov.un; j++) {
         u32 u = ov.up[j];
@@ -1568,7 +1586,7 @@ i32 Allocator::pickSpillOrCallSplit(u32 x, u8 c, u32 pos, u32 end, bool avoid, c
         RegSet freeNoCall;
         bool nonSplitHit = c == RC_VEC && nonSplitCalls.n && ix.intersect(nonSplitCalls) != NONE;
         for (u32 r : ord(c)) {
-          if (cost[r] < 0 || (save > 0 && !callClobSet.has(r) && !vecCall(c, r)) || (cost[r] >= limit && !(preferFree && cost[r] == 0)) || conflict(r, fixedNoCall, fixedNoCallCur) ||
+          if (cost[r] < 0 || (save > 0 && !callClobSet.has(r) && !partClob.has(r) && !vecCall(c, r)) || (cost[r] >= limit && !(preferFree && cost[r] == 0)) || conflict(r, fixedNoCall, fixedNoCallCur) ||
               (nonSplitHit && ri.vecClobbered.has(r)) || (byMem && pick >= 0 && mem[r] + callCost >= mem[pick]))
             continue;
           if (cost[r] == 0)
@@ -2275,7 +2293,7 @@ void Allocator::linearScan() {
           i32 pick = -1;
           bool pickSplit = false;
           for (u32 r : ord(c)) {
-            bool clob = callHit && (callClobSet.has(r) || vecCall(c, r));
+            bool clob = callHit && (callClobSet.has(r) || (partClob.has(r) && fixed[r].n && ix.intersect(fixed[r]) != NONE) || vecCall(c, r));
             if (!inOrd[c].has(r) || !allowed(x, r) || (keptOut(x, r) && !callHit) || (clob && !canSplit) ||
                 (!used.has(r) && (ri.calleeSaved.has(r) || f.window.has(r))) || (ri.calleeSaved.has(r) && apart && openCost(x, r) > 0) ||
                 (clob && c == RC_VEC && nonSplitCalls.n && ix.intersect(nonSplitCalls) != NONE))
@@ -2735,10 +2753,12 @@ void Allocator::endDeadDbg() {
       for (u32 u : sc.uses)
         if (isVreg(u) && sc.assign[u - VREG0] >= 0)
           holds[sc.assign[u - VREG0]] = u;
-      if (clob)
+      if (clob) {
+        RegSet kept = f.callKnown ? callPreservedOf(f, m, ri.directCall) : f.callPreserved;
         for (u32 r = 0; r < NPHYS; r++)
-          if (!f.callPreserved.has(r) && (!ri.calleeSaved.has(r) || ri.vecClobbered.has(r)))
+          if (!kept.has(r) && (!ri.calleeSaved.has(r) || ri.vecClobbered.has(r)))
             holds[r] = 0;
+      }
       for (u32 d : sc.defs) {
         i32 r = isVreg(d) ? sc.assign[d - VREG0] : (i32)d;
         if (r < 0)
@@ -2897,6 +2917,7 @@ void Allocator::rewriteOperands() {
       liveSplits.clear();
       if (splitVregs.n && csIdx < callSites.n && callSites[csIdx].idx == curIdx) {
         const CallSite& cs = callSites[csIdx++];
+        RegSet kept = f.callKnown ? callPreservedOf(f, m, ri.directCall) : f.callPreserved;
         u32 used[RC_COUNT] = {};
         while (svNext < svByStart.n && live[splitVregs[svByStart[svNext]]][0].s <= cs.pu)
           svActive.push(svByStart[svNext++]);
@@ -2910,7 +2931,7 @@ void Allocator::rewriteOperands() {
           u32 c = svCur[a];
           bool atU = R.coversFrom(cs.pu, c);
           svCur[a] = c;
-          if (atU && R.coversFrom(cs.pd, c))
+          if (atU && R.coversFrom(cs.pd, c) && !kept.has((u32)assign[splitVregs[a]]))
             liveSplits.push(splitVregs[a]);
         }
         svActive.resize(w);
@@ -3485,9 +3506,10 @@ static RIVR_NOINLINE void sweepDead(MFunc& f, Target& T, const CopyTracker& ct, 
       InstOpsView ov = instOperandsView(T, f, m, uses, defs);
       // a predicated instruction may leave its defs as they were;
       // defining a sub-register does not kill an aliased super-register
+      RegSet kept = ov.clobber ? (f.callKnown ? callPreservedOf(f, m, T.ri.directCall) : f.callPreserved) : RegSet{};
       for (u32 j = 0; j < ov.dn; j++) {
         u32 d = ov.dp[j];
-        if (!m.pred && d < NPHYS && !(ov.clobber && f.callPreserved.has(d)))
+        if (!m.pred && d < NPHYS && !(ov.clobber && kept.has(d)))
           dead.set(d);
       }
       for (u32 j = 0; j < ov.un; j++) {
@@ -3591,10 +3613,11 @@ static RIVR_NOINLINE void redundantCopies(MFunc& f, Target& T) {
         // a tail call's target stays in the register the epilogue leaves alone
         if (m.op != T.ri.tailCall)
           freed |= ct.propUses(m, defs, clobber);
+        RegSet kept = clobber ? (f.callKnown ? callPreservedOf(f, m, T.ri.directCall) : f.callPreserved) : RegSet{};
         if (clobber)
-          ct.clobberCallCopy(f.callPreserved);
+          ct.clobberCallCopy(kept);
         for (u32 d : defs)
-          if (d < NPHYS && !(clobber && f.callPreserved.has(d)))
+          if (d < NPHYS && !(clobber && kept.has(d)))
             ct.killCopy(d);
       }
       mb.insts[w++] = m;

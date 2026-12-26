@@ -118,108 +118,43 @@ struct Sel : ISel {
     // combine adjacent VSX truncating stores (2x 8B or 4x 4B) into a single
     // 16-byte vector pack + store, and keep POWER8 LE doubleword-unswapped when
     // only VUnpack and paired packs are used
-    vstoreGid.resize(f.nextId);
-    vstoreGpos.resize(f.nextId);
-    vstoreGlen.resize(f.nextId);
-    if (vsx()) {
-      struct Open {
-        Inst* base;
-        i64 off0;
-        u32 size, L, want;
-        Inst* st[4];
-        u8 cnt;
-      };
-      for (Block* b : f.blocks) {
-        Vec<Open> open;
-        for (Inst* i : b->insts) {
-          if (i->dead)
-            continue;
-          if (i->op == ::Op::VStore && i->aux != 4 && narrow(i) && !isVecFloat(i->args[1]->ty)) {
-            u32 L = lg(laneBytes(i->args[1]->ty)), s = lg(i->size);
-            if (L == s + 1 || L == s + 2) {
-              u32 want = L == s + 1 ? 2u : 4u, step = 16u / want;
-              i64 off;
-              Inst* base = addrBase(i->args[0], off);
-              for (u32 k = open.n; k-- > 0;) {
-                Open& o = open[k];
-                if (o.base == base)
-                  continue;
-                bool disj = (o.base->op == ::Op::Slot || o.base->op == ::Op::Global) &&
-                            (base->op == ::Op::Slot || base->op == ::Op::Global) &&
-                            (o.base->op != base->op || o.base->imm != base->imm);
-                if (!disj)
-                  open[k] = open[--open.n];
-              }
-              bool matched = false;
-              for (u32 k = 0; k < open.n; k++) {
-                Open& o = open[k];
-                if (o.base != base)
-                  continue;
-                if (o.size == i->size && o.L == L && o.st[0]->args[1]->ty == i->args[1]->ty &&
-                    off == o.off0 + (i64)o.cnt * (i64)step) {
-                  o.st[o.cnt++] = i;
-                  if (o.cnt == o.want) {
-                    u32 gid = vstoreGrps.n + 1;
-                    vstoreGrps.push(StoreGrp{o.st[0], {}});
-                    for (u32 m = 0; m < o.want; m++) {
-                      vstoreGid[o.st[m]->id] = gid;
-                      vstoreGpos[o.st[m]->id] = (u8)m;
-                      vstoreGlen[o.st[m]->id] = (u8)o.want;
-                    }
-                    open[k] = open[--open.n];
-                  }
-                  matched = true;
-                } else {
-                  open[k] = open[--open.n];
-                }
-                break;
-              }
-              if (!matched)
-                open.push(Open{base, off, i->size, L, want, {i, nullptr, nullptr, nullptr}, 1});
+    if (vsx() && hasVecOps()) {
+      vstoreGid.resize(f.nextId);
+      vstoreGpos.resize(f.nextId);
+      vstoreGlen.resize(f.nextId);
+      groupNarrowVStores(
+          vstoreGid, vstoreGpos, vstoreGlen,
+          [](Inst* i, void*) -> bool { return i->aux != 4 && narrow(i) && !isVecFloat(i->args[1]->ty); },
+          nullptr,
+          [](Inst* st0, void* ctx) -> u32 {
+            auto& gs = static_cast<Sel*>(ctx)->vstoreGrps;
+            gs.push(StoreGrp{st0, {}});
+            return gs.n;
+          },
+          this);
+      // POWER8 little endian: lane order matters to byte permutes and dots, partial stores,
+      // and when narrow accesses mix with full-vector loads (not feeding VUnpack),
+      // full-vector stores or VFirst; lanes in memory order then (lxvd2x + xxswapd)
+      if (!isa3() && !be) {
+        bool hasNarrow = false, hasFull = false;
+        for (Block* b : f.blocks)
+          for (Inst* i : b->insts) {
+            if (i->dead)
               continue;
-            }
-            open.clear();
-          } else if (i->op == ::Op::VLoad) {
-            i64 loff;
-            Inst* lbase = addrBase(i->args[0], loff);
-            i64 lbytes = (i64)(16u >> (lg(laneBytes(i->ty)) - lg(i->size)));
-            for (u32 k = open.n; k-- > 0;) {
-              Open& o = open[k];
-              bool disj = (o.base->op == ::Op::Slot || o.base->op == ::Op::Global) &&
-                          (lbase->op == ::Op::Slot || lbase->op == ::Op::Global) &&
-                          (o.base->op != lbase->op || o.base->imm != lbase->imm);
-              if (o.base == lbase ? (loff < o.off0 + 16 && loff + lbytes > o.off0) : !disj)
-                open[k] = open[--open.n];
-            }
-          } else if (i->op == ::Op::VStore || i->op == ::Op::Load || i->op == ::Op::Store ||
-                     i->op == ::Op::Call || i->op == ::Op::CallInd || i->op == ::Op::Syscall) {
-            open.clear();
+            if (i->op == ::Op::VPerm || i->op == ::Op::VDotB || (i->op == ::Op::VStore && i->aux == 4 && i->size < 16))
+              swapLE = true;
+            if (i->op == ::Op::VUnpack || narrow(i))
+              hasNarrow = true;
+            if ((i->op == ::Op::VStore && !narrow(i) && i->aux != 4) || i->op == ::Op::VFirst)
+              hasFull = true;
+            if (i->op == ::Op::VLoad && !narrow(i))
+              for (Inst* u : i->users)
+                if (u->op != ::Op::DbgValue && u->op != ::Op::VUnpack)
+                  hasFull = true;
           }
-        }
+        if (hasNarrow && hasFull)
+          swapLE = true;
       }
-    }
-    // POWER8 little endian: lane order matters to byte permutes and dots, partial stores,
-    // and when narrow accesses mix with full-vector loads (not feeding VUnpack),
-    // full-vector stores or VFirst; lanes in memory order then (lxvd2x + xxswapd)
-    if (vsx() && !isa3() && !be) {
-      bool hasNarrow = false, hasFull = false;
-      for (Block* b : f.blocks)
-        for (Inst* i : b->insts) {
-          if (i->dead)
-            continue;
-          if (i->op == ::Op::VPerm || i->op == ::Op::VDotB || (i->op == ::Op::VStore && i->aux == 4 && i->size < 16))
-            swapLE = true;
-          if (i->op == ::Op::VUnpack || narrow(i))
-            hasNarrow = true;
-          if ((i->op == ::Op::VStore && !narrow(i) && i->aux != 4) || i->op == ::Op::VFirst)
-            hasFull = true;
-          if (i->op == ::Op::VLoad && !narrow(i))
-            for (Inst* u : i->users)
-              if (u->op != ::Op::DbgValue && u->op != ::Op::VUnpack)
-                hasFull = true;
-        }
-      if (hasNarrow && hasFull)
-        swapLE = true;
     }
   }
   struct StoreGrp {
@@ -2114,7 +2049,7 @@ struct Sel : ISel {
       break;
     }
     case ::Op::VStore: {
-      if (vstoreGid[i->id]) {
+      if (vstoreGid.n && vstoreGid[i->id]) {
         StoreGrp& g = vstoreGrps[vstoreGid[i->id] - 1];
         u32 pos = vstoreGpos[i->id], len = vstoreGlen[i->id];
         g.vals[pos] = reg(b);

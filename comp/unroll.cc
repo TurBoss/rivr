@@ -28,12 +28,15 @@ struct Unroller {
   Inst *down = nullptr, *count = nullptr;  // countdown after the step and on entry, at the tested width
   u32 pk = 0, lk = 0, ops = 0;
   bool cont = true;  // the latch continues on a true condition
-  bool grd = false;  // i0 < n on entry and no wrap
+  bool grd = false;  // entry bound holds and no wrap
   i64 step = 0;
+  LoopTest::Rel rel = LoopTest::LT;
   Op lt = Op::LtS;
   Loc loc;
 
   Unroller(IRModule& m, IRFunc* fn) : M(m), f(fn) {}
+
+  u64 absStep() const { return step < 0 ? (u64)(0 - (u64)step) : (u64)step; }
 
   bool dom(Block* a, Block* b) { return irDominates(f, a, b); }
   bool inLoop(Inst* x) const { return x->bb->id < in.n && in[x->bb->id]; }
@@ -70,11 +73,13 @@ struct Unroller {
     P = cl.P;
     pk = cl.pk;
     lk = cl.lk;
-    // the counter: i += s while i < n, or i -= 1 while 0 < i (or its extension in the test's order)
+    // the counter: i += s while i < n, i <= n, or i != n (up or down),
+    // or i -= 1 while 0 < i (or its extension in the test's order)
     Counted c;
-    if (!loopTest(L, L->term()->tgt[0] == H, c.t) || c.t.rel != LoopTest::LT || c.t.cmp->imm || !counted(c.t, H, lk, c) || !c.post || !c.r.konst() ||
-        c.n->ty != IT_W || (c.down ? c.n->op != Op::Const || c.n->imm : c.x != c.r.add))
+    if (!loopTest(L, L->term()->tgt[0] == H, c.t) || c.t.cmp->imm || !counted(c.t, H, lk, c) || !c.post || !c.r.konst() ||
+        c.n->ty != IT_W)
       return false;
+    rel = c.t.rel;
     X = c.t.X;
     cont = c.t.cont;
     cmp = c.t.cmp;
@@ -83,13 +88,19 @@ struct Unroller {
     n = c.n;
     iv = c.r.iv;
     step = c.r.step->imm;
-    down = c.down ? c.x : nullptr;
+    down = rel == LoopTest::LT && c.down ? c.x : nullptr;
     count = nullptr;
     if (down) {
-      if ((down != inc && down->op != (c.t.sign() ? Op::SExt : Op::ZExt)) || down->ty != IT_W || step != -1 || !guarded(iv->args[pk]))
+      if (n->op != Op::Const || n->imm || (down != inc && down->op != (c.t.sign() ? Op::SExt : Op::ZExt)) ||
+          down->ty != IT_W || step != -1 || !guarded(iv->args[pk]))
         return false;
-    } else if (step <= 0 || step > 0xffff || (step & (step - 1)))
-      return false;
+    } else {
+      if (c.x != c.r.add || (rel != LoopTest::NE && c.down))
+        return false;
+      u64 s = absStep();
+      if ((rel != LoopTest::NE && step <= 0) || !s || s > 0xffff || (s & (s - 1)))
+        return false;
+    }
     irLoopBody(f, H, L, in, &body, &f->rpo);
     if (inLoop(n))
       return false;
@@ -251,30 +262,68 @@ struct Unroller {
         return false;
     return true;
   }
-  // i + step cannot wrap while i < n
+  // (n - i0) is a multiple of |step| (so i += step reaches n without missing it)
+  RIVR_NOINLINE bool neAligned(Inst* i0) const {
+    u64 s = absStep();
+    if (s == 1)
+      return true;
+    i64 o0 = 0, on = 0;
+    Inst *b0 = addrBase(i0, o0), *bn = addrBase(n, on);
+    if (sameAddr(b0, bn) && !(((u64)on - (u64)o0) & (s - 1)))
+      return true;
+    if (s <= 64 && pow2Align(i0) >= s && pow2Align(n) >= s)
+      return true;
+    if (s <= 64 && n->op == Op::Add) {
+      if (same(n->args[0], i0) && pow2Align(n->args[1]) >= s)
+        return true;
+      if (same(n->args[1], i0) && pow2Align(n->args[0]) >= s)
+        return true;
+    }
+    if (s <= 64 && n->op == Op::Sub && same(n->args[0], i0) && pow2Align(n->args[1]) >= s)
+      return true;
+    return false;
+  }
+  // i + step cannot wrap past n (for NE: reaches n without missing it)
   RIVR_NOINLINE bool noWrap() {
+    if (rel == LoopTest::NE)
+      return neAligned(iv->args[pk]);
+    u64 mask = lowMask(M.wordBits);
+    if (rel == LoopTest::LE) {
+      u64 lim = (lt == Op::LtU ? mask : (mask >> 1)) - (u64)step;
+      if (n->op == Op::Const)
+        return lt == Op::LtU ? ((u64)n->imm & mask) <= lim : n->imm <= (i64)lim;
+      if (n->op == Op::ZExt && n->imm > 0 && n->imm < M.wordBits)
+        return lowMask((u32)n->imm) <= lim;
+      if (n->op == Op::SExt && lt == Op::LtS && n->imm > 0 && n->imm < M.wordBits)
+        return lowMask((u32)n->imm - 1) <= lim;
+      if (n->op == Op::And && n->args[1]->op == Op::Const)
+        return ((u64)n->args[1]->imm & mask) <= lim;
+      if (n->op == Op::ShrL && n->args[1]->op == Op::Const && n->args[1]->imm > 0 && n->args[1]->imm < M.wordBits)
+        return (mask >> (u32)n->args[1]->imm) <= lim;
+      return false;
+    }
     if (step == 1)
       return true;
     if (n->op != Op::Const)
       return false;
-    u64 mask = lowMask(M.wordBits);
     if (lt == Op::LtU)
       return ((u64)n->imm & mask) <= mask - (u64)(step - 1);
     i64 maxS = (i64)(mask >> 1);
     return n->imm <= maxS - (step - 1);
   }
-  // exact trip count when both bounds are constants and i0 < n, else 0
+  // exact trip count when both bounds are constants and the loop terminates without wrap, else 0
   RIVR_NOINLINE u64 constTrips() {
     Inst* i0 = iv->args[pk];
     u64 t;
     return !down && i0->op == Op::Const && n->op == Op::Const &&
-                   ::constTrips(i0->imm, step, n->imm, LoopTest::LT, false, lt == Op::LtS, M.wordBits, false, t)
+                   ::constTrips(i0->imm, step, n->imm, rel, false, lt == Op::LtS, M.wordBits, false, t)
                ? t
                : 0;
   }
 
-  // i0 < n (0 < i0 for a countdown) holds on entry: a branch on it into H or a dominator of P, the
-  // blocks between entered only from their dominator or over back edges
+  // entry condition (i0 < n, i0 <= n, i0 != n, or 0 < i0 for countdown) holds on entry:
+  // a branch on it into H or a dominator of P, the blocks between entered only from their
+  // dominator or over back edges
   RIVR_NOINLINE bool guarded(Inst* i0) {
     if (constTrips())
       return true;
@@ -288,20 +337,36 @@ struct Unroller {
           return false;
         continue;
       }
-      bool less = q->op == lt && t->tgt[0] == c;
-      bool le = q->op == (lt == Op::LtS ? Op::LeS : Op::LeU) && t->tgt[1] == c;
-      if (less || le) {
-        Inst *a = q->args[le], *b = q->args[less];
-        if (!down && same(a, i0) && same(b, n))
+      if (rel == LoopTest::NE) {
+        bool neq = (q->op == Op::Ne && t->tgt[0] == c) || (q->op == Op::Eq && t->tgt[1] == c) ||
+                   ((q->op == Op::LtS || q->op == Op::LtU) && t->tgt[0] == c) ||
+                   ((q->op == Op::LeS || q->op == Op::LeU) && t->tgt[1] == c);
+        if (neq && ((same(q->args[0], i0) && same(q->args[1], n)) || (same(q->args[0], n) && same(q->args[1], i0))))
           return true;
-        // A positive countdown cannot wrap. Match any extension on both tests.
-        if (down && same(a, n)) {
-          bool match = down == inc ? same(b, i0)
-                                   : b->op == down->op && b->imm == down->imm && same(b->args[0], i0);
-          if (match) {
-            count = b;
+      } else {
+        Op leOp = lt == Op::LtS ? Op::LeS : Op::LeU;
+        bool less = q->op == lt && t->tgt[0] == c;
+        bool le = q->op == leOp && t->tgt[1] == c;
+        if (less || le) {
+          Inst *a = q->args[le], *b = q->args[less];
+          if (!down && same(a, i0) && same(b, n))
             return true;
+          // A positive countdown cannot wrap. Match any extension on both tests.
+          if (down && same(a, n)) {
+            bool match = down == inc ? same(b, i0)
+                                     : b->op == down->op && b->imm == down->imm && same(b->args[0], i0);
+            if (match) {
+              count = b;
+              return true;
+            }
           }
+        }
+        if (rel == LoopTest::LE && !down) {
+          bool leT = q->op == leOp && t->tgt[0] == c;
+          bool ltF = q->op == lt && t->tgt[1] == c;
+          if ((leT && same(q->args[0], i0) && same(q->args[1], n)) ||
+              (ltF && same(q->args[1], i0) && same(q->args[0], n)))
+            return true;
         }
       }
       if (!d->id)
@@ -337,19 +402,45 @@ struct Unroller {
       }
   }
 
-  // the unrolled loop's steps: the trip count ceil((n - i0) / s) over K
-  // (0 unless i0 < n), without overflow for every n - i0
+  // the unrolled loop's steps: trip count over K (0 when the entry/alignment/bound guard fails),
+  // without overflow
   RIVR_NOINLINE Inst* steps(Block* b, u32 K) {
-    Inst *i0 = iv->args[pk], *d = make(b, Op::Sub, IT_W, n, i0);
-    if (step > 1) {
-      Inst* _h0 = k(b, log2u((u64)step));
+    Inst* i0 = iv->args[pk];
+    u64 s = absStep();
+    Inst *span = make(b, Op::Sub, IT_W, step < 0 ? i0 : n, step < 0 ? n : i0), *d = span;
+    if (rel == LoopTest::NE) {
+      if (s > 1)
+        d = make(b, Op::ShrL, IT_W, d, k(b, log2u(s)));
+    } else if (rel == LoopTest::LE) {
+      if (s > 1)
+        d = make(b, Op::ShrL, IT_W, d, k(b, log2u(s)));
+      d = make(b, Op::Add, IT_W, d, k(b, 1));
+    } else if (s > 1) {
+      Inst* _h0 = k(b, log2u(s));
       Inst* q = make(b, Op::ShrL, IT_W, make(b, Op::Sub, IT_W, d, k(b, 1)), _h0);
       d = make(b, Op::Add, IT_W, q, k(b, 1));
     }
     tc = d;
     Inst* m = make(b, Op::ShrL, IT_W, d, k(b, log2u(K)));
-    if (!grd)
-      m = make(b, Op::And, IT_W, m, make(b, Op::Neg, IT_W, make(b, lt, IT_W, i0, n)));
+    if (!grd) {
+      if (rel == LoopTest::NE) {
+        if (s > 1 && !neAligned(i0)) {
+          Inst* rem = make(b, Op::And, IT_W, span, k(b, (i64)(s - 1)));
+          m = make(b, Op::And, IT_W, m, make(b, Op::Neg, IT_W, make(b, Op::Eq, IT_W, rem, k(b, 0))));
+        }
+      } else if (rel == LoopTest::LE) {
+        Op le = lt == Op::LtS ? Op::LeS : Op::LeU;
+        Inst* ok = make(b, le, IT_W, i0, n);
+        if (!noWrap()) {
+          u64 mask = lowMask(M.wordBits);
+          i64 lim = (i64)((lt == Op::LtU ? mask : (mask >> 1)) - s);
+          ok = make(b, Op::And, IT_W, ok, make(b, le, IT_W, n, k(b, lim)));
+        }
+        m = make(b, Op::And, IT_W, m, make(b, Op::Neg, IT_W, ok));
+      } else {
+        m = make(b, Op::And, IT_W, m, make(b, Op::Neg, IT_W, make(b, lt, IT_W, i0, n)));
+      }
+    }
     return m;
   }
 
@@ -548,7 +639,7 @@ struct Unroller {
       zero = down ? nullptr : k(PE, 0);
       limit = down ? k(PE, K - 1) : zero;
       // The Kth iteration starts at (K - 1) * step. Round only on the long path.
-      if (positive && !grd && !inc->imm && log2u(K) + log2u((u64)step) < M.wordBits) {
+      if (rel == LoopTest::LT && positive && !grd && !inc->imm && log2u(K) + log2u((u64)step) < M.wordBits) {
         Inst *init = iv->args[pk], *span = make(PE, Op::Sub, IT_W, n, init);
         enter = make(PE, Op::LtU, IT_W, k(PE, (K - 1) * step), span);
         setup = block(at);
@@ -710,17 +801,20 @@ struct Unroller {
       if (setup != PE)
         br(setup, H0);
       // closed-form exit value of the counted IV after m unrolled iterations
-      u32 sh = step > 1 ? log2u(K) + log2u((u64)step) : 0;
+      u64 s = absStep();
+      u32 sh = s > 1 ? log2u(K) + log2u(s) : 0;
       if (!iExit && !down && !inc->imm && sh < M.wordBits) {
-        Inst* delta = step == 1 ? make(R, Op::And, IT_W, tc, k(R, -(i64)K))
-                                : make(R, Op::Shl, IT_W, m, k(R, sh));
-        iExit = make(R, Op::Add, IT_W, iv->args[pk], delta);
+        Inst* delta = s == 1 ? make(R, Op::And, IT_W, tc, k(R, -(i64)K))
+                             : make(R, Op::Shl, IT_W, m, k(R, sh));
+        iExit = make(R, step < 0 ? Op::Sub : Op::Add, IT_W, iv->args[pk], delta);
       }
       if (grd)
         br(R, RJ);
-      else if (iExit)
-        condbr(R, make(R, lt, IT_W, iExit, n), RJ, XE);
-      else if (cont)
+      else if (iExit) {
+        Op rcmp = rel == LoopTest::NE ? Op::Ne : rel == LoopTest::LE ? (lt == Op::LtS ? Op::LeS : Op::LeU)
+                                                                     : lt;
+        condbr(R, make(R, rcmp, IT_W, iExit, n), RJ, XE);
+      } else if (cont)
         condbr(R, mapped(cmp), RJ, XE);
       else
         condbr(R, mapped(cmp), XE, RJ);
@@ -848,7 +942,7 @@ bool unrollRuntime(IRModule& m, IRFunc* f) {
       continue;
     u32 maxOps = exact ? UNROLL_CONST_OPS : UNROLL_OPS;
     u32 K = m.unroll;
-    if (!exact && !u.down)
+    if (!exact && !u.down && u.step > 0)
       if (Inst* i0 = u.iv->args[u.pk]; i0->op == Op::Const && i0->imm == 0) {
         i64 bound = -1;
         if ((u.n->op == Op::RemS || u.n->op == Op::RemU) && u.n->args[1]->op == Op::Const && u.n->args[1]->imm > 0)
@@ -856,7 +950,9 @@ bool unrollRuntime(IRModule& m, IRFunc* f) {
         else if (u.n->op == Op::And && u.n->args[1]->op == Op::Const && u.n->args[1]->imm >= 0)
           bound = u.n->args[1]->imm;
         if (bound >= 0) {
-          u64 trips = bound ? ((u64)bound + (u64)u.step - 1) / (u64)u.step : 0;
+          u64 trips = u.rel == LoopTest::LE ? (u64)bound / (u64)u.step + 1
+                      : bound               ? ((u64)bound + (u64)u.step - 1) / (u64)u.step
+                                            : 0;
           while (K >= 2 && trips < 2 * (u64)K)
             K /= 2;
           if (K < 2)

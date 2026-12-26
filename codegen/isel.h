@@ -475,8 +475,6 @@ struct ISel {
   virtual u32 tailReg() { return ~0u; }
   bool frameEscapes = false;
   static bool sameLoc(const ArgLoc& a, const ArgLoc& b);
-  // x reaches memory only as the address of its own accesses
-  static bool escapes(Inst* x);
   // the call in tail position b ends with, if a sibling call
   // (or one branching to a block that only returns, the call's result
   // through a phi: the returns merged, as inlining leaves them)
@@ -609,6 +607,13 @@ struct ISel {
   static bool vecTestsOnly(Inst* x);
   static bool vecFusedEq(Inst* e);
   static bool vecFusedMaskAcc(Inst* e);
+  static bool disjSlotGlobal(Inst* a, Inst* b);
+  static bool touchesMemory(Op op);
+  bool hasVecOps() const;
+  // group adjacent narrowing VStores (2-way 8B or 4-way 4B) into 16B packs
+  void groupNarrowVStores(Vec<u32>& gid, Vec<u8>& gpos, Vec<u8>& glen,
+                          bool (*ok)(Inst*, void*), bool (*match)(Inst*, Inst*, u32, u32, void*),
+                          u32 (*onGroup)(Inst*, void*), void* ctx);
   // the block of b's jump table, its entries the successors' offsets
   u32 table(Block* b);
   enum : u8 { JT_IDX = 1,         // indexed load: ld e, [t + idx/s (<< 2)] with base/index/shift

@@ -76,6 +76,72 @@ struct SchedPool {
   Vec<Edge> scEs, scBk;
   Vec<u8> scDone, simDone;
   Vec<u32> cUses, cDefs, cAddr, rOrder, rSeq, rAt;
+  Vec<Ev> memEvs;
+  Vec<u32> slotHead, slotTouched, dataKeys, dataHead, dataTouched, unkStores, unkLoads, roLoads;
+
+  RIVR_NOINLINE void trimScratch() {
+    const TrimVec vecs[] = {
+        TRIM_VEC(nodes),
+        TRIM_VEC(first),
+        TRIM_VEC(regs),
+        TRIM_VEC(rlat),
+        TRIM_VEC(flag),
+        TRIM_VEC(taken),
+        TRIM_VEC(liveOut),
+        TRIM_VEC(liveEnd),
+        TRIM_VEC(lGen),
+        TRIM_VEC(lKill),
+        TRIM_VEC(lIn),
+        TRIM_VEC(lLive),
+        TRIM_VEC(rOut),
+        TRIM_VEC(stamp),
+        TRIM_VEC(lastLive),
+        TRIM_VEC(useHead),
+        TRIM_VEC(deadHead),
+        TRIM_VEC(lastDef),
+        TRIM_VEC(evs),
+        TRIM_VEC(edges),
+        TRIM_VEC(brks),
+        TRIM_VEC(carried),
+        TRIM_VEC(exposed),
+        TRIM_VEC(lhs),
+        TRIM_VEC(mem),
+        TRIM_VEC(gid),
+        TRIM_VEC(gpos),
+        TRIM_VEC(lhs0),
+        TRIM_VEC(lhsFrom),
+        TRIM_VEC(scSucc0),
+        TRIM_VEC(scNpred),
+        TRIM_VEC(scReady),
+        TRIM_VEC(scCand),
+        TRIM_VEC(scHeight),
+        TRIM_VEC(scH1),
+        TRIM_VEC(simReady),
+        TRIM_VEC(scEs),
+        TRIM_VEC(scBk),
+        TRIM_VEC(scDone),
+        TRIM_VEC(simDone),
+        TRIM_VEC(cUses),
+        TRIM_VEC(cDefs),
+        TRIM_VEC(cAddr),
+        TRIM_VEC(rOrder),
+        TRIM_VEC(rSeq),
+        TRIM_VEC(rAt),
+        TRIM_VEC(memEvs),
+        TRIM_VEC(slotTouched),
+        TRIM_VEC(dataTouched),
+        TRIM_VEC(unkStores),
+        TRIM_VEC(unkLoads),
+        TRIM_VEC(roLoads),
+    };
+    trimVecs(vecs, countof(vecs));
+    if (slotHead.cap > 1024)
+      slotHead.reset();
+    if (dataKeys.cap > 1024) {
+      dataKeys.reset();
+      dataHead.reset();
+    }
+  }
 };
 
 struct Sched {
@@ -138,6 +204,15 @@ struct Sched {
   Vec<u32>& rOrder;
   Vec<u32>& rSeq;
   Vec<u32>& rAt;
+  Vec<Ev>& memEvs;
+  Vec<u32>& slotHead;
+  Vec<u32>& slotTouched;
+  Vec<u32>& dataKeys;
+  Vec<u32>& dataHead;
+  Vec<u32>& dataTouched;
+  Vec<u32>& unkStores;
+  Vec<u32>& unkLoads;
+  Vec<u32>& roLoads;
   u32 gslot = 0;
   // a dispatch group: its cycle, number and next slot, the instructions dispatched
   struct Grp {
@@ -153,7 +228,9 @@ struct Sched {
         gpos(p.gpos), lhs0(p.lhs0), lhsFrom(p.lhsFrom), scSucc0(p.scSucc0), scNpred(p.scNpred),
         scReady(p.scReady), scCand(p.scCand), scHeight(p.scHeight), scH1(p.scH1), simReady(p.simReady),
         scEs(p.scEs), scBk(p.scBk), scDone(p.scDone), simDone(p.simDone), cUses(p.cUses), cDefs(p.cDefs),
-        cAddr(p.cAddr), rOrder(p.rOrder), rSeq(p.rSeq), rAt(p.rAt) {
+        cAddr(p.cAddr), rOrder(p.rOrder), rSeq(p.rSeq), rAt(p.rAt), memEvs(p.memEvs), slotHead(p.slotHead),
+        slotTouched(p.slotTouched), dataKeys(p.dataKeys), dataHead(p.dataHead), dataTouched(p.dataTouched),
+        unkStores(p.unkStores), unkLoads(p.unkLoads), roLoads(p.roLoads) {
     nodes.clear();
     first.clear();
     regs.clear();
@@ -474,9 +551,6 @@ struct Sched {
     }
     u32 sl = C.of(OC_STORE).lat, fsl = C.of(OC_FSTORE).lat;
     lhs.clear();
-    static thread_local Vec<Ev> memEvs;
-    static thread_local Vec<u32> slotHead, slotTouched, dataKeys, dataHead, dataTouched;
-    static thread_local Vec<u32> unkStores, unkLoads, roLoads;
     memEvs.clear();
     slotTouched.clear();
     dataTouched.clear();
@@ -1207,6 +1281,7 @@ bool schedule(MFunc& f, Target& T, const CpuModel& C, u64* est) {
   static thread_local SchedPool pool;
   Sched s(f, T, C, pool);
   s.run(est);
+  pool.trimScratch();
   return true;
 }
 

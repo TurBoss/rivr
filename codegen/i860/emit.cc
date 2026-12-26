@@ -309,6 +309,7 @@ namespace {
 struct I860Emitter : Emitter {
   I860& T;
   I860Emitter(I860& t, MFunc& fn, Obj& ob) : Emitter(fn, ob), T(t) {}
+  const RegInfo* regInfo() override { return &T.ri; }
 
   bool isJump(const MInst& m) override { return m.op == P_J; }
   bool isCondBr(const MInst& m) override { return m.op == CMPBR || m.op == BLA; }

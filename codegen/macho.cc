@@ -266,12 +266,14 @@ struct NList {
   u64 value;
 };
 
-RIVR_NOINLINE void putNList(Vec<u8>& b, const NList& s) {
-  put32(b, s.strx);
-  b.push(s.type);
-  b.push(s.sect);
-  put16(b, s.desc);
-  put64(b, s.value);
+RIVR_NOINLINE void emitNLists(Vec<u8>& b, const Vec<NList>& list, bool be, bool is64) {
+  for (const NList& s : list) {
+    putN(b, s.strx, 4, be);
+    b.push(s.type);
+    b.push(s.sect);
+    putN(b, s.desc, 2, be);
+    putN(b, s.value, is64 ? 8 : 4, be);
+  }
 }
 
 static void buildMachoNLists(const Obj& o, ObjTarget& T, const Layout& L, u8 textSect, u8 roSect, u8 dataSect,
@@ -314,13 +316,10 @@ static void buildMachoNLists(const Obj& o, ObjTarget& T, const Layout& L, u8 tex
 RIVR_NOINLINE void putSymTable(Vec<u8>& img, u32 symOff, const Vec<NList>& locals, const Vec<NList>& extdefs,
                                const Vec<u8>& strtab, const Vec<NList>* undefs = nullptr) {
   padTo(img, symOff);
-  for (const NList& s : locals)
-    putNList(img, s);
-  for (const NList& s : extdefs)
-    putNList(img, s);
+  emitNLists(img, locals, false, true);
+  emitNLists(img, extdefs, false, true);
   if (undefs)
-    for (const NList& s : *undefs)
-      putNList(img, s);
+    emitNLists(img, *undefs, false, true);
   appendBytes(img, strtab.p, strtab.n);
 }
 
@@ -330,24 +329,35 @@ struct MachSec {
   u32 offset, align, reloff, nreloc, flags;
 };
 
+RIVR_NOINLINE u64 appendDwarfSecs(const Vec<DebugSection>& dsecs, u64 va, u64 fileOff, Vec<MachSec>& out) {
+  u64 raw = 0;
+  for (u32 k = 0; k < dsecs.n; k++)
+    if (dsecs[k].data.n) {
+      out.push(MachSec{dwarfSectNames[k], "__DWARF", va + raw, dsecs[k].data.n, (u32)(fileOff + raw), 0, 0, 0, S_ATTR_DEBUG});
+      raw += dsecs[k].data.n;
+    }
+  return raw;
+}
+
 RIVR_NOINLINE void putSegment(Vec<u8>& b, const char* name, u64 vmaddr, u64 vmsize, u64 fileoff, u64 filesize, u32 maxprot, u32 initprot,
-                              const Vec<MachSec>& secs) {
-  u32 h[] = {LC_SEGMENT_64, 72 + secs.n * 80};
-  putWords(b, h);
+                              const Vec<MachSec>& secs, bool be = false, bool is64 = true) {
+  u32 w = is64 ? 8 : 4;
+  putN(b, is64 ? LC_SEGMENT_64 : LC_SEGMENT, 4, be);
+  putN(b, (is64 ? 72u : 56u) + secs.n * (is64 ? 80u : 68u), 4, be);
   putName16(b, name);
-  put64le(b, vmaddr);
-  put64le(b, vmsize);
-  put64le(b, fileoff);
-  put64le(b, filesize);
-  u32 t[] = {maxprot, initprot, secs.n, 0};
-  putWords(b, t);
+  for (u64 v : {vmaddr, vmsize, fileoff, filesize})
+    putN(b, v, w, be);
+  for (u32 v : {maxprot, initprot, secs.n, 0u})
+    putN(b, v, 4, be);
   for (const MachSec& s : secs) {
     putName16(b, s.sect);
     putName16(b, s.seg);
-    put64le(b, s.addr);
-    put64le(b, s.size);
-    u32 sw[] = {s.offset, s.align, s.reloff, s.nreloc, s.flags, 0, 0, 0};
-    putWords(b, sw);
+    putN(b, s.addr, w, be);
+    putN(b, s.size, w, be);
+    for (u32 v : {s.offset, s.align, s.reloff, s.nreloc, s.flags, 0u, 0u})
+      putN(b, v, 4, be);
+    if (is64)
+      putN(b, 0, 4, be);
   }
 }
 
@@ -460,18 +470,18 @@ void buildRebaseOps(Vec<u8>& out, const Obj& o, const Layout& L, u32 dataSegIdx)
     out.push((u8)0);
 }
 
-RIVR_NOINLINE void putDylibCmd(Vec<u8>& b, u32 cmd, std::string_view name, u32 curVer, u32 compatVer) {
-  u32 sz = (u32)alignUp(24 + name.size() + 1, 8);
-  put32le(b, cmd);
-  put32le(b, sz);
-  put32le(b, 24);
-  put32le(b, 2);
-  put32le(b, curVer);
-  put32le(b, compatVer);
+RIVR_NOINLINE void emitNamedCmd(Vec<u8>& b, u32 cmd, std::initializer_list<u32> head, std::string_view name, u32 align, bool be) {
+  u32 at = b.n, sz = (u32)alignUp(8 + (u32)head.size() * 4 + name.size() + 1, align);
+  putN(b, cmd, 4, be);
+  putN(b, sz, 4, be);
+  for (u32 v : head)
+    putN(b, v, 4, be);
   appendBytes(b, (const u8*)name.data(), (u32)name.size());
-  b.push((u8)0);
-  while (b.n % 8)
-    b.push((u8)0);
+  padTo(b, at + sz);
+}
+
+void putDylibCmd(Vec<u8>& b, u32 cmd, std::string_view name, u32 curVer, u32 compatVer) {
+  emitNamedCmd(b, cmd, {24, 2, curVer, compatVer}, name, 8, false);
 }
 
 // Prefix trie for LC_DYLD_EXPORTS_TRIE (sorted exports)
@@ -826,16 +836,7 @@ RIVR_NOINLINE bool writeMachoImage(const char* path, Obj& o, ObjTarget& T, u64 b
   u64 dwarfFileOff = textSegSize + dataFileSize;
   u64 dwarfVA = base + textSegSize + dataVmSize;
   Vec<MachSec> dwarfSecs;
-  u64 dwarfRawSize = 0;
-  if (hasDwarf) {
-    for (u32 k = 0; k < dsecs.n; k++) {
-      if (!dsecs[k].data.n)
-        continue;
-      dwarfSecs.push(MachSec{dwarfSectNames[k], "__DWARF", dwarfVA + dwarfRawSize, dsecs[k].data.n,
-                             (u32)(dwarfFileOff + dwarfRawSize), 0, 0, 0, S_ATTR_DEBUG});
-      dwarfRawSize += dsecs[k].data.n;
-    }
-  }
+  u64 dwarfRawSize = hasDwarf ? appendDwarfSecs(dsecs, dwarfVA, dwarfFileOff, dwarfSecs) : 0;
   u64 dwarfFileSize = hasDwarf ? alignUp(dwarfRawSize, page) : 0;
   u64 dwarfVmSize = dwarfFileSize;
   u64 linkeditOff = dwarfFileOff + dwarfFileSize;
@@ -936,14 +937,8 @@ RIVR_NOINLINE bool writeMachoImage(const char* path, Obj& o, ObjTarget& T, u64 b
   }
   putSymtabs(img, symOff, locals.n, extdefs.n, strOff, strtab.n);
 
-  if (isExec) {
-    const char* dyld = "/usr/lib/dyld";
-    u32 w[] = {LC_LOAD_DYLINKER, 32, 12};
-    putWords(img, w);
-    appendBytes(img, (const u8*)dyld, (u32)strlen(dyld) + 1);
-    while (img.n % 8)
-      img.push((u8)0);
-  }
+  if (isExec)
+    emitNamedCmd(img, LC_LOAD_DYLINKER, {12}, "/usr/lib/dyld", 8, false);
   {
     u32 w[] = {LC_UUID, 24};
     putWords(img, w);
@@ -1078,12 +1073,8 @@ RIVR_NOINLINE bool writeMachoPpc(const char* path, Obj& o, ObjTarget& T, u64 bas
   Vec<DebugSection> dsecs;
   if (debug)
     buildDwarf(o, T, L, dsecs);
-  u64 dwarfOff = textSize + dataSize, dwarfVA = L.relroVA + dataMem, dwarfRaw = 0;
-  for (u32 k = 0; k < dsecs.n; k++)
-    if (dsecs[k].data.n) {
-      dwarf.push(MachSec{dwarfSectNames[k], "__DWARF", dwarfVA + dwarfRaw, dsecs[k].data.n, (u32)(dwarfOff + dwarfRaw), 0, 0, 0, S_ATTR_DEBUG});
-      dwarfRaw += dsecs[k].data.n;
-    }
+  u64 dwarfOff = textSize + dataSize, dwarfVA = L.relroVA + dataMem;
+  u64 dwarfRaw = appendDwarfSecs(dsecs, dwarfVA, dwarfOff, dwarf);
   u64 dwarfSize = alignUp(dwarfRaw, page), linkOff = dwarfOff + dwarfSize;
 
   Vec<NList> locals, extdefs;
@@ -1106,17 +1097,7 @@ RIVR_NOINLINE bool writeMachoPpc(const char* path, Obj& o, ObjTarget& T, u64 bas
   auto put = [&](Vec<u8>& b, u64 v) { putN(b, v, 4, true); };
   auto segment = [&](const char* name, u64 va, u64 mem, u64 off, u64 size, u32 prot, const Vec<MachSec>& secs) {
     ncmds++;
-    put(cmds, LC_SEGMENT);
-    put(cmds, 56 + secs.n * 68);
-    putName16(cmds, name);
-    for (u64 v : {va, mem, off, size, (u64)(prot ? 7 : 0), (u64)prot, (u64)secs.n, (u64)0})
-      put(cmds, v);
-    for (const MachSec& s : secs) {
-      putName16(cmds, s.sect);
-      putName16(cmds, s.seg);
-      for (u64 v : {s.addr, s.size, (u64)s.offset, (u64)s.align, (u64)0, (u64)0, (u64)s.flags, (u64)0, (u64)0})
-        put(cmds, v);
-    }
+    putSegment(cmds, name, va, mem, off, size, prot ? 7u : 0u, prot, secs, true, false);
   };
   segment("__PAGEZERO", 0, page, 0, 0, 0, Vec<MachSec>());  // else mmap gives it out
   segment("__TEXT", base, textSize, 0, textSize, 5, text);
@@ -1130,19 +1111,12 @@ RIVR_NOINLINE bool writeMachoPpc(const char* path, Obj& o, ObjTarget& T, u64 bas
   for (u64 v : {(u64)LC_SYMTAB, (u64)24, linkOff, (u64)nsyms, linkOff + nsyms * 12 + indirect, (u64)names.n})
     put(cmds, v);
   if (dyn) {
-    auto named = [&](u32 cmd, std::initializer_list<u32> head, std::string_view s) {
-      u32 at = cmds.n, size = cmdSize(8 + head.size() * 4, s);
+    emitNamedCmd(cmds, LC_LOAD_DYLINKER, {12}, dyld, 4, true);
+    ncmds++;
+    for (std::string_view s : imp.libs) {
+      emitNamedCmd(cmds, LC_LOAD_DYLIB, {24, 0, 0, 0}, s, 4, true);
       ncmds++;
-      put(cmds, cmd);
-      put(cmds, size);
-      for (u32 v : head)
-        put(cmds, v);
-      appendBytes(cmds, (const u8*)s.data(), s.size());
-      padTo(cmds, at + size);
-    };
-    named(LC_LOAD_DYLINKER, {12}, dyld);
-    for (std::string_view s : imp.libs)
-      named(LC_LOAD_DYLIB, {24, 0, 0, 0}, s);
+    }
     ncmds++;
     for (u64 v : {(u64)LC_DYSYMTAB, (u64)80, (u64)0, (u64)locals.n, (u64)locals.n, (u64)extdefs.n, (u64)locals.n + extdefs.n,
                   (u64)undefs.n, (u64)0, (u64)0, (u64)0, (u64)0, (u64)0, (u64)0, linkOff + nsyms * 12, (u64)undefs.n,
@@ -1174,13 +1148,7 @@ RIVR_NOINLINE bool writeMachoPpc(const char* path, Obj& o, ObjTarget& T, u64 bas
     appendBytes(img, d.data.p, d.data.n);
   padTo(img, linkOff);
   for (const Vec<NList>* v : {&locals, &extdefs, &undefs})
-    for (const NList& s : *v) {
-      put(img, s.strx);
-      img.push(s.type);
-      img.push(s.sect);
-      putN(img, s.desc, 2, true);
-      put(img, s.value);
-    }
+    emitNLists(img, *v, true, false);
   for (u32 k = 0; k < undefs.n && dyn; k++)
     put(img, locals.n + extdefs.n + k);
   appendBytes(img, names.p, names.n);

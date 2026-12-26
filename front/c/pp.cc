@@ -694,11 +694,13 @@ struct PP {
     }
   }
 
-  static Sym pathKey(const char* path) {
-    struct stat st;
-    if (stat(path, &st) == 0 && st.st_ino) {
+  static Sym pathKey(const char* path, const struct stat* st = nullptr) {
+    struct stat bufSt;
+    if (!st && stat(path, &bufSt) == 0)
+      st = &bufSt;
+    if (st && st->st_ino) {
       char buf[48];
-      snprintf(buf, sizeof buf, "%llu:%llu", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino);
+      snprintf(buf, sizeof buf, "%llu:%llu", (unsigned long long)st->st_dev, (unsigned long long)st->st_ino);
       return strtab.intern(buf);
     }
     // Windows' stat() has no inode numbers
@@ -713,12 +715,13 @@ struct PP {
     srcFiles.push(sf);
     return srcFiles.n - 1;
   }
-  void include(const char* path, const Loc& l) {
+  void include(const char* path, const Loc& l, Sym pathSym = 0) {
     // a header of mutually including files without guards
     const u32 maxDepth = 200;
     if (++depth > maxDepth)
       cError(l, "#include nested too deeply");
-    Sym pathSym = pathKey(path);
+    if (!pathSym)
+      pathSym = pathKey(path);
     SrcFile sf;
     sf.name = path;
     u32 len;
@@ -730,25 +733,36 @@ struct PP {
     Src& s = srcs.add();
     s.f = f;
   }
-  static bool exists(const char* p) {
+  static bool exists(const char* p, struct stat* out = nullptr) {
     struct stat st;
-    return stat(p, &st) == 0 && !S_ISDIR(st.st_mode);
+    if (stat(p, &st) != 0 || S_ISDIR(st.st_mode))
+      return false;
+    if (out)
+      *out = st;
+    return true;
   }
   // the header's path: the includer's directory for "name", then the search
   // path; after: the directories behind the includer's (#include_next)
-  const char* find(std::string_view name, bool quote, const char* from, bool after) {
+  const char* find(std::string_view name, bool quote, const char* from, bool after, Sym* key = nullptr) {
+    auto found = [&](const StrBuf& b, const struct stat& st) {
+      const char* p = S(b.intern());
+      if (key)
+        *key = pathKey(p, &st);
+      return p;
+    };
+    struct stat st;
     StrBuf b;
     if (name.size() && name[0] == '/') {
       b.put(name);
-      return exists(b.c_str()) ? S(b.intern()) : nullptr;
+      return exists(b.c_str(), &st) ? found(b, st) : nullptr;
     }
     std::string_view dir(from);
     size_t cut = dir.rfind('/');
     dir = cut == std::string_view::npos ? std::string_view(".") : dir.substr(0, cut);
     if (quote && !after) {
       b.put(dir).put('/').put(name);
-      if (exists(b.c_str()))
-        return S(b.intern());
+      if (exists(b.c_str(), &st))
+        return found(b, st);
     }
     u32 k = 0;
     if (after) {
@@ -770,8 +784,8 @@ struct PP {
     for (; k < dirs.n; k++) {
       b.clear();
       b.put(dirs[k]).put('/').put(name);
-      if (exists(b.c_str()))
-        return S(b.intern());
+      if (exists(b.c_str(), &st))
+        return found(b, st);
     }
     return nullptr;
   }
@@ -1044,11 +1058,24 @@ struct PP {
       cError(l, "macro expansion exceeded token limit");
   }
   // the body [from, to) with the arguments in place (6.10.3)
-  void subst(Macro* m, u32 from, u32 to, Vec<Vec<CTok>>& av, bool all, Vec<CTok>& out, const Loc& loc, bool inVaOpt = false) {
+  void subst(Macro* m, u32 from, u32 to, Vec<Vec<CTok>>& av, bool all, Vec<CTok>& out, const Loc& loc,
+             Vec<Vec<CTok>>& expArgs, Vec<u8>& hasExp, bool inVaOpt = false) {
     const Vec<CTok>& b = m->body;
     bool glue = false;     // the next token joins the last one
     bool nothing = false;  // ... which was an empty argument
     bool space = false;    // an empty one had white space before it
+    auto expandArg = [&](u32 p) -> const Vec<CTok>& {
+      if (!hasExp.n) {
+        expArgs.resize(av.n);
+        hasExp.resize(av.n);
+      }
+      if (!hasExp[p]) {
+        hasExp[p] = 1;
+        if (av[p].n)
+          expandAll(av[p], expArgs[p]);
+      }
+      return expArgs[p];
+    };
     auto add = [&](const CTok& t) {
       countExp(1, loc);
       if (glue && out.n && !nothing && cxx && out.back().k == T_STR && t.k == T_IDENT) {
@@ -1096,15 +1123,15 @@ struct PP {
               for (const CTok& x : a)
                 out.push(x);
             } else {
-              Vec<CTok> e;
-              expandAll(a, e);
+              const Vec<CTok>& e = expandArg((u32)p);
               if (!e.n) {
                 space |= a[0].sp;
               } else {
                 countExp(e.n, loc);
-                e[0].sp |= a[0].sp;
+                u32 at = out.n;
                 for (const CTok& x : e)
                   out.push(x);
+                out[at].sp |= a[0].sp;
               }
             }
           }
@@ -1123,12 +1150,8 @@ struct PP {
         if (e >= to)
           cError(t.loc, "unterminated __VA_OPT__");
         Vec<CTok> v;
-        if (av.back().n) {
-          Vec<CTok> vaExp;
-          expandAll(av.back(), vaExp);
-          if (vaExp.n)
-            subst(m, k + 2, e, av, all, v, loc, true);
-        }
+        if (av.back().n && expandArg(av.n - 1).n)
+          subst(m, k + 2, e, av, all, v, loc, expArgs, hasExp, true);
         if (!v.n) {
           nothing = e + 1 < to && b[e + 1].k == C_PASTE && !(glue && out.n && !nothing);
           glue = false;
@@ -1143,12 +1166,8 @@ struct PP {
         add(t);
         continue;
       }
-      Vec<CTok>& a = av[(u32)p];
       bool joined = glue || (k + 1 < to && b[k + 1].k == C_PASTE);
-      Vec<CTok> e;
-      if (!joined)
-        expandAll(a, e);
-      const Vec<CTok>& v = joined ? a : e;
+      const Vec<CTok>& v = joined ? av[(u32)p] : expandArg((u32)p);
       if (!v.n) {
         // an empty operand of ##: the other one stays as it is
         nothing = k + 1 < to && b[k + 1].k == C_PASTE && !(glue && out.n && !nothing);
@@ -1157,6 +1176,11 @@ struct PP {
       }
       addAll(v, t);
     }
+  }
+  void subst(Macro* m, u32 from, u32 to, Vec<Vec<CTok>>& av, bool all, Vec<CTok>& out, const Loc& loc) {
+    Vec<Vec<CTok>> expArgs;
+    Vec<u8> hasExp;
+    subst(m, from, to, av, all, out, loc, expArgs, hasExp);
   }
   bool expand(const CTok& t, Macro* m) {
     if (m->special) {
@@ -1796,14 +1820,14 @@ struct PP {
       bool quote = false;
       if (!headerName(v, name, quote))
         cError(d.loc, "#include needs \"FILE\" or <FILE>");
-      const char* path = find(name.sv(), quote, f->path, isSym(d, sIncludeNext));
+      Sym p = 0;
+      const char* path = find(name.sv(), quote, f->path, isSym(d, sIncludeNext), &p);
       if (!path)
         cError(d.loc, "'%s' not found", name.c_str());
-      Sym p = pathKey(path);
       Sym g = getGuard(p);
       if (g == ONCE_GUARD || (g && macro(g)))
         return;
-      include(path, d.loc);
+      include(path, d.loc, p);
     } else if (isSym(d, sEmbed)) {
       spoilGuard(f);
       Vec<CTok> w;
@@ -1973,10 +1997,12 @@ void cPreprocess(const char* path, std::string_view defs, const Vec<const char*>
   // srcs is a stack: push -include headers in reverse so includes[0] runs first
   for (u32 k = includes.n; k-- > 0;) {
     const char* inc = includes[k];
-    const char* found = pp.exists(inc) ? inc : pp.find(inc, true, path, false);
+    Sym p = 0;
+    struct stat st;
+    const char* found = pp.exists(inc, &st) ? (p = PP::pathKey(inc, &st), inc) : pp.find(inc, true, path, false, &p);
     if (!found)
       cError(Loc(), "cannot find header '%s'", inc);
-    pp.include(found, Loc());
+    pp.include(found, Loc(), p);
   }
   out.reserve(4096);
   for (t = pp.next(); t.k != T_EOF; t = pp.next()) {

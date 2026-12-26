@@ -1829,18 +1829,95 @@ bool ISel::sameLoc(const ArgLoc& a, const ArgLoc& b) {
   return a == b;
 }
 
-bool ISel::escapes(Inst* x) {
-  for (Inst* u : x->users) {
-    if (u->dead || u->op == Op::DbgValue)
-      continue;
-    bool mem = u->op == Op::Load || u->op == Op::VLoad || u->op == Op::Prefetch || u->op == Op::Store || u->op == Op::VStore;
-    if (mem && u->args[0] == x && !(u->args.n > 1 && u->args[1] == x))
-      continue;
-    if ((u->op == Op::Add || u->op == Op::Sub) && u->args[0] == x && isC(u->args[1]) && !escapes(u))
-      continue;
-    return true;
-  }
+bool ISel::disjSlotGlobal(Inst* a, Inst* b) {
+  return (a->op == Op::Slot || a->op == Op::Global) && (b->op == Op::Slot || b->op == Op::Global) &&
+         (a->op != b->op || a->imm != b->imm);
+}
+
+bool ISel::touchesMemory(Op op) {
+  return op == Op::Load || op == Op::Store || isMemEffect(op);
+}
+
+bool ISel::hasVecOps() const {
+  for (Block* b : f.blocks)
+    for (Inst* i : b->insts)
+      if (!i->dead && (isVecTy(i->ty) || i->op == Op::VStore || i->op == Op::VLen))
+        return true;
   return false;
+}
+
+RIVR_NOINLINE void ISel::groupNarrowVStores(Vec<u32>& gid, Vec<u8>& gpos, Vec<u8>& glen,
+                                            bool (*ok)(Inst*, void*), bool (*match)(Inst*, Inst*, u32, u32, void*),
+                                            u32 (*onGroup)(Inst*, void*), void* ctx) {
+  struct Open {
+    Inst* base;
+    i64 off0;
+    u32 size, n, L, want;
+    Inst* st[4];
+    u8 cnt;
+  };
+  for (Block* b : f.blocks) {
+    Vec<Open> open;
+    for (Inst* i : b->insts) {
+      if (i->dead)
+        continue;
+      if (i->op == Op::VStore) {
+        if (!ok || ok(i, ctx)) {
+          u32 n = i->imm >= 2 ? (u32)i->imm : 1;
+          u32 L = (u32)__builtin_ctz(laneBytes(i->args[1]->ty)), s = (u32)__builtin_ctz(i->size);
+          if (L == s + 1 || L == s + 2) {
+            u32 want = L == s + 1 ? 2u : 4u, step = (16u / want) * n;
+            i64 off;
+            Inst* base = addrBase(i->args[0], off);
+            for (u32 k = open.n; k-- > 0;)
+              if (open[k].base != base && !disjSlotGlobal(open[k].base, base))
+                open[k] = open[--open.n];
+            bool matched = false;
+            for (u32 k = 0; k < open.n; k++) {
+              Open& o = open[k];
+              if (o.base != base)
+                continue;
+              bool same = o.size == i->size && o.n == n && o.L == L && o.st[0]->args[1]->ty == i->args[1]->ty &&
+                          off == o.off0 + (i64)o.cnt * (i64)step && (!match || match(o.st[0], i, n, want, ctx));
+              if (same) {
+                o.st[o.cnt++] = i;
+                if (o.cnt == o.want) {
+                  u32 g = onGroup(o.st[0], ctx);
+                  for (u32 m = 0; m < o.want; m++) {
+                    gid[o.st[m]->id] = g;
+                    gpos[o.st[m]->id] = (u8)m;
+                    glen[o.st[m]->id] = (u8)o.want;
+                  }
+                  open[k] = open[--open.n];
+                }
+                matched = true;
+              } else {
+                open[k] = open[--open.n];
+              }
+              break;
+            }
+            if (!matched)
+              open.push(Open{base, off, i->size, n, L, want, {i, nullptr, nullptr, nullptr}, 1});
+            continue;
+          }
+        }
+        open.clear();
+      } else if (i->op == Op::VLoad) {
+        i64 loff;
+        Inst* lbase = addrBase(i->args[0], loff);
+        u32 ln = i->imm >= 2 ? (u32)i->imm : 1;
+        i64 lbytes = (i64)((16u >> ((u32)__builtin_ctz(laneBytes(i->ty)) - (u32)__builtin_ctz(i->size))) * ln);
+        for (u32 k = open.n; k-- > 0;) {
+          Open& o = open[k];
+          i64 sbytes = (i64)((16u / o.want) * o.n * o.cnt);
+          if (o.base == lbase ? (loff < o.off0 + sbytes && loff + lbytes > o.off0) : !disjSlotGlobal(o.base, lbase))
+            open[k] = open[--open.n];
+        }
+      } else if (touchesMemory(i->op)) {
+        open.clear();
+      }
+    }
+  }
 }
 
 // b's place among the predecessors of s
@@ -1889,6 +1966,13 @@ Inst* ISel::sibling(Block* b) {
       c = b->insts[k];
   if (!c || c->vol || (c->op != Op::Call && (c->op != Op::CallInd || tailReg() == ~0u)))
     return nullptr;
+  // never tail-call with a pointer derived from a local slot (its frame is torn down first)
+  if (f.slots.n)
+    for (u32 k = c->op == Op::CallInd ? 1 : 0; k < c->args.n; k++) {
+      Inst* o = addrObject(c->args[k]);
+      if (o && o->op == Op::Slot)
+        return nullptr;
+    }
   for (u32 k = b->insts.n - 1; k-- > 0 && b->insts[k] != c;)
     if (!b->insts[k]->dead && b->insts[k]->op == Op::CallRes && b->insts[k]->args[0] != c)
       return nullptr;
@@ -2446,7 +2530,7 @@ void ISel::run() {
   if (f.slots.n)
     for (Block* b : f.blocks)
       for (Inst* i : b->insts)
-        frameEscapes |= !i->dead && i->op == Op::Slot && escapes(i);
+        frameEscapes |= !i->dead && i->op == Op::Slot && addressEscapes(i, nullptr, &M);
   if (doFma)
     for (Block* b : f.blocks)
       fmaOperands(b);

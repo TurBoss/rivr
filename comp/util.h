@@ -396,6 +396,15 @@ struct Vec {
   const T* end() const { return p + n; }
 };
 
+template <class T>
+inline void trimVec(Vec<T>& v, u32 maxBytes = 16384) {
+  trimVecRaw(reinterpret_cast<VecRaw*>(&v), sizeof(T), maxBytes);
+}
+template <class T>
+inline void trimNestedVec(Vec<Vec<T>>& v, u32 maxOuter = 64, u32 maxInnerBytes = 4096) {
+  trimNestedVecRaw(reinterpret_cast<VecRaw*>(&v), sizeof(T), maxOuter, maxInnerBytes);
+}
+
 // growable array with N elements inline; spills to heap only when n > N
 template <class T, u32 N>
 struct SmallVec {

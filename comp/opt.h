@@ -593,6 +593,7 @@ struct Opt : OptEpochs {
   Vec<Inst*> sideInsts;
   Vec<ObjAddr> objAddrs;
   Vec<u32> addrSeen;
+  Vec<Inst*> objFound;
   u32 addrGen = 0;
   void writerIndex();
   Inst* const* objectAddrs(bool slot, u32 obj, u32& n);
@@ -1141,14 +1142,4 @@ struct Opt : OptEpochs {
   void run();
 };
 
-template <class T>
-static inline void trimScratchVec(Vec<T>& v, u32 maxBytes = 16384) {
-  static_assert(std::is_trivially_destructible<T>::value, "trimScratchVec requires POD T");
-  trimVecRaw(v.raw(), sizeof(T), maxBytes);
-}
-
-template <class T>
-static inline void trimNestedVec(Vec<Vec<T>>& v, u32 maxOuter = 64, u32 maxInnerBytes = 4096) {
-  static_assert(std::is_trivially_destructible<T>::value, "trimNestedVec requires POD T");
-  trimNestedVecRaw(v.raw(), sizeof(T), maxOuter, maxInnerBytes);
-}
+Opt& getOpt(IRModule& m, IRFunc* f);

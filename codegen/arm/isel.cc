@@ -178,13 +178,6 @@ struct Sel : ISel {
   }
   static u32 narrowQ(Inst* x) { return x->op == ::Op::VUnpack ? (u32)x->imm & 1u : 0u; }
   static bool isSplatConst(Inst* x, u32 bits, u64 want) { return neonSplatConst(x, bits, want); }
-  static bool disjSlotGlobal(Inst* a, Inst* b) {
-    return (a->op == ::Op::Slot || a->op == ::Op::Global) && (b->op == ::Op::Slot || b->op == ::Op::Global) &&
-           (a->op != b->op || a->imm != b->imm);
-  }
-  static bool touchesMemory(::Op op) {
-    return op == ::Op::Load || op == ::Op::Store || isMemEffect(op);
-  }
   static u32 narrowPairSign(Inst* a, Inst* c, u32 L) {
     if (narrowFit(a, L, false) && narrowFit(c, L, false))
       return 1;
@@ -414,84 +407,35 @@ struct Sel : ISel {
   }
   RIVR_NOINLINE void analyzeNeonMem() {
     // 4. combine adjacent narrowing stores (2-way 8B or 4-way 4B) into 16B str q or st2-4.16b/8h
+    groupNarrowVStores(
+        vstoreGid, vstoreGpos, vstoreGlen, nullptr,
+        [](Inst* a, Inst* b, u32 n, u32 want, void* ctx) -> bool {
+          if (want != 4)
+            return true;
+          const auto& sh = static_cast<Sel*>(ctx)->vshrnInfo;
+          for (u32 f0 = 0; f0 < n; f0++)
+            if (sh[b->args[1 + f0]->id].sat != sh[a->args[1 + f0]->id].sat)
+              return false;
+          return true;
+        },
+        [](Inst* st0, void* ctx) -> u32 {
+          auto& gs = static_cast<Sel*>(ctx)->vstoreGrps;
+          gs.push(StoreGrp{st0});
+          return gs.n;
+        },
+        this);
     // 5. pair full 16-byte NEON VLoad/VStore from the same base at [off, off+16] into ldp/stp q
     // 6. NEON bsl: Xor(ev, And(Xor(tv, ev), m)) or Or/Xor(And(tv, m), And(ev, Not(m)))
-    struct Open {
-      Inst* base;
-      i64 off0;
-      u32 size, n, L, want;
-      Inst* st[4];
-      u8 cnt;
-    };
     struct QOpen {
       Inst *base, *inst;
       i64 off;
       bool st, noAlias;
     };
     for (Block* b : f.blocks) {
-      Vec<Open> open;
       Vec<QOpen> qopen;
       for (Inst* i : b->insts) {
         if (i->dead)
           continue;
-        if (i->op == ::Op::VStore) {
-          u32 n = i->imm >= 2 ? (u32)i->imm : 1;
-          u32 L = lg(laneBytes(i->args[1]->ty)), s = lg(i->size);
-          if (L == s + 1 || L == s + 2) {
-            u32 want = L == s + 1 ? 2u : 4u, step = (16u / want) * n;
-            i64 off;
-            Inst* base = addrBase(i->args[0], off);
-            for (u32 k = open.n; k-- > 0;)
-              if (open[k].base != base && !disjSlotGlobal(open[k].base, base))
-                open[k] = open[--open.n];
-            bool matched = false;
-            for (u32 k = 0; k < open.n; k++) {
-              Open& o = open[k];
-              if (o.base != base)
-                continue;
-              bool ok = o.size == i->size && o.n == n && o.L == L && o.st[0]->args[1]->ty == i->args[1]->ty &&
-                        off == o.off0 + (i64)o.cnt * (i64)step;
-              if (ok && want == 4)
-                for (u32 f0 = 0; f0 < n; f0++)
-                  if (vshrnInfo[i->args[1 + f0]->id].sat != vshrnInfo[o.st[0]->args[1 + f0]->id].sat)
-                    ok = false;
-              if (ok) {
-                o.st[o.cnt++] = i;
-                if (o.cnt == o.want) {
-                  u32 gid = vstoreGrps.n + 1;
-                  vstoreGrps.push(StoreGrp{o.st[0]});
-                  for (u32 m = 0; m < o.want; m++) {
-                    vstoreGid[o.st[m]->id] = gid;
-                    vstoreGpos[o.st[m]->id] = (u8)m;
-                    vstoreGlen[o.st[m]->id] = (u8)o.want;
-                  }
-                  open[k] = open[--open.n];
-                }
-                matched = true;
-              } else {
-                open[k] = open[--open.n];
-              }
-              break;
-            }
-            if (!matched)
-              open.push(Open{base, off, i->size, n, L, want, {i, nullptr, nullptr, nullptr}, 1});
-          } else {
-            open.clear();
-          }
-        } else if (i->op == ::Op::VLoad) {
-          i64 loff;
-          Inst* lbase = addrBase(i->args[0], loff);
-          u32 ln = i->imm >= 2 ? (u32)i->imm : 1;
-          i64 lbytes = (i64)((16u >> (lg(laneBytes(i->ty)) - lg(i->size))) * ln);
-          for (u32 k = open.n; k-- > 0;) {
-            Open& o = open[k];
-            i64 sbytes = (i64)((16u / o.want) * o.n * o.cnt);
-            if (o.base == lbase ? (loff < o.off0 + sbytes && loff + lbytes > o.off0) : !disjSlotGlobal(o.base, lbase))
-              open[k] = open[--open.n];
-          }
-        } else if (touchesMemory(i->op)) {
-          open.clear();
-        }
         bool isLd = i->op == ::Op::VLoad && i->imm < 2 && i->size == laneBytes(i->ty) && realUsers(i) > 0;
         bool isSt = i->op == ::Op::VStore && i->imm < 2 && i->size == laneBytes(i->args[1]->ty);
         if (isLd || isSt) {

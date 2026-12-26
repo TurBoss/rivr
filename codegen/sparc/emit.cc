@@ -518,6 +518,7 @@ struct SparcEmitter : Emitter {
   SPARC& T;
   bool v9, isa9, leaf;
   SparcEmitter(SPARC& t, MFunc& fn, Obj& ob) : Emitter(fn, ob, true), T(t), v9(t.v9), isa9(t.isa9()), leaf(!fn.frameSize) {}
+  const RegInfo* regInfo() override { return &T.ri; }
 
   // where %y is read: nops after a delayed write (SPARC::hazard)
   i64 wrAt = INT32_MIN;

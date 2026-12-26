@@ -356,6 +356,7 @@ struct MipsEmitter : Emitter {
   MIPS& T;
   bool w64;
   MipsEmitter(MIPS& t, MFunc& fn, Obj& ob) : Emitter(fn, ob, t.bigEndian), T(t), w64(t.w64) {}
+  const RegInfo* regInfo() override { return &T.ri; }
   void nops(u32 bytes) override {
     for (u32 k = 0; k < bytes; k += 4)
       b32(0);

@@ -2195,6 +2195,34 @@ Working end to end on all targets:
   - Limits: thread-local variables that a shared library defines are an error;
     gdb does not show the program's; Windows, and hosts whose JIT cannot call
     C functions yet (HP-PA, IA-64).
+- Performance, missed optimizations, and deduplication pass (2026-12-26):
+  - Codegen & optimizer wins: bottom-up interprocedural callee-preserved
+    register propagation across `compileFused`, `regalloc`, `spill`, `licm`,
+    `delay`, `debugloc`, and `mips`/`sparc`/`i860` backends via
+    `callPreservedOf()`; `MemCopy`/`MemSet`/`Prefetch` non-escape analysis in
+    `addressEscapes()` with private-slot alias handling in `opt_loop.cc` and
+    unified `frameEscapes`; early `pruneDeadEh()` in `Opt::run()`/`fixpoint()`;
+    `sinkLoopStores()` before `unrollRuntime()`; runtime unrolling for
+    `i != n` (ascending/descending power-of-2 steps) and `i <= n` loops in
+    `comp/unroll.cc`; runtime-byte `memset(p, c, N)` inline lowering in
+    `comp/opt_mem.cc`; ARM32 shifted `add`/`sub` immediates (`shAdd`/`shSub`)
+    and indirect tail calls via `R12`; x86 `CMOVCCM` spill folding (and
+    `optCompare` `u.aux >> 1` fix); PowerPC `saveApart` split callee-save
+    regions.
+  - Compiler performance & memory: open-addressed `fnTab`/`arrTab` hash tables
+    in `Types` (removing O(F^2)/O(A^2) scans and shrinking `sizeof(Type)` by 32
+    bytes); lazy per-parameter expansion cache and redundant `stat()`
+    elimination in `front/c/pp.cc`; `inlineMemCalls()` `BM_CALL` gate and
+    cached `Sym`s; `getOpt()` reuse in `comp/inline.cc`; `Arena::alloc()`
+    oversized-chunk splicing to keep `head` capacity; O(nb) code-alignment
+    pass in `codegen/emit.cc`; `hasVecOps()` gate in PPC/RISC-V `isel`;
+    bounded `MFunc`/`blockPool`/`SchedPool`/optimizer/`emit.cc` scratch buffer
+    trimming via shared `trimVec`/`trimNestedVec` in `comp/util.h`.
+  - Deduplication cleanups: shared `ISel::groupNarrowVStores` across
+    AArch64/PPC/RISC-V; factored Mach-O emitter helpers in `codegen/macho.cc`;
+    shared `forChunk` overlapping-tail helper in `comp/opt_mem.cc`; shared
+    `lib/sys/linux32.rv` (`i386`/`sh4`/`bfin`) and `lib/arch/x86caps.rv`
+    (`x86-64`/`x32` AES).
 - Full codebase audit: correctness, security, consistency and optimization fixes (2026-12-26):
   - Middle-end optimizer & vectorizer: distinguish `noexcept` (`Inst::vol` on
     calls) from volatile memory in `Opt::walkLoads`/`loadPRE`; disable TBAA

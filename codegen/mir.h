@@ -280,7 +280,8 @@ struct MFunc {
   bool callWord = false;          // the CPU model's CT_CALL_WORD
   bool counted = false;           // the block frequencies are a profile's
   RegSet usedRegs;
-  RegSet callPreserved;      // extra registers preserved by every call in this function
+  RegSet callPreserved;                    // extra registers preserved by every call in this function
+  const Vec<RegSet>* callKnown = nullptr;  // per-callee preserved register sets (indexed by m.sym)
   Vec<u32> order[RC_COUNT];  // allocation order for this function, empty: the target's
   i64 frameSize = 0;
   i64 cfaFromSP = 0;  // CFA - SP in the body, frame base of debug info
@@ -387,6 +388,12 @@ struct CallOps {
   u8 nret = 0;                  // bits in m.aux for ret when retRegs is set
   const u8* retRegs = nullptr;  // optional separate table for ret and call defs
 };
+
+inline RegSet callPreservedOf(const MFunc& f, const MInst& m, u16 directCall) {
+  if (m.op == directCall && f.callKnown && m.sym < f.callKnown->n)
+    return (*f.callKnown)[m.sym];
+  return {};
+}
 
 // what holds at the start of each block, forward: the meet of what holds at its
 // predecessors' ends, end(b, state at b's start); S{}: not reached, the
