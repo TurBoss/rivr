@@ -6,6 +6,7 @@
 #include "comp/compile.h"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csetjmp>
@@ -20,6 +21,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -29,12 +31,15 @@
 static constexpr u64 QNAN = 0xfff8000000000000ull, TAG_MASK = 0xffff000000000000ull, PAYLOAD = 0x0000ffffffffffffull;
 static constexpr u64 TAG_NIL = 0xfff9000000000000ull, TAG_BOOL = 0xfffa000000000000ull, TAG_TBL = 0xfffb000000000000ull;
 static constexpr u64 TAG_STR = 0xfffc000000000000ull, TAG_FUNC = 0xfffd000000000000ull, TAG_CFUNC = 0xfffe000000000000ull;
+static constexpr u64 TAG_EXT = 0xffff000000000000ull;  // subtag in bits 0..1: 0 = LuaThread*, 1 = LuaFile*
 static constexpr u64 VAL_FALSE = TAG_BOOL, VAL_TRUE = TAG_BOOL | 1ull;
 
 struct LuaTable;
 struct LuaString;
 struct LuaProto;
 struct LuaClosure;
+struct LuaThread;
+struct LuaFile;
 struct Upval;
 struct VM;
 
@@ -45,6 +50,8 @@ static inline bool isTbl(u64 v) { return (v & TAG_MASK) == TAG_TBL; }
 static inline bool isStr(u64 v) { return (v & TAG_MASK) == TAG_STR; }
 static inline bool isFunc(u64 v) { return (v & TAG_MASK) == TAG_FUNC; }
 static inline bool isCFunc(u64 v) { return (v & TAG_MASK) == TAG_CFUNC; }
+static inline bool isThread(u64 v) { return (v & TAG_MASK) == TAG_EXT && (v & 3ull) == 0; }
+static inline bool isFile(u64 v) { return (v & TAG_MASK) == TAG_EXT && (v & 3ull) == 1; }
 static inline bool isTruthy(u64 v) { return v != TAG_NIL && v != VAL_FALSE; }
 static inline u64 valNum(double d) {
   u64 u = 0;
@@ -61,10 +68,14 @@ static inline u64 valTbl(LuaTable* t) { return TAG_TBL | ((u64)(uintptr_t)t & PA
 static inline u64 valStr(LuaString* s) { return TAG_STR | ((u64)(uintptr_t)s & PAYLOAD); }
 static inline u64 valClosure(LuaClosure* c) { return TAG_FUNC | ((u64)(uintptr_t)c & PAYLOAD); }
 static inline u64 valCFunc(u64 id) { return TAG_CFUNC | (id & PAYLOAD); }
+static inline u64 valThread(LuaThread* th) { return TAG_EXT | ((u64)(uintptr_t)th & PAYLOAD); }
+static inline u64 valFile(LuaFile* f) { return TAG_EXT | ((u64)(uintptr_t)f & PAYLOAD) | 1ull; }
 static inline LuaTable* asTbl(u64 v) { return (LuaTable*)(uintptr_t)(v & PAYLOAD); }
 static inline LuaString* asStr(u64 v) { return (LuaString*)(uintptr_t)(v & PAYLOAD); }
 static inline LuaClosure* asClosure(u64 v) { return (LuaClosure*)(uintptr_t)(v & PAYLOAD); }
 static inline u64 asCFunc(u64 v) { return v & PAYLOAD; }
+static inline LuaThread* asThread(u64 v) { return (LuaThread*)(uintptr_t)(v & PAYLOAD); }
+static inline LuaFile* asFile(u64 v) { return (LuaFile*)(uintptr_t)((v & PAYLOAD) & ~3ull); }
 static inline bool rawLuaEq(u64 a, u64 b) { return (isNum(a) && isNum(b)) ? asNum(a) == asNum(b) : a == b; }
 static inline double luaMod(double a, double b) { return a - std::floor(a / b) * b; }
 
@@ -114,6 +125,7 @@ enum TableFlags : u32 {
   TF_ALIVE = 1u << 4,
   TF_BOOL_MODE = 1u << 5,
   TF_INT_MODE = 1u << 6,
+  TF_GLOBAL = 1u << 7,
 };
 
 struct TableExtra {
@@ -165,6 +177,7 @@ struct LuaClosure {
   u32 nupvals;
   u32 flags;  // bit 0: marked, bit 1: alive
   LuaClosure* nextFree;
+  LuaTable* env;  // nullptr => default globalVals fast path
   Upval* inlineUpvals[4];
 };
 static_assert(std::is_standard_layout_v<LuaClosure>, "LuaClosure must be standard layout");
@@ -219,6 +232,7 @@ enum BcOp : u8 {
   OP_FORLOOP,
   OP_TFORLOOP,  // a = base (f, s, var), b = nvars, c = jump offset to loop body
   OP_CALL,      // a = base, b = nargs (or MULTRET-encoded via aux), c = callIC index
+  OP_TAILCALL,  // a = base, b = nargs, c = callIC index (reuses frame in O(1) stack)
   OP_VARARG,    // a = dst, b = nwant (or MULTRET)
   OP_INTRIN,
   OP_RET,  // a = first reg, b = nres (0, 1, ..., or MULTRET with c = fixed prefix count)
@@ -240,6 +254,14 @@ enum CFuncId : u64 {
   CF_ASSERT,
   CF_ERROR,
   CF_PCALL,
+  CF_XPCALL,
+  CF_LOADSTRING,
+  CF_LOADFILE,
+  CF_DOFILE,
+  CF_REQUIRE,
+  CF_SETFENV,
+  CF_GETFENV,
+  CF_COLLECTGARBAGE,
   CF_PAIRS,
   CF_IPAIRS,
   CF_IPAIRS_ITER,
@@ -251,6 +273,14 @@ enum CFuncId : u64 {
   CF_RAWEQUAL,
   CF_SETMETATABLE,
   CF_GETMETATABLE,
+  // coroutine
+  CF_CORO_CREATE,
+  CF_CORO_RESUME,
+  CF_CORO_YIELD,
+  CF_CORO_STATUS,
+  CF_CORO_WRAP,
+  CF_CORO_WRAP_RESUME,
+  CF_CORO_RUNNING,
   // math
   CF_MATH_ABS,
   CF_MATH_ACOS,
@@ -297,13 +327,39 @@ enum CFuncId : u64 {
   CF_STR_UPPER,
   CF_STR_FORMAT,
   CF_STR_FIND,
+  CF_STR_MATCH,
+  CF_STR_GMATCH,
+  CF_STR_GMATCH_ITER,
   CF_STR_GSUB,
   // io / os
+  CF_IO_OPEN,
+  CF_IO_CLOSE,
+  CF_IO_READ,
   CF_IO_WRITE,
   CF_IO_FLUSH,
+  CF_IO_LINES,
+  CF_IO_TMPFILE,
+  CF_IO_TYPE,
+  CF_IO_INPUT,
+  CF_IO_OUTPUT,
+  CF_FILE_READ,
+  CF_FILE_WRITE,
+  CF_FILE_CLOSE,
+  CF_FILE_FLUSH,
+  CF_FILE_SEEK,
+  CF_FILE_LINES,
+  CF_FILE_LINES_ITER,
+  CF_FILE_SETVBUF,
   CF_OS_CLOCK,
   CF_OS_TIME,
   CF_OS_EXIT,
+  CF_OS_GETENV,
+  CF_OS_REMOVE,
+  CF_OS_RENAME,
+  CF_OS_TMPNAME,
+  CF_OS_DATE,
+  CF_OS_DIFFTIME,
+  CF_OS_EXECUTE,
   // bit
   CF_BIT_BAND,
   CF_BIT_BOR,
@@ -382,7 +438,7 @@ struct LuaProto {
   std::string name;
   u32 nparams = 0, nregs = 0, callCount = 0, closureCount = 0;
   bool isVararg = false, hasLoops = false, hasFieldOpsInLoop = false, capturesOwnLocals = false;
-  bool jitTried = false, isNumeric = false;
+  bool jitTried = false, isNumeric = false, hasCustomEnv = false, hasTailCall = false;
   LuaClosure* singleClosure = nullptr;
   JitEntryFn jitEntry = nullptr;
   std::vector<BC> code;
@@ -428,6 +484,46 @@ struct SlabPool {
   }
 };
 
+// ── Coroutines & File Handles ───────────────────────────────────────────────
+enum CoroStatus : u8 {
+  CORO_SUSPENDED = 0,
+  CORO_RUNNING = 1,
+  CORO_NORMAL = 2,
+  CORO_DEAD = 3,
+};
+
+struct CallFrame {
+  LuaClosure* cl = nullptr;
+  size_t base = 0;
+  size_t pc = 0;
+  u16 retDst = 0;
+  u16 nwant = 0;
+  u8 callKind = 0;  // 0 = normal call, 1 = OP_TFORLOOP
+  i32 tforOff = 0;
+  std::vector<u64> varargs;
+};
+
+struct LuaThread {
+  std::vector<u64> vstack;
+  size_t vtop = 0;
+  std::vector<CallFrame> frames;
+  Upval* openUpvals = nullptr;
+  LuaClosure* entryFn = nullptr;
+  LuaTable* env = nullptr;
+  CoroStatus status = CORO_SUSPENDED;
+  bool started = false;
+  u32 flags = 0;  // bit 0: marked, bit 1: alive
+  LuaThread* nextAll = nullptr;
+};
+
+struct LuaFile {
+  FILE* fp = nullptr;
+  bool closed = false;
+  bool isStd = false;
+  u32 flags = 0;  // bit 0: marked, bit 1: alive
+  LuaFile* nextAll = nullptr;
+};
+
 // ── VM Runtime ──────────────────────────────────────────────────────────────
 struct ErrFrame {
   jmp_buf env;
@@ -435,12 +531,19 @@ struct ErrFrame {
   GcFrame* savedGcTop = nullptr;
   size_t savedVTop = 0;
   Upval* savedOpenUpvals = nullptr;
+  LuaThread* savedThread = nullptr;
+  size_t savedThVTop = 0;
+  size_t savedThFrames = 0;
+  size_t savedThreadStackSize = 0;
+  size_t savedInterpStackSize = 0;
 };
 
 struct VM {
   SlabPool<LuaTable, 4096> tblPool;
   SlabPool<LuaClosure, 1024> clPool;
   SlabPool<Upval, 1024> uvPool;
+  LuaThread* allThreads = nullptr;
+  LuaFile* allFiles = nullptr;
   std::vector<std::unique_ptr<LuaString>> strings;
   std::vector<std::unique_ptr<LuaProto>> protos;
   std::unordered_map<std::string, LuaString*> internStr;
@@ -449,6 +552,7 @@ struct VM {
   std::vector<LuaString*> propStrs;  // 1-based propId -> LuaString*
   std::unordered_map<std::string, u32> globalIdx;
   std::deque<u64> globalVals;
+  std::vector<LuaString*> globalNames;
   std::vector<std::unique_ptr<JitImage>> jitImages;
 
   // GC state
@@ -457,24 +561,35 @@ struct VM {
   size_t gcThreshold = 65536;
   u64 protoEpoch = 1;
   bool anyArithMeta = false;
+  std::vector<LuaTable*> weakTables;
 
-  // Interpreter value stack & multi-return buffer
+  // Interpreter value stack, active call/thread stacks & multi-return buffer
   std::vector<u64> vstack;
   size_t vtop = 0;
   std::vector<u64> retBuf;
   u32 nret = 0;
+  std::vector<LuaThread*> threadStack;
+  std::vector<LuaClosure*> interpStack;
 
-  // Error handling (pcall/error)
+  // Error handling (pcall/xpcall/error/coroutine.resume)
   ErrFrame* errTop = nullptr;
   u64 errVal = TAG_NIL;
 
-  // Cached metamethod strings & string metatable
+  // Cached metamethod strings, tables & helper protos
   LuaString *sIdx = nullptr, *sNewIdx = nullptr, *sAdd = nullptr, *sSub = nullptr, *sMul = nullptr;
   LuaString *sDiv = nullptr, *sMod = nullptr, *sPow = nullptr, *sUnm = nullptr, *sEq = nullptr;
   LuaString *sLt = nullptr, *sLe = nullptr, *sConcat = nullptr, *sLen = nullptr, *sCall = nullptr;
-  LuaString *sToStr = nullptr, *sMetatable = nullptr;
+  LuaString *sToStr = nullptr, *sMetatable = nullptr, *sMode = nullptr;
+  LuaTable* globalTbl = nullptr;
   LuaTable* strMeta = nullptr;
+  LuaTable* fileMeta = nullptr;
   LuaTable* argTbl = nullptr;
+  LuaTable* packageTbl = nullptr;
+  LuaTable* packageLoaded = nullptr;
+  LuaTable* packagePreload = nullptr;
+  LuaFile *ioStdin = nullptr, *ioStdout = nullptr, *ioStderr = nullptr;
+  LuaFile *ioDefaultIn = nullptr, *ioDefaultOut = nullptr;
+  LuaProto *wrapProto = nullptr, *gmatchProto = nullptr, *linesProto = nullptr;
 
   // RNG state for math.random
   u64 rngState = 1;
@@ -510,6 +625,7 @@ struct VM {
     sCall = makeStr("__call");
     sToStr = makeStr("__tostring");
     sMetatable = makeStr("__metatable");
+    sMode = makeStr("__mode");
 
     initStdLib();
     if (const char* host = hostTarget())
@@ -517,6 +633,18 @@ struct VM {
         enableHostExts(*target, true);
   }
   ~VM() {
+    while (allThreads) {
+      LuaThread* next = allThreads->nextAll;
+      delete allThreads;
+      allThreads = next;
+    }
+    while (allFiles) {
+      LuaFile* next = allFiles->nextAll;
+      if (!allFiles->closed && !allFiles->isStd && allFiles->fp)
+        std::fclose(allFiles->fp);
+      delete allFiles;
+      allFiles = next;
+    }
     for (LuaTable* c : tblPool.chunks)
       for (size_t i = 0; i < 4096; i++)
         if (c[i].flags & TF_ALIVE)
@@ -585,12 +713,64 @@ struct VM {
     return (u32)shapes.size() - 1;
   }
 
-  // ── GC Mark & Sweep ───────────────────────────────────────────────────────
+  // ── GC Mark & Sweep (with Weak Tables, Threads, Files) ────────────────────
+  u8 getWeakMode(LuaTable* t) {
+    if (!t->metatable)
+      return 0;
+    u64 mv = rawGetStr(t->metatable, sMode);
+    if (!isStr(mv))
+      return 0;
+    const std::string& ms = asStr(mv)->s;
+    u8 wm = 0;
+    if (ms.find('k') != std::string::npos)
+      wm |= 1;
+    if (ms.find('v') != std::string::npos)
+      wm |= 2;
+    return wm;
+  }
+  static bool isMarkedOrImmortal(u64 v) {
+    if (isTbl(v))
+      return (asTbl(v)->flags & TF_MARKED) != 0;
+    if (isFunc(v))
+      return (asClosure(v)->flags & 1u) != 0;
+    if (isThread(v))
+      return (asThread(v)->flags & 1u) != 0;
+    if (isFile(v))
+      return (asFile(v)->flags & 1u) != 0;
+    return true;
+  }
+  void markFile(LuaFile* f) {
+    if (f)
+      f->flags |= 1u;
+  }
+  void markThread(LuaThread* th) {
+    if (!th || (th->flags & 1u))
+      return;
+    th->flags |= 1u;
+    if (th->entryFn)
+      markClosure(th->entryFn);
+    if (th->env)
+      markTable(th->env);
+    for (size_t i = 0; i < th->vtop && i < th->vstack.size(); i++)
+      markVal(th->vstack[i]);
+    for (const CallFrame& fr : th->frames) {
+      if (fr.cl)
+        markClosure(fr.cl);
+      for (u64 v : fr.varargs)
+        markVal(v);
+    }
+    for (Upval* uv = th->openUpvals; uv; uv = uv->nextOpen)
+      markUpval(uv);
+  }
   void markVal(u64 v) {
     if (isTbl(v))
       markTable(asTbl(v));
     else if (isFunc(v))
       markClosure(asClosure(v));
+    else if (isThread(v))
+      markThread(asThread(v));
+    else if (isFile(v))
+      markFile(asFile(v));
   }
   void markTable(LuaTable* t) {
     if (!t || (t->flags & TF_MARKED))
@@ -598,6 +778,18 @@ struct VM {
     t->flags |= TF_MARKED;
     if (t->metatable)
       markTable(t->metatable);
+    u8 wm = getWeakMode(t);
+    if (wm != 0) {
+      weakTables.push_back(t);
+      if (wm == 2) {
+        // Weak values, strong keys: mark only keys in anyMap
+        if (t->extra)
+          for (auto& kv : t->extra->anyMap)
+            markVal(kv.first);
+      }
+      // wm == 1 (ephemeron) handled in fixpoint pass; wm == 3 marks neither
+      return;
+    }
     if (!(t->flags & (TF_NUM_MODE | TF_BOOL_MODE | TF_INT_MODE)) && t->boxArr)
       for (i64 i = 0; i < t->arrLen; i++)
         markVal(t->boxArr[i]);
@@ -627,11 +819,14 @@ struct VM {
     if (!cl || (cl->flags & 1u))
       return;
     cl->flags |= 1u;
+    if (cl->env)
+      markTable(cl->env);
     for (u32 i = 0; i < cl->nupvals; i++)
       if (cl->upvals[i])
         markUpval(cl->upvals[i]);
   }
   void runGC() {
+    weakTables.clear();
     for (u64 v : globalVals)
       markVal(v);
     for (size_t i = 0; i < vtop; i++)
@@ -639,10 +834,29 @@ struct VM {
     for (u32 i = 0; i < nret && i < retBuf.size(); i++)
       markVal(retBuf[i]);
     markVal(errVal);
+    for (LuaThread* th : threadStack)
+      markThread(th);
+    for (LuaClosure* cl : interpStack)
+      markClosure(cl);
+    if (globalTbl)
+      markTable(globalTbl);
     if (strMeta)
       markTable(strMeta);
+    if (fileMeta)
+      markTable(fileMeta);
     if (argTbl)
       markTable(argTbl);
+    if (packageTbl)
+      markTable(packageTbl);
+    if (packageLoaded)
+      markTable(packageLoaded);
+    if (packagePreload)
+      markTable(packagePreload);
+    markFile(ioStdin);
+    markFile(ioStdout);
+    markFile(ioStderr);
+    markFile(ioDefaultIn);
+    markFile(ioDefaultOut);
     for (Upval* uv = openUpvals; uv; uv = uv->nextOpen)
       markUpval(uv);
     for (GcFrame* f = gcTop; f; f = f->prev)
@@ -662,6 +876,80 @@ struct VM {
       for (const CallIC& ic : p->callICs)
         for (u8 i = 0; i < ic.count; i++)
           markVal(ic.targets[i]);
+    }
+    // Ephemeron fixpoint for weak-key / strong-value tables (wm == 1)
+    if (!weakTables.empty()) {
+      for (bool changed = true; changed;) {
+        changed = false;
+        size_t n = weakTables.size();
+        for (size_t wi = 0; wi < n; wi++) {
+          LuaTable* t = weakTables[wi];
+          if (getWeakMode(t) != 1)
+            continue;
+          // Integer and string keys are immortal: always mark their values
+          if (!(t->flags & (TF_NUM_MODE | TF_BOOL_MODE | TF_INT_MODE)) && t->boxArr) {
+            for (i64 i = 0; i < t->arrLen; i++)
+              if (!isMarkedOrImmortal(t->boxArr[i])) {
+                markVal(t->boxArr[i]);
+                changed = true;
+              }
+          }
+          if (t->slots && t->shapeId != SHAPE_DICT) {
+            u32 ns = shapes[t->shapeId].nslots;
+            for (u32 i = 0; i < ns; i++)
+              if (!isMarkedOrImmortal(t->slots[i])) {
+                markVal(t->slots[i]);
+                changed = true;
+              }
+          }
+          if (t->extra) {
+            for (auto& kv : t->extra->intMap)
+              if (!isMarkedOrImmortal(kv.second)) {
+                markVal(kv.second);
+                changed = true;
+              }
+            for (auto& kv : t->extra->strMap)
+              if (!isMarkedOrImmortal(kv.second)) {
+                markVal(kv.second);
+                changed = true;
+              }
+            for (auto& kv : t->extra->anyMap)
+              if (isMarkedOrImmortal(kv.first) && !isMarkedOrImmortal(kv.second)) {
+                markVal(kv.second);
+                changed = true;
+              }
+          }
+        }
+      }
+      // Clear unmarked entries from weak tables before sweeping
+      for (LuaTable* t : weakTables) {
+        u8 wm = getWeakMode(t);
+        bool wk = (wm & 1) != 0, wv = (wm & 2) != 0;
+        if (wv && !(t->flags & (TF_NUM_MODE | TF_BOOL_MODE | TF_INT_MODE)) && t->boxArr) {
+          for (i64 i = 0; i < t->arrLen; i++)
+            if (!isMarkedOrImmortal(t->boxArr[i]))
+              t->boxArr[i] = TAG_NIL;
+        }
+        if (wv && t->slots && t->shapeId != SHAPE_DICT) {
+          u32 ns = shapes[t->shapeId].nslots;
+          for (u32 i = 0; i < ns; i++)
+            if (!isMarkedOrImmortal(t->slots[i]))
+              t->slots[i] = TAG_NIL;
+        }
+        if (t->extra) {
+          if (wv) {
+            for (auto it = t->extra->intMap.begin(); it != t->extra->intMap.end();)
+              it = isMarkedOrImmortal(it->second) ? std::next(it) : t->extra->intMap.erase(it);
+            for (auto it = t->extra->strMap.begin(); it != t->extra->strMap.end();)
+              it = isMarkedOrImmortal(it->second) ? std::next(it) : t->extra->strMap.erase(it);
+          }
+          for (auto it = t->extra->anyMap.begin(); it != t->extra->anyMap.end();)
+            it = ((wk && !isMarkedOrImmortal(it->first)) || (wv && !isMarkedOrImmortal(it->second)))
+                     ? t->extra->anyMap.erase(it)
+                     : std::next(it);
+        }
+      }
+      weakTables.clear();
     }
     // Sweep tables
     for (LuaTable* c : tblPool.chunks) {
@@ -691,6 +979,7 @@ struct VM {
           if (cl->upvals && cl->upvals != cl->inlineUpvals)
             std::free(cl->upvals);
           cl->upvals = nullptr;
+          cl->env = nullptr;
           cl->flags = 0;
           cl->nextFree = clPool.freeList;
           clPool.freeList = cl;
@@ -712,6 +1001,30 @@ struct VM {
           uvPool.freeList = uv;
           uvPool.live--;
         }
+      }
+    }
+    // Sweep threads
+    for (LuaThread** pp = &allThreads; *pp;) {
+      LuaThread* th = *pp;
+      if (th->flags & 1u) {
+        th->flags &= ~1u;
+        pp = &th->nextAll;
+      } else {
+        *pp = th->nextAll;
+        delete th;
+      }
+    }
+    // Sweep files (closing unclosed non-standard handles)
+    for (LuaFile** pp = &allFiles; *pp;) {
+      LuaFile* f = *pp;
+      if (f->flags & 1u) {
+        f->flags &= ~1u;
+        pp = &f->nextAll;
+      } else {
+        *pp = f->nextAll;
+        if (!f->closed && !f->isStd && f->fp)
+          std::fclose(f->fp);
+        delete f;
       }
     }
     gcThreshold = std::max<size_t>(65536, tblPool.live * 2 + 16384);
@@ -782,8 +1095,14 @@ struct VM {
     uv->flags = 2u;  // alive
     return uv;
   }
-  Upval* findOrAddOpenUpval(u64* loc) {
-    Upval** pp = &openUpvals;
+  static void rebaseOpenUpvals(Upval* head, u64* oldData, u64* newData) {
+    if (oldData == newData)
+      return;
+    for (Upval* uv = head; uv; uv = uv->nextOpen)
+      uv->loc = newData + (uv->loc - oldData);
+  }
+  Upval* findOrAddOpenUpvalIn(Upval*& head, u64* loc) {
+    Upval** pp = &head;
     while (*pp && (*pp)->loc > loc)
       pp = &(*pp)->nextOpen;
     if (*pp && (*pp)->loc == loc)
@@ -793,20 +1112,49 @@ struct VM {
     *pp = uv;
     return uv;
   }
-  void closeUpvals(u64* level) {
-    while (openUpvals && openUpvals->loc >= level) {
-      Upval* uv = openUpvals;
-      openUpvals = uv->nextOpen;
+  static void closeUpvalsIn(Upval*& head, u64* level) {
+    while (head && head->loc >= level) {
+      Upval* uv = head;
+      head = uv->nextOpen;
       uv->closed = *uv->loc;
       uv->loc = &uv->closed;
       uv->nextOpen = nullptr;
     }
+  }
+  Upval* findOrAddOpenUpval(u64* loc) { return findOrAddOpenUpvalIn(openUpvals, loc); }
+  void closeUpvals(u64* level) { closeUpvalsIn(openUpvals, level); }
+  Upval* makeClosedUpval(u64 val) {
+    Upval* uv = makeUpval(nullptr);
+    uv->closed = val;
+    uv->loc = &uv->closed;
+    return uv;
+  }
+  LuaThread* makeThread(LuaClosure* entry) {
+    LuaThread* th = new LuaThread();
+    th->vstack.resize(256, TAG_NIL);
+    th->entryFn = entry;
+    th->status = CORO_SUSPENDED;
+    th->flags = 2u;  // alive
+    th->nextAll = allThreads;
+    allThreads = th;
+    return th;
+  }
+  LuaFile* makeFile(FILE* fp, bool isStd) {
+    LuaFile* f = new LuaFile();
+    f->fp = fp;
+    f->closed = (fp == nullptr);
+    f->isStd = isStd;
+    f->flags = 2u;  // alive
+    f->nextAll = allFiles;
+    allFiles = f;
+    return f;
   }
   LuaClosure* makeClosure(LuaProto* proto) {
     LuaClosure* cl = clPool.alloc();
     cl->proto = proto;
     cl->nupvals = (u32)proto->upvalDescs.size();
     cl->flags = 2u;  // alive
+    cl->env = nullptr;
     if (cl->nupvals <= 4)
       cl->upvals = cl->inlineUpvals;
     else
@@ -831,10 +1179,23 @@ struct VM {
     u32 id = (u32)globalVals.size();
     globalIdx[name] = id;
     globalVals.push_back(TAG_NIL);
+    globalNames.push_back(makeStr(name));
     return id;
   }
 
   // ── Error Handling ────────────────────────────────────────────────────────
+  void initErrFrame(ErrFrame& ef) {
+    ef.prev = errTop;
+    ef.savedGcTop = gcTop;
+    ef.savedVTop = vtop;
+    ef.savedOpenUpvals = openUpvals;
+    ef.savedThread = threadStack.empty() ? nullptr : threadStack.back();
+    ef.savedThVTop = ef.savedThread ? ef.savedThread->vtop : 0;
+    ef.savedThFrames = ef.savedThread ? ef.savedThread->frames.size() : 0;
+    ef.savedThreadStackSize = threadStack.size();
+    ef.savedInterpStackSize = interpStack.size();
+    errTop = &ef;
+  }
   [[noreturn]] void raiseError(u64 val) {
     errVal = val;
     if (errTop) {
@@ -843,6 +1204,21 @@ struct VM {
       closeUpvals(vstack.data() + ef->savedVTop);
       vtop = ef->savedVTop;
       gcTop = ef->savedGcTop;
+      while (threadStack.size() > ef->savedThreadStackSize) {
+        LuaThread* dead = threadStack.back();
+        threadStack.pop_back();
+        closeUpvalsIn(dead->openUpvals, dead->vstack.data());
+        dead->frames.clear();
+        dead->vtop = 0;
+        dead->status = CORO_DEAD;
+      }
+      if (ef->savedThread) {
+        closeUpvalsIn(ef->savedThread->openUpvals, ef->savedThread->vstack.data() + ef->savedThVTop);
+        ef->savedThread->vtop = ef->savedThVTop;
+        ef->savedThread->frames.resize(ef->savedThFrames);
+        ef->savedThread->status = CORO_RUNNING;
+      }
+      interpStack.resize(ef->savedInterpStackSize);
       std::longjmp(ef->env, 1);
     }
     std::fprintf(stderr, "luajit: %s\n", toString(val).c_str());
@@ -952,6 +1328,10 @@ struct VM {
       auto it = shapes[t->shapeId].propSlot.find(pid);
       return it != shapes[t->shapeId].propSlot.end() ? t->slots[it->second] : TAG_NIL;
     }
+    if (t->flags & TF_GLOBAL) {
+      auto it = globalIdx.find(key->s);
+      return it != globalIdx.end() ? globalVals[it->second] : TAG_NIL;
+    }
     if (!t->extra)
       return TAG_NIL;
     auto it = t->extra->strMap.find(key);
@@ -964,6 +1344,10 @@ struct VM {
         anyArithMeta = true;
     }
     if (t->shapeId == SHAPE_DICT) {
+      if (t->flags & TF_GLOBAL) {
+        globalVals[internGlobal(key->s)] = val;
+        return;
+      }
       if (!t->extra)
         t->extra = new TableExtra();
       if (val == TAG_NIL)
@@ -1277,6 +1661,8 @@ struct VM {
       return asTbl(v)->metatable;
     if (isStr(v))
       return strMeta;
+    if (isFile(v))
+      return fileMeta;
     return nullptr;
   }
   u64 getMetaEvent(u64 v, LuaString* ev) {
@@ -1637,7 +2023,7 @@ struct VM {
   }
 
   std::string toString(u64 v) {
-    if (isTbl(v)) {
+    if (isTbl(v) || isFile(v)) {
       u64 mm = getMetaEvent(v, sToStr);
       if (mm != TAG_NIL) {
         u64 args[1] = {v};
@@ -1662,6 +2048,17 @@ struct VM {
     char buf[64];
     if (isTbl(v)) {
       std::snprintf(buf, sizeof(buf), "table: %p", (void*)asTbl(v));
+      return buf;
+    }
+    if (isThread(v)) {
+      std::snprintf(buf, sizeof(buf), "thread: %p", (void*)asThread(v));
+      return buf;
+    }
+    if (isFile(v)) {
+      LuaFile* f = asFile(v);
+      if (f->closed)
+        return "file (closed)";
+      std::snprintf(buf, sizeof(buf), "file (%p)", (void*)f->fp);
       return buf;
     }
     if (isFunc(v)) {
@@ -1690,19 +2087,28 @@ struct VM {
   u64 callCFunc(u64 id, const u64* args, u64 nargs);
   u64 call(u64 callee, u64* args, u64 nargs, u16 nwant = 1);
   u64 execInterp(LuaClosure* cl, const u64* args, u64 nargs);
+  bool execThread(LuaThread* th, const u64* resumeArgs, u64 nResumeArgs);
+  bool resumeThread(LuaThread* th, const u64* args, u64 nargs);
+  LuaProto* compileStringChunk(const std::string& src, const std::string& name, std::string& errOut);
+  LuaFile* checkOpenFile(u64 v, const char* fnName);
+  u64 readFileImpl(LuaFile* f, const u64* fmts, u64 nfmts);
   JitEntryFn jitCompile(LuaProto* root, i32 osrHeadPc = -1);
   JitEntryFn jitCompileForOsr(LuaProto* fn, LuaClosure* cl, size_t lpc, u64* R);
 };
 
-// ── Lua 5.1 Pattern Matching (for string.find / string.gsub) ────────────────
+// ── Lua 5.1 Pattern Matching (find / match / gmatch / gsub) ─────────────────
 namespace LuaPat {
+static constexpr int MAX_CAPS = 32;
+static constexpr int MAX_DEPTH = 200;
+
 struct MatchState {
-  const char *src, *srcEnd, *pEnd;
-  int level = 0;
+  const char *src = nullptr, *srcEnd = nullptr, *pEnd = nullptr;
+  int level = 0, depth = 0;
+  std::string err;
   struct Cap {
     const char* init = nullptr;
     ptrdiff_t len = 0;  // -1 = unfinished, -2 = position capture
-  } caps[32];
+  } caps[MAX_CAPS];
 };
 
 static bool matchClass(unsigned char c, char cl) {
@@ -1723,21 +2129,32 @@ static bool matchClass(unsigned char c, char cl) {
   return std::islower((unsigned char)cl) ? res : !res;
 }
 
-static const char* classEnd(const char* p, const char* pEnd) {
-  if (*p == '%')
-    return (p + 1 < pEnd) ? p + 2 : pEnd;
+static const char* classEnd(MatchState& ms, const char* p) {
+  if (*p == '%') {
+    if (p + 1 >= ms.pEnd) {
+      ms.err = "malformed pattern (ends with '%')";
+      return ms.pEnd;
+    }
+    return p + 2;
+  }
   if (*p == '[') {
     p++;
-    if (p < pEnd && *p == '^')
+    if (p < ms.pEnd && *p == '^')
       p++;
     do {
-      if (p >= pEnd)
-        return pEnd;
-      if (*p == '%' && p + 1 < pEnd)
+      if (p >= ms.pEnd) {
+        ms.err = "malformed pattern (missing ']')";
+        return ms.pEnd;
+      }
+      if (*p == '%' && p + 1 < ms.pEnd)
         p++;
       p++;
-    } while (p < pEnd && *p != ']');
-    return (p < pEnd) ? p + 1 : pEnd;
+    } while (p < ms.pEnd && *p != ']');
+    if (p >= ms.pEnd) {
+      ms.err = "malformed pattern (missing ']')";
+      return ms.pEnd;
+    }
+    return p + 1;
   }
   return p + 1;
 }
@@ -1773,81 +2190,173 @@ static bool singleMatch(unsigned char c, const char* p, const char* ep) {
 }
 
 static const char* match(MatchState& ms, const char* s, const char* p) {
+  if (ms.depth >= MAX_DEPTH) {
+    ms.err = "pattern too complex";
+    return nullptr;
+  }
+  ms.depth++;
+  const char* result = nullptr;
 init:
-  if (p >= ms.pEnd)
-    return s;
+  if (p >= ms.pEnd) {
+    result = s;
+    goto done;
+  }
   switch (*p) {
   case '(': {
     int l = ms.level;
-    if (l >= 32)
-      return nullptr;
+    if (l >= MAX_CAPS) {
+      ms.err = "too many captures";
+      goto done;
+    }
     ms.caps[l].init = s;
     ms.caps[l].len = (p + 1 < ms.pEnd && *(p + 1) == ')') ? -2 : -1;
     ms.level = l + 1;
-    const char* res = match(ms, s, (ms.caps[l].len == -2) ? p + 2 : p + 1);
-    if (!res)
+    result = match(ms, s, (ms.caps[l].len == -2) ? p + 2 : p + 1);
+    if (!result)
       ms.level = l;
-    return res;
+    goto done;
   }
   case ')': {
     int l = ms.level - 1;
     while (l >= 0 && ms.caps[l].len != -1)
       l--;
-    if (l < 0)
-      return nullptr;
+    if (l < 0) {
+      ms.err = "invalid pattern capture";
+      goto done;
+    }
     ms.caps[l].len = s - ms.caps[l].init;
-    const char* res = match(ms, s, p + 1);
-    if (!res)
+    result = match(ms, s, p + 1);
+    if (!result)
       ms.caps[l].len = -1;
-    return res;
+    goto done;
   }
+  case '%':
+    if (p + 1 >= ms.pEnd) {
+      ms.err = "malformed pattern (ends with '%')";
+      goto done;
+    }
+    if (p[1] == 'b') {
+      if (p + 3 >= ms.pEnd) {
+        ms.err = "malformed pattern (missing arguments to '%b')";
+        goto done;
+      }
+      if (s < ms.srcEnd && *s == p[2]) {
+        char b = p[2], e = p[3];
+        int cont = 1;
+        while (++s < ms.srcEnd) {
+          if (*s == e) {
+            if (--cont == 0) {
+              s++;
+              p += 4;
+              goto init;
+            }
+          } else if (*s == b) {
+            cont++;
+          }
+        }
+      }
+      goto done;
+    }
+    if (p[1] == 'f') {
+      p += 2;
+      if (p >= ms.pEnd || *p != '[') {
+        ms.err = "missing '[' after '%f' in pattern";
+        goto done;
+      }
+      const char* ep = classEnd(ms, p);
+      if (!ms.err.empty())
+        goto done;
+      unsigned char prev = (s == ms.src) ? '\0' : (unsigned char)s[-1];
+      unsigned char curr = (s < ms.srcEnd) ? (unsigned char)*s : '\0';
+      if (!matchBracket(prev, p, ep) && matchBracket(curr, p, ep)) {
+        p = ep;
+        goto init;
+      }
+      goto done;
+    }
+    if (p[1] >= '0' && p[1] <= '9') {
+      int l = p[1] - '1';
+      if (l < 0 || l >= ms.level || ms.caps[l].len < 0) {
+        ms.err = "invalid capture index";
+        goto done;
+      }
+      size_t clen = (size_t)ms.caps[l].len;
+      if ((size_t)(ms.srcEnd - s) >= clen && std::memcmp(ms.caps[l].init, s, clen) == 0) {
+        s += clen;
+        p += 2;
+        goto init;
+      }
+      goto done;
+    }
+    break;
   case '$':
-    if (p + 1 == ms.pEnd)
-      return (s == ms.srcEnd) ? s : nullptr;
+    if (p + 1 == ms.pEnd) {
+      result = (s == ms.srcEnd) ? s : nullptr;
+      goto done;
+    }
     break;
   default: break;
   }
-  const char* ep = classEnd(p, ms.pEnd);
-  bool m = (s < ms.srcEnd) && singleMatch((unsigned char)*s, p, ep);
-  if (ep < ms.pEnd) {
-    char q = *ep;
-    if (q == '?') {
-      if (m)
-        if (const char* res = match(ms, s + 1, ep + 1))
-          return res;
-      p = ep + 1;
-      goto init;
-    }
-    if (q == '*' || q == '+') {
-      if (q == '+' && !m)
-        return nullptr;
-      const char* start = (q == '+') ? s + 1 : s;
-      ptrdiff_t i = 0;
-      while (start + i < ms.srcEnd && singleMatch((unsigned char)start[i], p, ep))
-        i++;
-      while (i >= 0) {
-        if (const char* res = match(ms, start + i, ep + 1))
-          return res;
-        i--;
+  {
+    const char* ep = classEnd(ms, p);
+    if (!ms.err.empty())
+      goto done;
+    bool m = (s < ms.srcEnd) && singleMatch((unsigned char)*s, p, ep);
+    if (ep < ms.pEnd) {
+      char q = *ep;
+      if (q == '?') {
+        if (m)
+          if (const char* res = match(ms, s + 1, ep + 1)) {
+            result = res;
+            goto done;
+          }
+        if (!ms.err.empty())
+          goto done;
+        p = ep + 1;
+        goto init;
       }
-      return nullptr;
-    }
-    if (q == '-') {
-      for (;;) {
-        if (const char* res = match(ms, s, ep + 1))
-          return res;
-        if (s < ms.srcEnd && singleMatch((unsigned char)*s, p, ep))
-          s++;
-        else
-          return nullptr;
+      if (q == '*' || q == '+') {
+        if (q == '+' && !m)
+          goto done;
+        const char* start = (q == '+') ? s + 1 : s;
+        ptrdiff_t i = 0;
+        while (start + i < ms.srcEnd && singleMatch((unsigned char)start[i], p, ep))
+          i++;
+        while (i >= 0) {
+          if (const char* res = match(ms, start + i, ep + 1)) {
+            result = res;
+            goto done;
+          }
+          if (!ms.err.empty())
+            goto done;
+          i--;
+        }
+        goto done;
+      }
+      if (q == '-') {
+        for (;;) {
+          if (const char* res = match(ms, s, ep + 1)) {
+            result = res;
+            goto done;
+          }
+          if (!ms.err.empty())
+            goto done;
+          if (s < ms.srcEnd && singleMatch((unsigned char)*s, p, ep))
+            s++;
+          else
+            goto done;
+        }
       }
     }
+    if (!m)
+      goto done;
+    s++;
+    p = ep;
+    goto init;
   }
-  if (!m)
-    return nullptr;
-  s++;
-  p = ep;
-  goto init;
+done:
+  ms.depth--;
+  return result;
 }
 }  // namespace LuaPat
 
@@ -1855,6 +2364,12 @@ init:
 void VM::initStdLib() {
   auto setG = [&](const char* name, u64 v) { globalVals[internGlobal(name)] = v; };
   auto setF = [&](LuaTable* t, const char* k, u64 v) { rawSetStr(t, makeStr(k), v); };
+
+  // Global environment table _G backed by globalVals
+  globalTbl = makeTable();
+  globalTbl->shapeId = SHAPE_DICT;
+  globalTbl->flags |= TF_GLOBAL;
+  setG("_G", valTbl(globalTbl));
 
   setG("_VERSION", valStr(makeStr("Lua 5.1")));
   setG("print", valCFunc(CF_PRINT));
@@ -1864,6 +2379,14 @@ void VM::initStdLib() {
   setG("assert", valCFunc(CF_ASSERT));
   setG("error", valCFunc(CF_ERROR));
   setG("pcall", valCFunc(CF_PCALL));
+  setG("xpcall", valCFunc(CF_XPCALL));
+  setG("loadstring", valCFunc(CF_LOADSTRING));
+  setG("loadfile", valCFunc(CF_LOADFILE));
+  setG("dofile", valCFunc(CF_DOFILE));
+  setG("require", valCFunc(CF_REQUIRE));
+  setG("setfenv", valCFunc(CF_SETFENV));
+  setG("getfenv", valCFunc(CF_GETFENV));
+  setG("collectgarbage", valCFunc(CF_COLLECTGARBAGE));
   setG("pairs", valCFunc(CF_PAIRS));
   setG("ipairs", valCFunc(CF_IPAIRS));
   setG("next", valCFunc(CF_NEXT));
@@ -1874,6 +2397,16 @@ void VM::initStdLib() {
   setG("rawequal", valCFunc(CF_RAWEQUAL));
   setG("setmetatable", valCFunc(CF_SETMETATABLE));
   setG("getmetatable", valCFunc(CF_GETMETATABLE));
+
+  // coroutine
+  LuaTable* coT = makeTable();
+  setF(coT, "create", valCFunc(CF_CORO_CREATE));
+  setF(coT, "resume", valCFunc(CF_CORO_RESUME));
+  setF(coT, "yield", valCFunc(CF_CORO_YIELD));
+  setF(coT, "status", valCFunc(CF_CORO_STATUS));
+  setF(coT, "wrap", valCFunc(CF_CORO_WRAP));
+  setF(coT, "running", valCFunc(CF_CORO_RUNNING));
+  setG("coroutine", valTbl(coT));
 
   // math
   LuaTable* m = makeTable();
@@ -1930,6 +2463,8 @@ void VM::initStdLib() {
   setF(st, "upper", valCFunc(CF_STR_UPPER));
   setF(st, "format", valCFunc(CF_STR_FORMAT));
   setF(st, "find", valCFunc(CF_STR_FIND));
+  setF(st, "match", valCFunc(CF_STR_MATCH));
+  setF(st, "gmatch", valCFunc(CF_STR_GMATCH));
   setF(st, "gsub", valCFunc(CF_STR_GSUB));
   setG("string", valTbl(st));
   strMeta = makeTable();
@@ -1937,10 +2472,40 @@ void VM::initStdLib() {
   st->flags |= TF_PROTO;
   rawSetStr(strMeta, sIdx, valTbl(st));
 
-  // io
+  // file handle metatable & io
+  LuaTable* fileMethods = makeTable();
+  setF(fileMethods, "read", valCFunc(CF_FILE_READ));
+  setF(fileMethods, "write", valCFunc(CF_FILE_WRITE));
+  setF(fileMethods, "close", valCFunc(CF_FILE_CLOSE));
+  setF(fileMethods, "flush", valCFunc(CF_FILE_FLUSH));
+  setF(fileMethods, "seek", valCFunc(CF_FILE_SEEK));
+  setF(fileMethods, "lines", valCFunc(CF_FILE_LINES));
+  setF(fileMethods, "setvbuf", valCFunc(CF_FILE_SETVBUF));
+  fileMeta = makeTable();
+  fileMeta->flags |= TF_PROTO;
+  fileMethods->flags |= TF_PROTO;
+  rawSetStr(fileMeta, sIdx, valTbl(fileMethods));
+
+  ioStdin = makeFile(stdin, true);
+  ioStdout = makeFile(stdout, true);
+  ioStderr = makeFile(stderr, true);
+  ioDefaultIn = ioStdin;
+  ioDefaultOut = ioStdout;
+
   LuaTable* ioT = makeTable();
+  setF(ioT, "open", valCFunc(CF_IO_OPEN));
+  setF(ioT, "close", valCFunc(CF_IO_CLOSE));
+  setF(ioT, "read", valCFunc(CF_IO_READ));
   setF(ioT, "write", valCFunc(CF_IO_WRITE));
   setF(ioT, "flush", valCFunc(CF_IO_FLUSH));
+  setF(ioT, "lines", valCFunc(CF_IO_LINES));
+  setF(ioT, "tmpfile", valCFunc(CF_IO_TMPFILE));
+  setF(ioT, "type", valCFunc(CF_IO_TYPE));
+  setF(ioT, "input", valCFunc(CF_IO_INPUT));
+  setF(ioT, "output", valCFunc(CF_IO_OUTPUT));
+  setF(ioT, "stdin", valFile(ioStdin));
+  setF(ioT, "stdout", valFile(ioStdout));
+  setF(ioT, "stderr", valFile(ioStderr));
   setG("io", valTbl(ioT));
 
   // os
@@ -1948,6 +2513,13 @@ void VM::initStdLib() {
   setF(osT, "clock", valCFunc(CF_OS_CLOCK));
   setF(osT, "time", valCFunc(CF_OS_TIME));
   setF(osT, "exit", valCFunc(CF_OS_EXIT));
+  setF(osT, "getenv", valCFunc(CF_OS_GETENV));
+  setF(osT, "remove", valCFunc(CF_OS_REMOVE));
+  setF(osT, "rename", valCFunc(CF_OS_RENAME));
+  setF(osT, "tmpname", valCFunc(CF_OS_TMPNAME));
+  setF(osT, "date", valCFunc(CF_OS_DATE));
+  setF(osT, "difftime", valCFunc(CF_OS_DIFFTIME));
+  setF(osT, "execute", valCFunc(CF_OS_EXECUTE));
   setG("os", valTbl(osT));
 
   // bit
@@ -1964,8 +2536,161 @@ void VM::initStdLib() {
   setF(bt, "tobit", valCFunc(CF_BIT_TOBIT));
   setG("bit", valTbl(bt));
 
+  // package
+  packageTbl = makeTable();
+  packageLoaded = makeTable();
+  packagePreload = makeTable();
+  setF(packageLoaded, "_G", valTbl(globalTbl));
+  setF(packageLoaded, "coroutine", valTbl(coT));
+  setF(packageLoaded, "math", valTbl(m));
+  setF(packageLoaded, "table", valTbl(tb));
+  setF(packageLoaded, "string", valTbl(st));
+  setF(packageLoaded, "io", valTbl(ioT));
+  setF(packageLoaded, "os", valTbl(osT));
+  setF(packageLoaded, "bit", valTbl(bt));
+  setF(packageLoaded, "package", valTbl(packageTbl));
+  setF(packageTbl, "loaded", valTbl(packageLoaded));
+  setF(packageTbl, "preload", valTbl(packagePreload));
+  setF(packageTbl, "path", valStr(makeStr("./?.lua;?.lua")));
+  setG("package", valTbl(packageTbl));
+
   argTbl = makeTable();
   setG("arg", valTbl(argTbl));
+
+  // Helper protos for C-backed closures (coroutine.wrap, string.gmatch, io.lines / f:lines)
+  wrapProto = makeProto("<coro_wrap>");
+  wrapProto->isVararg = true;
+  wrapProto->nregs = 3;
+  wrapProto->jitTried = true;
+  wrapProto->upvalDescs.push_back({false, false, 0});
+  wrapProto->consts.push_back(valCFunc(CF_CORO_WRAP_RESUME));
+  wrapProto->callICs.push_back(CallIC{MULTRET, true, 0, false, {0, 0, 0, 0}});
+  wrapProto->code.push_back({OP_LOADK, 0, 0, 0});
+  wrapProto->code.push_back({OP_GETUPVAL, 1, 0, 0});
+  wrapProto->code.push_back({OP_VARARG, 2, MULTRET, 0});
+  wrapProto->code.push_back({OP_TAILCALL, 0, 1, 0});
+
+  gmatchProto = makeProto("<gmatch>");
+  gmatchProto->nregs = 2;
+  gmatchProto->jitTried = true;
+  gmatchProto->upvalDescs.push_back({false, false, 0});
+  gmatchProto->consts.push_back(valCFunc(CF_STR_GMATCH_ITER));
+  gmatchProto->callICs.push_back(CallIC{MULTRET, false, 0, false, {0, 0, 0, 0}});
+  gmatchProto->code.push_back({OP_LOADK, 0, 0, 0});
+  gmatchProto->code.push_back({OP_GETUPVAL, 1, 0, 0});
+  gmatchProto->code.push_back({OP_TAILCALL, 0, 1, 0});
+
+  linesProto = makeProto("<io_lines>");
+  linesProto->nregs = 3;
+  linesProto->jitTried = true;
+  linesProto->upvalDescs.push_back({false, false, 0});
+  linesProto->upvalDescs.push_back({false, false, 1});
+  linesProto->consts.push_back(valCFunc(CF_FILE_LINES_ITER));
+  linesProto->callICs.push_back(CallIC{MULTRET, false, 0, false, {0, 0, 0, 0}});
+  linesProto->code.push_back({OP_LOADK, 0, 0, 0});
+  linesProto->code.push_back({OP_GETUPVAL, 1, 0, 0});
+  linesProto->code.push_back({OP_GETUPVAL, 2, 1, 0});
+  linesProto->code.push_back({OP_TAILCALL, 0, 2, 0});
+}
+
+LuaFile* VM::checkOpenFile(u64 v, const char* fnName) {
+  if (!isFile(v))
+    raiseError(std::string("bad argument #1 to '") + fnName + "' (FILE* expected)");
+  LuaFile* f = asFile(v);
+  if (f->closed || !f->fp)
+    raiseError("attempt to use a closed file");
+  return f;
+}
+
+u64 VM::readFileImpl(LuaFile* f, const u64* fmts, u64 nfmts) {
+  FILE* fp = f->fp;
+  u64 defaultFmt = valStr(makeStr("*l"));
+  if (nfmts == 0) {
+    fmts = &defaultFmt;
+    nfmts = 1;
+  }
+  std::vector<u64> results;
+  results.reserve((size_t)nfmts);
+  bool ok = true;
+  for (u64 i = 0; i < nfmts && ok; i++) {
+    u64 fmt = fmts[i];
+    if (isNum(fmt)) {
+      i64 n = (i64)asNum(fmt);
+      if (n == 0) {
+        int c = std::fgetc(fp);
+        if (c == EOF) {
+          results.push_back(TAG_NIL);
+          ok = false;
+        } else {
+          std::ungetc(c, fp);
+          results.push_back(valStr(makeStr("")));
+        }
+      } else if (n > 0) {
+        std::string buf((size_t)n, '\0');
+        size_t got = std::fread(buf.data(), 1, (size_t)n, fp);
+        if (got == 0) {
+          results.push_back(TAG_NIL);
+          ok = false;
+        } else {
+          buf.resize(got);
+          results.push_back(valStr(makeStr(buf)));
+        }
+      } else {
+        results.push_back(TAG_NIL);
+        ok = false;
+      }
+    } else if (isStr(fmt)) {
+      const std::string& fs = asStr(fmt)->s;
+      const char* p = fs.c_str();
+      if (*p == '*')
+        p++;
+      if (*p == 'n') {
+        double d = 0.0;
+        if (std::fscanf(fp, "%lf", &d) == 1)
+          results.push_back(valNum(d));
+        else {
+          results.push_back(TAG_NIL);
+          ok = false;
+        }
+      } else if (*p == 'a') {
+        std::string all;
+        char chunk[4096];
+        for (;;) {
+          size_t got = std::fread(chunk, 1, sizeof(chunk), fp);
+          if (got > 0)
+            all.append(chunk, got);
+          if (got < sizeof(chunk))
+            break;
+        }
+        results.push_back(valStr(makeStr(all)));
+      } else if (*p == 'l') {
+        std::string line;
+        int c = 0;
+        bool any = false;
+        while ((c = std::fgetc(fp)) != EOF) {
+          any = true;
+          if (c == '\n')
+            break;
+          line.push_back((char)c);
+        }
+        if (!any && c == EOF) {
+          results.push_back(TAG_NIL);
+          ok = false;
+        } else {
+          results.push_back(valStr(makeStr(line)));
+        }
+      } else {
+        raiseError("invalid format to 'read'");
+      }
+    } else {
+      raiseError("invalid format to 'read'");
+    }
+  }
+  ensureRet(results.size());
+  for (size_t i = 0; i < results.size(); i++)
+    retBuf[i] = results[i];
+  nret = (u32)results.size();
+  return results.empty() ? TAG_NIL : results[0];
 }
 
 static i32 luaToBit(double d) {
@@ -2012,6 +2737,8 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
                                    : isNum(v)    ? "number"
                                    : isStr(v)    ? "string"
                                    : isTbl(v)    ? "table"
+                                   : isThread(v) ? "thread"
+                                   : isFile(v)   ? "userdata"
                                                  : "function";
     u64 r = valStr(makeStr(s));
     setRet(r);
@@ -2068,11 +2795,7 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     if (!nargs)
       raiseError("bad argument #1 to 'pcall' (value expected)");
     ErrFrame ef;
-    ef.prev = errTop;
-    ef.savedGcTop = gcTop;
-    ef.savedVTop = vtop;
-    ef.savedOpenUpvals = openUpvals;
-    errTop = &ef;
+    initErrFrame(ef);
     if (setjmp(ef.env) == 0) {
       std::vector<u64> cargs(nargs > 1 ? nargs - 1 : 0);
       for (u64 i = 1; i < nargs; i++)
@@ -2090,6 +2813,355 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
       setRet2(VAL_FALSE, errVal);
       return VAL_FALSE;
     }
+  }
+
+  case CF_XPCALL: {
+    if (nargs < 2)
+      raiseError("bad argument #2 to 'xpcall' (value expected)");
+    u64 roots[2] = {args[0], args[1]};
+    GcFrame gf{gcTop, roots, 2};
+    gcTop = &gf;
+    ErrFrame ef;
+    initErrFrame(ef);
+    if (setjmp(ef.env) == 0) {
+      std::vector<u64> cargs(nargs > 2 ? nargs - 2 : 0);
+      for (u64 i = 2; i < nargs; i++)
+        cargs[i - 2] = args[i];
+      u64 first = call(roots[0], cargs.data(), cargs.size(), MULTRET);
+      errTop = ef.prev;
+      gcTop = gf.prev;
+      u32 nr = nret;
+      ensureRet(nr + 1);
+      for (u32 i = nr; i > 0; i--)
+        retBuf[i] = (i == 1 && nr >= 1) ? first : retBuf[i - 1];
+      retBuf[0] = VAL_TRUE;
+      nret = nr + 1;
+      return VAL_TRUE;
+    } else {
+      u64 caught = errVal;
+      ErrFrame hef;
+      initErrFrame(hef);
+      u64 res = TAG_NIL;
+      if (setjmp(hef.env) == 0) {
+        u64 ea[1] = {caught};
+        res = call(roots[1], ea, 1, 1);
+        errTop = hef.prev;
+      } else {
+        res = valStr(makeStr("error in error handling"));
+      }
+      gcTop = gf.prev;
+      setRet2(VAL_FALSE, res);
+      return VAL_FALSE;
+    }
+  }
+
+  case CF_LOADSTRING: {
+    std::string src = strArg(0);
+    std::string name = (nargs >= 2 && !isNil(args[1])) ? strArg(1) : src;
+    std::string err;
+    LuaProto* fn = compileStringChunk(src, name, err);
+    if (!fn) {
+      setRet2(TAG_NIL, valStr(makeStr(err)));
+      return TAG_NIL;
+    }
+    u64 r = valClosure(makeClosure(fn));
+    setRet(r);
+    return r;
+  }
+
+  case CF_LOADFILE: {
+    std::string src, name;
+    if (nargs >= 1 && !isNil(args[0])) {
+      std::string path = strArg(0);
+      name = "@" + path;
+      FILE* fp = std::fopen(path.c_str(), "rb");
+      if (!fp) {
+        std::string msg = "cannot open " + path + ": " + std::strerror(errno);
+        setRet2(TAG_NIL, valStr(makeStr(msg)));
+        return TAG_NIL;
+      }
+      char chunk[4096];
+      for (;;) {
+        size_t got = std::fread(chunk, 1, sizeof(chunk), fp);
+        if (got > 0)
+          src.append(chunk, got);
+        if (got < sizeof(chunk))
+          break;
+      }
+      std::fclose(fp);
+    } else {
+      name = "=stdin";
+      char chunk[4096];
+      for (;;) {
+        size_t got = std::fread(chunk, 1, sizeof(chunk), stdin);
+        if (got > 0)
+          src.append(chunk, got);
+        if (got < sizeof(chunk))
+          break;
+      }
+    }
+    std::string err;
+    LuaProto* fn = compileStringChunk(src, name, err);
+    if (!fn) {
+      setRet2(TAG_NIL, valStr(makeStr(err)));
+      return TAG_NIL;
+    }
+    u64 r = valClosure(makeClosure(fn));
+    setRet(r);
+    return r;
+  }
+
+  case CF_DOFILE: {
+    u64 loaded = callCFunc(CF_LOADFILE, args, nargs);
+    if (isNil(loaded))
+      raiseError(nret >= 2 ? retBuf[1] : valStr(makeStr("dofile failed")));
+    return call(loaded, nullptr, 0, MULTRET);
+  }
+
+  case CF_REQUIRE: {
+    std::string modname = strArg(0);
+    LuaString* ms = makeStr(modname);
+    u64 existing = rawGetStr(packageLoaded, ms);
+    if (isTruthy(existing)) {
+      setRet(existing);
+      return existing;
+    }
+    u64 loader = rawGetStr(packagePreload, ms);
+    if (!isNil(loader)) {
+      u64 ma[1] = {valStr(ms)};
+      u64 res = call(loader, ma, 1, 1);
+      if (!isNil(res))
+        rawSetStr(packageLoaded, ms, res);
+      else if (isNil(rawGetStr(packageLoaded, ms)))
+        rawSetStr(packageLoaded, ms, VAL_TRUE);
+      u64 fin = rawGetStr(packageLoaded, ms);
+      setRet(fin);
+      return fin;
+    }
+    u64 pathVal = rawGetStr(packageTbl, makeStr("path"));
+    std::string searchPath = isStr(pathVal) ? asStr(pathVal)->s : "./?.lua;?.lua";
+    std::string modPath = modname;
+    for (char& c : modPath)
+      if (c == '.')
+        c = '/';
+    std::string tried;
+    size_t pos = 0;
+    while (pos <= searchPath.size()) {
+      size_t semi = searchPath.find(';', pos);
+      std::string tmpl = (semi == std::string::npos) ? searchPath.substr(pos) : searchPath.substr(pos, semi - pos);
+      std::string fname;
+      for (char c : tmpl)
+        if (c == '?')
+          fname += modPath;
+        else
+          fname.push_back(c);
+      if (!fname.empty()) {
+        if (FILE* fp = std::fopen(fname.c_str(), "rb")) {
+          std::string src;
+          char chunk[4096];
+          for (;;) {
+            size_t got = std::fread(chunk, 1, sizeof(chunk), fp);
+            if (got > 0)
+              src.append(chunk, got);
+            if (got < sizeof(chunk))
+              break;
+          }
+          std::fclose(fp);
+          std::string err;
+          LuaProto* fn = compileStringChunk(src, "@" + fname, err);
+          if (!fn)
+            raiseError("error loading module '" + modname + "' from file '" + fname + "':\n\t" + err);
+          u64 ma[1] = {valStr(ms)};
+          u64 res = call(valClosure(makeClosure(fn)), ma, 1, 1);
+          if (!isNil(res))
+            rawSetStr(packageLoaded, ms, res);
+          else if (isNil(rawGetStr(packageLoaded, ms)))
+            rawSetStr(packageLoaded, ms, VAL_TRUE);
+          u64 fin = rawGetStr(packageLoaded, ms);
+          setRet(fin);
+          return fin;
+        }
+        tried += "\n\tno file '" + fname + "'";
+      }
+      if (semi == std::string::npos)
+        break;
+      pos = semi + 1;
+    }
+    raiseError("module '" + modname + "' not found:" + tried);
+  }
+
+  case CF_GETFENV: {
+    u64 f = (nargs >= 1 && !isNil(args[0])) ? args[0] : valNum(1.0);
+    if (isFunc(f)) {
+      LuaClosure* cl = asClosure(f);
+      u64 r = valTbl(cl->env ? cl->env : globalTbl);
+      setRet(r);
+      return r;
+    }
+    if (isCFunc(f)) {
+      u64 r = valTbl(globalTbl);
+      setRet(r);
+      return r;
+    }
+    double ld = 0;
+    if (!toNumberVal(f, ld) || ld < 0)
+      raiseError("bad argument #1 to 'getfenv' (level must be non-negative)");
+    int level = (int)ld;
+    if (level == 0) {
+      LuaTable* env = (!threadStack.empty() && threadStack.back()->env) ? threadStack.back()->env : globalTbl;
+      u64 r = valTbl(env);
+      setRet(r);
+      return r;
+    }
+    LuaClosure* targetCl = nullptr;
+    if (!threadStack.empty()) {
+      const auto& frs = threadStack.back()->frames;
+      if ((size_t)level <= frs.size())
+        targetCl = frs[frs.size() - (size_t)level].cl;
+    } else if ((size_t)level <= interpStack.size()) {
+      targetCl = interpStack[interpStack.size() - (size_t)level];
+    }
+    if (!targetCl)
+      raiseError("bad argument #1 to 'getfenv' (invalid level)");
+    u64 r = valTbl(targetCl->env ? targetCl->env : globalTbl);
+    setRet(r);
+    return r;
+  }
+
+  case CF_SETFENV: {
+    if (nargs < 2 || !isTbl(args[1]))
+      raiseError("bad argument #2 to 'setfenv' (table expected)");
+    LuaTable* tbl = asTbl(args[1]);
+    LuaTable* newEnv = (tbl == globalTbl) ? nullptr : tbl;
+    u64 f = arg(0);
+    if (isFunc(f)) {
+      LuaClosure* cl = asClosure(f);
+      cl->env = newEnv;
+      if (newEnv) {
+        cl->proto->hasCustomEnv = true;
+        cl->proto->jitEntry = nullptr;
+      }
+      setRet(f);
+      return f;
+    }
+    double ld = 0;
+    if (!toNumberVal(f, ld) || ld < 0)
+      raiseError("bad argument #1 to 'setfenv' (level must be non-negative)");
+    int level = (int)ld;
+    if (level == 0) {
+      if (!threadStack.empty())
+        threadStack.back()->env = newEnv;
+      nret = 0;
+      return TAG_NIL;
+    }
+    LuaClosure* targetCl = nullptr;
+    if (!threadStack.empty()) {
+      const auto& frs = threadStack.back()->frames;
+      if ((size_t)level <= frs.size())
+        targetCl = frs[frs.size() - (size_t)level].cl;
+    } else if ((size_t)level <= interpStack.size()) {
+      targetCl = interpStack[interpStack.size() - (size_t)level];
+    }
+    if (!targetCl)
+      raiseError("bad argument #1 to 'setfenv' (invalid level)");
+    targetCl->env = newEnv;
+    if (newEnv) {
+      targetCl->proto->hasCustomEnv = true;
+      targetCl->proto->jitEntry = nullptr;
+    }
+    u64 r = valClosure(targetCl);
+    setRet(r);
+    return r;
+  }
+
+  case CF_COLLECTGARBAGE: {
+    std::string opt = (nargs >= 1 && !isNil(args[0])) ? strArg(0) : "collect";
+    if (opt == "collect" || opt == "step") {
+      runGC();
+      u64 r = (opt == "step") ? VAL_TRUE : valNum(0.0);
+      setRet(r);
+      return r;
+    }
+    if (opt == "count") {
+      double kb = (double)(tblPool.live * sizeof(LuaTable) + clPool.live * sizeof(LuaClosure) + uvPool.live * sizeof(Upval)) / 1024.0;
+      u64 r = valNum(kb);
+      setRet(r);
+      return r;
+    }
+    setRet(valNum(0.0));
+    return valNum(0.0);
+  }
+
+  // ── coroutine ─────────────────────────────────────────────────────────────
+  case CF_CORO_CREATE: {
+    u64 fn = arg(0);
+    if (!isFunc(fn))
+      raiseError("bad argument #1 to 'create' (Lua function expected)");
+    u64 r = valThread(makeThread(asClosure(fn)));
+    setRet(r);
+    return r;
+  }
+
+  case CF_CORO_RESUME: {
+    u64 tv = arg(0);
+    if (!isThread(tv))
+      raiseError("bad argument #1 to 'resume' (coroutine expected)");
+    LuaThread* th = asThread(tv);
+    bool ok = resumeThread(th, nargs > 1 ? args + 1 : nullptr, nargs > 1 ? nargs - 1 : 0);
+    u32 nr = nret;
+    ensureRet(nr + 1);
+    for (u32 i = nr; i > 0; i--)
+      retBuf[i] = retBuf[i - 1];
+    retBuf[0] = valBool(ok);
+    nret = nr + 1;
+    return retBuf[0];
+  }
+
+  case CF_CORO_YIELD:
+    if (threadStack.empty())
+      raiseError("attempt to yield from outside a coroutine");
+    raiseError("attempt to yield across metamethod/C-call boundary");
+
+  case CF_CORO_STATUS: {
+    u64 tv = arg(0);
+    if (!isThread(tv))
+      raiseError("bad argument #1 to 'status' (coroutine expected)");
+    LuaThread* th = asThread(tv);
+    const char* s = th->status == CORO_SUSPENDED ? "suspended"
+                    : th->status == CORO_RUNNING ? "running"
+                    : th->status == CORO_NORMAL  ? "normal"
+                                                 : "dead";
+    u64 r = valStr(makeStr(s));
+    setRet(r);
+    return r;
+  }
+
+  case CF_CORO_WRAP: {
+    u64 fn = arg(0);
+    if (!isFunc(fn))
+      raiseError("bad argument #1 to 'wrap' (Lua function expected)");
+    LuaThread* th = makeThread(asClosure(fn));
+    LuaClosure* wcl = makeClosure(wrapProto);
+    wcl->upvals[0] = makeClosedUpval(valThread(th));
+    u64 r = valClosure(wcl);
+    setRet(r);
+    return r;
+  }
+
+  case CF_CORO_WRAP_RESUME: {
+    if (!nargs || !isThread(args[0]))
+      raiseError("coroutine expected");
+    LuaThread* th = asThread(args[0]);
+    bool ok = resumeThread(th, nargs > 1 ? args + 1 : nullptr, nargs > 1 ? nargs - 1 : 0);
+    if (!ok)
+      raiseError(nret > 0 ? retBuf[0] : valStr(makeStr("coroutine error")));
+    return nret > 0 ? retBuf[0] : TAG_NIL;
+  }
+
+  case CF_CORO_RUNNING: {
+    u64 r = threadStack.empty() ? TAG_NIL : valThread(threadStack.back());
+    setRet(r);
+    return r;
   }
 
   case CF_NEXT: {
@@ -2111,6 +3183,11 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
       for (i64 i = 0; i < t->arrLen; i++)
         if (t->boxArr[i] != TAG_NIL)
           entries.push_back({valNum((double)(i + 1)), t->boxArr[i]});
+    }
+    if (t->flags & TF_GLOBAL) {
+      for (size_t i = 0; i < globalVals.size(); i++)
+        if (globalVals[i] != TAG_NIL)
+          entries.push_back({valStr(globalNames[i]), globalVals[i]});
     }
     if (t->slots && t->shapeId != SHAPE_DICT) {
       const Shape& sh = shapes[t->shapeId];
@@ -2778,7 +3855,14 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     const char* s1 = s.data() + (init - 1);
     do {
       ms.level = 0;
-      if (const char* res = LuaPat::match(ms, s1, pat)) {
+      ms.depth = 0;
+      const char* res = LuaPat::match(ms, s1, pat);
+      if (!ms.err.empty())
+        raiseError(ms.err);
+      if (res) {
+        for (int i = 0; i < ms.level; i++)
+          if (ms.caps[i].len == -1)
+            raiseError("unfinished capture");
         u32 nr = 2 + (u32)ms.level;
         ensureRet(nr);
         retBuf[0] = valNum((double)((s1 - ms.src) + 1));
@@ -2796,9 +3880,111 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     return TAG_NIL;
   }
 
+  case CF_STR_MATCH: {
+    std::string s = strArg(0), p = strArg(1);
+    i64 len = (i64)s.size();
+    i64 init = (nargs >= 3 && !isNil(args[2])) ? luaRelPos((i64)numArg(2), len) : 1;
+    if (init < 1)
+      init = 1;
+    if (init > len + 1) {
+      setRet(TAG_NIL);
+      return TAG_NIL;
+    }
+    LuaPat::MatchState ms;
+    ms.src = s.data();
+    ms.srcEnd = s.data() + s.size();
+    bool anchor = (!p.empty() && p[0] == '^');
+    const char* pat = p.data() + (anchor ? 1 : 0);
+    ms.pEnd = p.data() + p.size();
+    const char* s1 = s.data() + (init - 1);
+    do {
+      ms.level = 0;
+      ms.depth = 0;
+      const char* res = LuaPat::match(ms, s1, pat);
+      if (!ms.err.empty())
+        raiseError(ms.err);
+      if (res) {
+        for (int i = 0; i < ms.level; i++)
+          if (ms.caps[i].len == -1)
+            raiseError("unfinished capture");
+        if (ms.level == 0) {
+          u64 r = valStr(makeStr(std::string(s1, (size_t)(res - s1))));
+          setRet(r);
+          return r;
+        }
+        ensureRet((size_t)ms.level);
+        for (int i = 0; i < ms.level; i++)
+          if (ms.caps[i].len == -2)
+            retBuf[i] = valNum((double)((ms.caps[i].init - ms.src) + 1));
+          else
+            retBuf[i] = valStr(makeStr(std::string(ms.caps[i].init, (size_t)ms.caps[i].len)));
+        nret = (u32)ms.level;
+        return retBuf[0];
+      }
+    } while (s1++ < ms.srcEnd && !anchor);
+    setRet(TAG_NIL);
+    return TAG_NIL;
+  }
+
+  case CF_STR_GMATCH: {
+    u64 sv = valStr(makeStr(strArg(0))), pv = valStr(makeStr(strArg(1)));
+    LuaTable* state = makeArr3(sv, pv, valNum(0.0));
+    LuaClosure* gcl = makeClosure(gmatchProto);
+    gcl->upvals[0] = makeClosedUpval(valTbl(state));
+    u64 r = valClosure(gcl);
+    setRet(r);
+    return r;
+  }
+
+  case CF_STR_GMATCH_ITER: {
+    if (!nargs || !isTbl(args[0]))
+      raiseError("bad gmatch state");
+    LuaTable* st = asTbl(args[0]);
+    const std::string& s = asStr(rawGet(st, valNum(1.0)))->s;
+    const std::string& p = asStr(rawGet(st, valNum(2.0)))->s;
+    size_t pos = (size_t)(i64)asNum(rawGet(st, valNum(3.0)));
+    LuaPat::MatchState ms;
+    ms.src = s.data();
+    ms.srcEnd = s.data() + s.size();
+    ms.pEnd = p.data() + p.size();
+    for (const char* src = ms.src + pos; src <= ms.srcEnd; src++) {
+      ms.level = 0;
+      ms.depth = 0;
+      const char* e = LuaPat::match(ms, src, p.data());
+      if (!ms.err.empty())
+        raiseError(ms.err);
+      if (e) {
+        for (int i = 0; i < ms.level; i++)
+          if (ms.caps[i].len == -1)
+            raiseError("unfinished capture");
+        size_t newPos = (size_t)(e - ms.src);
+        if (e == src)
+          newPos++;
+        rawSet(st, valNum(3.0), valNum((double)newPos));
+        if (ms.level == 0) {
+          u64 r = valStr(makeStr(std::string(src, (size_t)(e - src))));
+          setRet(r);
+          return r;
+        }
+        ensureRet((size_t)ms.level);
+        for (int i = 0; i < ms.level; i++)
+          if (ms.caps[i].len == -2)
+            retBuf[i] = valNum((double)((ms.caps[i].init - ms.src) + 1));
+          else
+            retBuf[i] = valStr(makeStr(std::string(ms.caps[i].init, (size_t)ms.caps[i].len)));
+        nret = (u32)ms.level;
+        return retBuf[0];
+      }
+    }
+    setRet(TAG_NIL);
+    return TAG_NIL;
+  }
+
   case CF_STR_GSUB: {
     std::string s = strArg(0), p = strArg(1);
     u64 repl = arg(2);
+    if (!isStr(repl) && !isNum(repl) && !isTbl(repl) && !isFunc(repl) && !isCFunc(repl))
+      raiseError("bad argument #3 to 'gsub' (string/function/table expected)");
     i64 maxS = (nargs >= 4 && !isNil(args[3])) ? (i64)numArg(3) : (i64)s.size() + 1;
     bool anchor = (!p.empty() && p[0] == '^');
     const char* pat = p.data() + (anchor ? 1 : 0);
@@ -2806,13 +3992,25 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     ms.src = s.data();
     ms.srcEnd = s.data() + s.size();
     ms.pEnd = p.data() + p.size();
+    GcFrame gf{gcTop, &repl, 1};
+    gcTop = &gf;
     std::string out;
     const char* cur = ms.src;
     i64 n = 0;
     while (n < maxS) {
       ms.level = 0;
+      ms.depth = 0;
       const char* e = LuaPat::match(ms, cur, pat);
+      if (!ms.err.empty()) {
+        gcTop = gf.prev;
+        raiseError(ms.err);
+      }
       if (e) {
+        for (int i = 0; i < ms.level; i++)
+          if (ms.caps[i].len == -1) {
+            gcTop = gf.prev;
+            raiseError("unfinished capture");
+          }
         n++;
         std::string whole(cur, (size_t)(e - cur));
         if (isStr(repl) || isNum(repl)) {
@@ -2826,16 +4024,27 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
                 out += whole;
               else if (c >= '1' && c <= '9') {
                 int idx = c - '1';
-                if (idx < ms.level && ms.caps[idx].len >= 0)
-                  out.append(ms.caps[idx].init, (size_t)ms.caps[idx].len);
+                if (idx == 0 && ms.level == 0) {
+                  out += whole;
+                } else if (idx < ms.level) {
+                  if (ms.caps[idx].len == -2)
+                    out += toString(valNum((double)((ms.caps[idx].init - ms.src) + 1)));
+                  else
+                    out.append(ms.caps[idx].init, (size_t)ms.caps[idx].len);
+                } else {
+                  gcTop = gf.prev;
+                  raiseError("invalid capture index");
+                }
               } else
                 out.push_back(c);
             } else
               out.push_back(rs[i]);
           }
         } else if (isTbl(repl)) {
-          std::string k = (ms.level > 0 && ms.caps[0].len >= 0) ? std::string(ms.caps[0].init, (size_t)ms.caps[0].len) : whole;
-          u64 rv = getTable(repl, valStr(makeStr(k)));
+          u64 key = (ms.level == 0)          ? valStr(makeStr(whole))
+                    : (ms.caps[0].len == -2) ? valNum((double)((ms.caps[0].init - ms.src) + 1))
+                                             : valStr(makeStr(std::string(ms.caps[0].init, (size_t)ms.caps[0].len)));
+          u64 rv = getTable(repl, key);
           out += isTruthy(rv) ? toString(rv) : whole;
         } else {
           std::vector<u64> ca;
@@ -2858,24 +4067,259 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
       if (anchor)
         break;
     }
+    gcTop = gf.prev;
     out.append(cur, (size_t)(ms.srcEnd - cur));
     u64 r = valStr(makeStr(out));
     setRet2(r, valNum((double)n));
     return r;
   }
 
-  // ── io / os ───────────────────────────────────────────────────────────────
+  // ── io / file / os ────────────────────────────────────────────────────────
+  case CF_IO_OPEN: {
+    std::string path = strArg(0);
+    std::string mode = (nargs >= 2 && !isNil(args[1])) ? strArg(1) : "r";
+    FILE* fp = std::fopen(path.c_str(), mode.c_str());
+    if (!fp) {
+      int en = errno;
+      ensureRet(3);
+      retBuf[0] = TAG_NIL;
+      retBuf[1] = valStr(makeStr(path + ": " + std::strerror(en)));
+      retBuf[2] = valNum((double)en);
+      nret = 3;
+      return TAG_NIL;
+    }
+    u64 r = valFile(makeFile(fp, false));
+    setRet(r);
+    return r;
+  }
+
+  case CF_IO_CLOSE: {
+    LuaFile* f = (nargs >= 1 && !isNil(args[0])) ? checkOpenFile(args[0], "close") : ioDefaultOut;
+    if (f->isStd) {
+      setRet2(TAG_NIL, valStr(makeStr("cannot close standard file")));
+      return TAG_NIL;
+    }
+    int rc = std::fclose(f->fp);
+    f->fp = nullptr;
+    f->closed = true;
+    if (rc == 0) {
+      setRet(VAL_TRUE);
+      return VAL_TRUE;
+    }
+    int en = errno;
+    ensureRet(3);
+    retBuf[0] = TAG_NIL;
+    retBuf[1] = valStr(makeStr(std::strerror(en)));
+    retBuf[2] = valNum((double)en);
+    nret = 3;
+    return TAG_NIL;
+  }
+
+  case CF_IO_READ:
+    if (ioDefaultIn->closed || !ioDefaultIn->fp)
+      raiseError("standard input file is closed");
+    return readFileImpl(ioDefaultIn, args, nargs);
+
   case CF_IO_WRITE:
-    if (!silentPrint)
-      for (u64 i = 0; i < nargs; i++)
-        std::fputs(strArg(i).c_str(), stdout);
+    if (ioDefaultOut->closed || !ioDefaultOut->fp)
+      raiseError("standard output file is closed");
+    if (!silentPrint || ioDefaultOut != ioStdout)
+      for (u64 i = 0; i < nargs; i++) {
+        std::string s = strArg(i);
+        if (std::fwrite(s.data(), 1, s.size(), ioDefaultOut->fp) != s.size()) {
+          int en = errno;
+          setRet2(TAG_NIL, valStr(makeStr(std::strerror(en))));
+          return TAG_NIL;
+        }
+      }
     setRet(VAL_TRUE);
     return VAL_TRUE;
 
   case CF_IO_FLUSH:
-    std::fflush(stdout);
+    if (!ioDefaultOut->closed && ioDefaultOut->fp)
+      std::fflush(ioDefaultOut->fp);
     setRet(VAL_TRUE);
     return VAL_TRUE;
+
+  case CF_IO_LINES: {
+    LuaFile* f = ioDefaultIn;
+    bool closeOnEof = false;
+    if (nargs >= 1 && !isNil(args[0])) {
+      std::string path = strArg(0);
+      FILE* fp = std::fopen(path.c_str(), "r");
+      if (!fp)
+        raiseError("cannot open file '" + path + "' (" + std::strerror(errno) + ")");
+      f = makeFile(fp, false);
+      closeOnEof = true;
+    }
+    LuaClosure* lcl = makeClosure(linesProto);
+    lcl->upvals[0] = makeClosedUpval(valFile(f));
+    lcl->upvals[1] = makeClosedUpval(valBool(closeOnEof));
+    u64 r = valClosure(lcl);
+    setRet(r);
+    return r;
+  }
+
+  case CF_IO_TMPFILE: {
+    FILE* fp = std::tmpfile();
+    if (!fp) {
+      int en = errno;
+      setRet2(TAG_NIL, valStr(makeStr(std::strerror(en))));
+      return TAG_NIL;
+    }
+    u64 r = valFile(makeFile(fp, false));
+    setRet(r);
+    return r;
+  }
+
+  case CF_IO_TYPE: {
+    u64 v = arg(0);
+    if (!isFile(v)) {
+      setRet(TAG_NIL);
+      return TAG_NIL;
+    }
+    u64 r = valStr(makeStr(asFile(v)->closed ? "closed file" : "file"));
+    setRet(r);
+    return r;
+  }
+
+  case CF_IO_INPUT:
+  case CF_IO_OUTPUT: {
+    LuaFile*& def = (id == CF_IO_INPUT) ? ioDefaultIn : ioDefaultOut;
+    if (nargs >= 1 && !isNil(args[0])) {
+      if (isFile(args[0])) {
+        def = checkOpenFile(args[0], id == CF_IO_INPUT ? "input" : "output");
+      } else {
+        std::string path = strArg(0);
+        FILE* fp = std::fopen(path.c_str(), id == CF_IO_INPUT ? "r" : "w");
+        if (!fp)
+          raiseError("cannot open file '" + path + "' (" + std::strerror(errno) + ")");
+        def = makeFile(fp, false);
+      }
+    }
+    u64 r = valFile(def);
+    setRet(r);
+    return r;
+  }
+
+  case CF_FILE_READ: {
+    LuaFile* f = checkOpenFile(arg(0), "read");
+    return readFileImpl(f, nargs > 1 ? args + 1 : nullptr, nargs > 1 ? nargs - 1 : 0);
+  }
+
+  case CF_FILE_WRITE: {
+    LuaFile* f = checkOpenFile(arg(0), "write");
+    if (!silentPrint || f != ioStdout)
+      for (u64 i = 1; i < nargs; i++) {
+        std::string s = strArg(i);
+        if (std::fwrite(s.data(), 1, s.size(), f->fp) != s.size()) {
+          int en = errno;
+          setRet2(TAG_NIL, valStr(makeStr(std::strerror(en))));
+          return TAG_NIL;
+        }
+      }
+    setRet(VAL_TRUE);
+    return VAL_TRUE;
+  }
+
+  case CF_FILE_CLOSE: {
+    LuaFile* f = checkOpenFile(arg(0), "close");
+    if (f->isStd) {
+      setRet2(TAG_NIL, valStr(makeStr("cannot close standard file")));
+      return TAG_NIL;
+    }
+    int rc = std::fclose(f->fp);
+    f->fp = nullptr;
+    f->closed = true;
+    if (rc == 0) {
+      setRet(VAL_TRUE);
+      return VAL_TRUE;
+    }
+    int en = errno;
+    ensureRet(3);
+    retBuf[0] = TAG_NIL;
+    retBuf[1] = valStr(makeStr(std::strerror(en)));
+    retBuf[2] = valNum((double)en);
+    nret = 3;
+    return TAG_NIL;
+  }
+
+  case CF_FILE_FLUSH: {
+    LuaFile* f = checkOpenFile(arg(0), "flush");
+    if (std::fflush(f->fp) == 0) {
+      setRet(VAL_TRUE);
+      return VAL_TRUE;
+    }
+    int en = errno;
+    setRet2(TAG_NIL, valStr(makeStr(std::strerror(en))));
+    return TAG_NIL;
+  }
+
+  case CF_FILE_SEEK: {
+    LuaFile* f = checkOpenFile(arg(0), "seek");
+    int whence = SEEK_CUR;
+    if (nargs >= 2 && !isNil(args[1])) {
+      std::string w = strArg(1);
+      if (w == "set")
+        whence = SEEK_SET;
+      else if (w == "cur")
+        whence = SEEK_CUR;
+      else if (w == "end")
+        whence = SEEK_END;
+      else
+        raiseError("bad argument #2 to 'seek' (invalid option '" + w + "')");
+    }
+    long off = (nargs >= 3 && !isNil(args[2])) ? (long)numArg(2) : 0L;
+    if (std::fseek(f->fp, off, whence) != 0) {
+      int en = errno;
+      setRet2(TAG_NIL, valStr(makeStr(std::strerror(en))));
+      return TAG_NIL;
+    }
+    long pos = std::ftell(f->fp);
+    u64 r = valNum((double)pos);
+    setRet(r);
+    return r;
+  }
+
+  case CF_FILE_LINES: {
+    LuaFile* f = checkOpenFile(arg(0), "lines");
+    LuaClosure* lcl = makeClosure(linesProto);
+    lcl->upvals[0] = makeClosedUpval(valFile(f));
+    lcl->upvals[1] = makeClosedUpval(VAL_FALSE);
+    u64 r = valClosure(lcl);
+    setRet(r);
+    return r;
+  }
+
+  case CF_FILE_LINES_ITER: {
+    LuaFile* f = checkOpenFile(arg(0), "lines");
+    bool closeOnEof = isTruthy(arg(1));
+    u64 fmt = valStr(makeStr("*l"));
+    u64 r = readFileImpl(f, &fmt, 1);
+    if (isNil(r) && closeOnEof && !f->isStd && !f->closed) {
+      std::fclose(f->fp);
+      f->fp = nullptr;
+      f->closed = true;
+    }
+    return r;
+  }
+
+  case CF_FILE_SETVBUF: {
+    LuaFile* f = checkOpenFile(arg(0), "setvbuf");
+    std::string mode = strArg(1);
+    int m = mode == "no" ? _IONBF : mode == "full" ? _IOFBF
+                                : mode == "line"   ? _IOLBF
+                                                   : -1;
+    if (m < 0)
+      raiseError("bad argument #2 to 'setvbuf' (invalid option)");
+    size_t sz = (nargs >= 3 && !isNil(args[2])) ? (size_t)numArg(2) : BUFSIZ;
+    if (std::setvbuf(f->fp, nullptr, m, sz) == 0) {
+      setRet(VAL_TRUE);
+      return VAL_TRUE;
+    }
+    setRet2(TAG_NIL, valStr(makeStr(std::strerror(errno))));
+    return TAG_NIL;
+  }
 
   case CF_OS_CLOCK: {
     double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count();
@@ -2885,13 +4329,159 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
   }
 
   case CF_OS_TIME: {
-    u64 r = valNum((double)std::time(nullptr));
+    time_t t = 0;
+    if (nargs >= 1 && !isNil(args[0])) {
+      if (!isTbl(args[0]))
+        raiseError("bad argument #1 to 'time' (table expected)");
+      LuaTable* tbl = asTbl(args[0]);
+      auto getInt = [&](const char* k, int def, bool req) -> int {
+        u64 v = rawGetStr(tbl, makeStr(k));
+        if (isNil(v)) {
+          if (req)
+            raiseError(std::string("field '") + k + "' missing in date table");
+          return def;
+        }
+        double d = 0;
+        if (!toNumberVal(v, d))
+          raiseError(std::string("field '") + k + "' is not an integer");
+        return (int)d;
+      };
+      struct tm ts{};
+      ts.tm_year = getInt("year", 0, true) - 1900;
+      ts.tm_mon = getInt("month", 0, true) - 1;
+      ts.tm_mday = getInt("day", 0, true);
+      ts.tm_hour = getInt("hour", 12, false);
+      ts.tm_min = getInt("min", 0, false);
+      ts.tm_sec = getInt("sec", 0, false);
+      u64 dstv = rawGetStr(tbl, makeStr("isdst"));
+      ts.tm_isdst = isNil(dstv) ? -1 : (isTruthy(dstv) ? 1 : 0);
+      t = std::mktime(&ts);
+      if (t == (time_t)-1) {
+        setRet(TAG_NIL);
+        return TAG_NIL;
+      }
+    } else {
+      t = std::time(nullptr);
+    }
+    u64 r = valNum((double)t);
     setRet(r);
     return r;
   }
 
   case CF_OS_EXIT:
     std::exit(nargs >= 1 ? (int)numArg(0) : 0);
+
+  case CF_OS_GETENV: {
+    const char* val = std::getenv(strArg(0).c_str());
+    u64 r = val ? valStr(makeStr(val)) : TAG_NIL;
+    setRet(r);
+    return r;
+  }
+
+  case CF_OS_REMOVE: {
+    std::string path = strArg(0);
+    if (std::remove(path.c_str()) == 0) {
+      setRet(VAL_TRUE);
+      return VAL_TRUE;
+    }
+    int en = errno;
+    ensureRet(3);
+    retBuf[0] = TAG_NIL;
+    retBuf[1] = valStr(makeStr(path + ": " + std::strerror(en)));
+    retBuf[2] = valNum((double)en);
+    nret = 3;
+    return TAG_NIL;
+  }
+
+  case CF_OS_RENAME: {
+    std::string oldp = strArg(0), newp = strArg(1);
+    if (std::rename(oldp.c_str(), newp.c_str()) == 0) {
+      setRet(VAL_TRUE);
+      return VAL_TRUE;
+    }
+    int en = errno;
+    ensureRet(3);
+    retBuf[0] = TAG_NIL;
+    retBuf[1] = valStr(makeStr(std::strerror(en)));
+    retBuf[2] = valNum((double)en);
+    nret = 3;
+    return TAG_NIL;
+  }
+
+  case CF_OS_TMPNAME: {
+    char buf[] = "/tmp/lua_XXXXXX";
+    int fd = ::mkstemp(buf);
+    if (fd < 0)
+      raiseError("unable to generate a unique filename");
+    ::close(fd);
+    u64 r = valStr(makeStr(buf));
+    setRet(r);
+    return r;
+  }
+
+  case CF_OS_DATE: {
+    std::string fmt = (nargs >= 1 && !isNil(args[0])) ? strArg(0) : "%c";
+    time_t t = (nargs >= 2 && !isNil(args[1])) ? (time_t)numArg(1) : std::time(nullptr);
+    struct tm stm{};
+    bool utc = (!fmt.empty() && fmt[0] == '!');
+    if (utc)
+      fmt.erase(fmt.begin());
+    struct tm* tp = utc ? ::gmtime_r(&t, &stm) : ::localtime_r(&t, &stm);
+    if (!tp) {
+      setRet(TAG_NIL);
+      return TAG_NIL;
+    }
+    if (fmt == "*t") {
+      LuaTable* dt = makeTable();
+      rawSetStr(dt, makeStr("year"), valNum((double)(tp->tm_year + 1900)));
+      rawSetStr(dt, makeStr("month"), valNum((double)(tp->tm_mon + 1)));
+      rawSetStr(dt, makeStr("day"), valNum((double)tp->tm_mday));
+      rawSetStr(dt, makeStr("hour"), valNum((double)tp->tm_hour));
+      rawSetStr(dt, makeStr("min"), valNum((double)tp->tm_min));
+      rawSetStr(dt, makeStr("sec"), valNum((double)tp->tm_sec));
+      rawSetStr(dt, makeStr("wday"), valNum((double)(tp->tm_wday + 1)));
+      rawSetStr(dt, makeStr("yday"), valNum((double)(tp->tm_yday + 1)));
+      rawSetStr(dt, makeStr("isdst"), valBool(tp->tm_isdst > 0));
+      u64 r = valTbl(dt);
+      setRet(r);
+      return r;
+    }
+    if (fmt.empty()) {
+      u64 r = valStr(makeStr(""));
+      setRet(r);
+      return r;
+    }
+    std::string out(std::max<size_t>(fmt.size() * 4 + 64, 256), '\0');
+    for (;;) {
+      size_t n = std::strftime(out.data(), out.size(), fmt.c_str(), tp);
+      if (n > 0) {
+        out.resize(n);
+        break;
+      }
+      if (out.size() > 65536) {
+        out.clear();
+        break;
+      }
+      out.resize(out.size() * 2, '\0');
+    }
+    u64 r = valStr(makeStr(out));
+    setRet(r);
+    return r;
+  }
+
+  case CF_OS_DIFFTIME: {
+    u64 r = valNum(std::difftime((time_t)numArg(0), (time_t)numArg(1)));
+    setRet(r);
+    return r;
+  }
+
+  case CF_OS_EXECUTE: {
+    const char* cmd = (nargs >= 1 && !isNil(args[0])) ? strArg(0).c_str() : nullptr;
+    int rc = std::system(cmd);
+    u64 r = valNum((double)rc);
+    setRet(r);
+    return r;
+  }
 
   // ── bit ───────────────────────────────────────────────────────────────────
   case CF_BIT_TOBIT: {
@@ -3722,6 +5312,8 @@ struct Parser {
         }
       } else {
         u32 gid = vm.internGlobal(name);
+        if (name == "setfenv" || name == "getfenv")
+          cur->fn->hasCustomEnv = true;
         lv = {LVal::GLOBAL, gid, 0, -1, 0, nullptr};
         hasLv = true;
         if (!outLv || lex.tok == TK_DOT || lex.tok == TK_LBRACK || lex.tok == TK_COLON || isCallStart()) {
@@ -4133,6 +5725,7 @@ struct Parser {
         u32 base = cur->freeReg;
         u32 cnt = 0;
         bool isMult = false;
+        bool isTailCall = false;
         for (;;) {
           u32 dst = base + cnt;
           if (cur->freeReg <= dst)
@@ -4144,6 +5737,11 @@ struct Parser {
           bool more = accept(TK_COMMA);
           if (!more && er.isMult) {
             patchMultWant(er, MULTRET);
+            if (cnt == 0 && cur->fn->code[er.multPc].op == OP_CALL) {
+              cur->fn->code[er.multPc].op = OP_TAILCALL;
+              cur->fn->hasTailCall = true;
+              isTailCall = true;
+            }
             isMult = true;
             cur->freeReg = saved;
             break;
@@ -4155,11 +5753,13 @@ struct Parser {
           if (!more)
             break;
         }
-        closeScopeUpvals(0);
-        if (isMult)
-          emit(OP_RET, base, MULTRET, (i32)cnt);
-        else
-          emit(OP_RET, base, cnt);
+        if (!isTailCall) {
+          closeScopeUpvals(0);
+          if (isMult)
+            emit(OP_RET, base, MULTRET, (i32)cnt);
+          else
+            emit(OP_RET, base, cnt);
+        }
       }
       accept(TK_SEMI);
       return;
@@ -4319,19 +5919,31 @@ struct Parser {
   }
 };
 
+LuaProto* VM::compileStringChunk(const std::string& src, const std::string& name, std::string& errOut) {
+  Parser P(*this, src.data(), src.size());
+  LuaProto* chunk = P.compileChunk(name);
+  if (!chunk)
+    errOut = P.error;
+  return chunk;
+}
+
 // ── Bytecode Interpreter ────────────────────────────────────────────────────
 u64 VM::execInterp(LuaClosure* cl, const u64* args, u64 nargs) {
   LuaProto* fn = cl->proto;
   size_t base = vtop;
   u32 need = fn->nregs + 2;
-  if (base + need > vstack.size())
+  if (base + need > vstack.size()) {
+    u64* oldData = vstack.data();
     vstack.resize(std::max(vstack.size() * 2, base + need + 256), TAG_NIL);
+    rebaseOpenUpvals(openUpvals, oldData, vstack.data());
+  }
   u64* R = vstack.data() + base;
   vtop = base + fn->nregs;
   for (u32 i = 0; i < fn->nregs; i++)
     R[i] = TAG_NIL;
   for (u32 i = 0; i < fn->nparams && i < nargs; i++)
     R[i] = args[i];
+  std::vector<u64> tailVarargs;
   const u64* varargPtr = (nargs > fn->nparams) ? (args + fn->nparams) : nullptr;
   u64 nvarargs = (nargs > fn->nparams) ? (nargs - fn->nparams) : 0;
 
@@ -4345,7 +5957,9 @@ u64 VM::execInterp(LuaClosure* cl, const u64* args, u64 nargs) {
   bool warmingLoop = (!isTopChunk && fn->hasLoops && fn->hasFieldOpsInLoop && !fn->jitEntry && !fn->jitTried);
   if (warmingLoop)
     interpWarmupDepth++;
+  interpStack.push_back(cl);
   auto finish = [&](u64 rv) -> u64 {
+    interpStack.pop_back();
     if (warmingLoop)
       interpWarmupDepth--;
     closeUpvals(vstack.data() + base);
@@ -4359,14 +5973,25 @@ u64 VM::execInterp(LuaClosure* cl, const u64* args, u64 nargs) {
     switch (bc.op) {
     case OP_LOADK: R[bc.a] = K[bc.b]; break;
     case OP_MOVE: R[bc.a] = R[bc.b]; break;
-    case OP_GETGLOBAL: R[bc.a] = globalVals[bc.b]; break;
-    case OP_SETGLOBAL: globalVals[bc.b] = R[bc.a]; break;
+    case OP_GETGLOBAL:
+      if (!cl->env)
+        R[bc.a] = globalVals[bc.b];
+      else
+        R[bc.a] = getTable(valTbl(cl->env), valStr(globalNames[bc.b]));
+      break;
+    case OP_SETGLOBAL:
+      if (!cl->env)
+        globalVals[bc.b] = R[bc.a];
+      else
+        setTable(valTbl(cl->env), valStr(globalNames[bc.b]), R[bc.a]);
+      break;
     case OP_GETUPVAL: R[bc.a] = *cl->upvals[bc.b]->loc; break;
     case OP_SETUPVAL: *cl->upvals[bc.b]->loc = R[bc.a]; break;
     case OP_CLOSE: closeUpvals(R + bc.a); break;
     case OP_CLOSURE: {
       LuaProto* sub = fn->subProtos[bc.b];
       LuaClosure* nc = makeClosure(sub);
+      nc->env = cl->env;
       for (size_t i = 0; i < sub->upvalDescs.size(); i++) {
         const UpvalDesc& d = sub->upvalDescs[i];
         nc->upvals[i] = d.inStack ? findOrAddOpenUpval(R + d.idx) : cl->upvals[d.idx];
@@ -4451,7 +6076,7 @@ u64 VM::execInterp(LuaClosure* cl, const u64* args, u64 nargs) {
     case OP_LT: R[bc.a] = valBool(doLt(R[bc.b], R[(u32)bc.c])); break;
     case OP_LE: R[bc.a] = valBool(doLe(R[bc.b], R[(u32)bc.c])); break;
     case OP_JMP:
-      if (bc.c < 0 && !interpOnly && target && !fn->jitEntry && !fn->jitTried && !fn->capturesOwnLocals && !fn->isVararg) {
+      if (bc.c < 0 && !interpOnly && target && !cl->env && !fn->hasCustomEnv && !fn->jitEntry && !fn->jitTried && !fn->capturesOwnLocals && !fn->isVararg) {
         size_t jpc = pc - 1;
         ptrdiff_t head = (ptrdiff_t)pc + bc.c;
         if (head >= 0 && ++fn->backEdgeCount[(u32)jpc] == 256) {
@@ -4489,7 +6114,7 @@ u64 VM::execInterp(LuaClosure* cl, const u64* args, u64 nargs) {
       R[bc.a] = valNum(i);
       if (st > 0 ? i <= lim : i >= lim) {
         size_t lpc = pc - 1;
-        if (!interpOnly && target && st != 0.0) {
+        if (!interpOnly && target && !cl->env && !fn->hasCustomEnv && st != 0.0) {
           double rem = st > 0 ? (lim - i) / st : (i - lim) / (-st);
           auto& oe = fn->forOsr[(u32)lpc];
           if (!oe.tried && rem >= 2000.0) {
@@ -4545,6 +6170,109 @@ u64 VM::execInterp(LuaClosure* cl, const u64* args, u64 nargs) {
         for (u16 k = 1; k < ic.nwant; k++)
           R[bc.a + k] = k < nret ? retBuf[k] : TAG_NIL;
       }
+      break;
+    }
+    case OP_TAILCALL: {
+      CallIC& ic = fn->callICs[(size_t)bc.c];
+      u64 callee = R[bc.a];
+      recordCallIC(&ic, callee);
+      u64 smallArgs[16];
+      std::vector<u64> bigArgs;
+      u64 totalArgs = ic.hasMultArg ? (u64)bc.b + nret : (u64)bc.b;
+      u64* argPtr = smallArgs;
+      if (totalArgs > 16) {
+        bigArgs.resize(totalArgs);
+        argPtr = bigArgs.data();
+      }
+      for (u32 k = 0; k < bc.b; k++)
+        argPtr[k] = R[bc.a + 1 + k];
+      if (ic.hasMultArg)
+        for (u32 k = 0; k < nret; k++)
+          argPtr[bc.b + k] = retBuf[k];
+      // Unwrap __call metamethods if callee is a table
+      while (isTbl(callee)) {
+        u64 mm = getMetaEvent(callee, sCall);
+        if (mm == TAG_NIL)
+          raiseError("attempt to call a table value");
+        std::vector<u64> wrapped(totalArgs + 1);
+        wrapped[0] = callee;
+        for (u64 k = 0; k < totalArgs; k++)
+          wrapped[k + 1] = argPtr[k];
+        bigArgs = std::move(wrapped);
+        argPtr = bigArgs.data();
+        totalArgs = bigArgs.size();
+        callee = mm;
+      }
+      if (isCFunc(callee)) {
+        // Close current frame before C tail call
+        interpStack.pop_back();
+        if (warmingLoop)
+          interpWarmupDepth--;
+        closeUpvals(vstack.data() + base);
+        vtop = base;
+        return callCFunc(asCFunc(callee), argPtr, totalArgs);
+      }
+      if (!isFunc(callee))
+        raiseError("attempt to call a non-function value");
+      LuaClosure* nextCl = asClosure(callee);
+      LuaProto* nextFn = nextCl->proto;
+      // Close upvalues of current frame before reusing stack slot or entering JIT
+      closeUpvals(vstack.data() + base);
+      if (warmingLoop) {
+        interpWarmupDepth--;
+        warmingLoop = false;
+      }
+      if (!interpOnly && target && !nextCl->env && !nextFn->hasCustomEnv) {
+        nextFn->callCount++;
+        if (!nextFn->jitEntry && !nextFn->jitTried && !nextFn->capturesOwnLocals) {
+          bool isTop = (nextFn->name == "<chunk>" || (!nextFn->name.empty() && nextFn->name[0] == '@'));
+          if (!isTop) {
+            bool ready = forceJit || (nextFn->hasLoops && !nextFn->hasFieldOpsInLoop) ||
+                         (interpWarmupDepth == 0 && ((nextFn->hasLoops && nextFn->callCount >= jitThreshold) || nextFn->callCount >= 2500));
+            if (ready)
+              jitCompile(nextFn);
+          }
+        }
+        if (nextFn->jitEntry) {
+          interpStack.pop_back();
+          vtop = base;
+          u64 rv = nextFn->jitEntry(this, nextCl, argPtr, totalArgs);
+          if (nret == 1)
+            retBuf[0] = rv;
+          return rv;
+        }
+      }
+      cl = nextCl;
+      fn = nextFn;
+      interpStack.back() = cl;
+      u32 nneed = fn->nregs + 2;
+      if (base + nneed > vstack.size()) {
+        u64* oldData = vstack.data();
+        vstack.resize(std::max(vstack.size() * 2, base + nneed + 256), TAG_NIL);
+        rebaseOpenUpvals(openUpvals, oldData, vstack.data());
+      }
+      R = vstack.data() + base;
+      vtop = base + fn->nregs;
+      u32 np = std::min<u32>(fn->nparams, (u32)totalArgs);
+      for (u32 k = 0; k < np; k++)
+        R[k] = argPtr[k];
+      for (u32 k = np; k < fn->nregs; k++)
+        R[k] = TAG_NIL;
+      if (fn->isVararg && totalArgs > fn->nparams) {
+        tailVarargs.assign(argPtr + fn->nparams, argPtr + totalArgs);
+        varargPtr = tailVarargs.data();
+        nvarargs = tailVarargs.size();
+      } else {
+        tailVarargs.clear();
+        varargPtr = nullptr;
+        nvarargs = 0;
+      }
+      if (fn->elemICs.size() < fn->code.size())
+        fn->elemICs.resize(fn->code.size());
+      code = fn->code.data();
+      K = fn->consts.data();
+      pc = 0;
+      n = fn->code.size();
       break;
     }
     case OP_VARARG: {
@@ -4605,6 +6333,410 @@ u64 VM::execInterp(LuaClosure* cl, const u64* args, u64 nargs) {
   return finish(TAG_NIL);
 }
 
+// ── Stackful Coroutine Interpreter ──────────────────────────────────────────
+bool VM::execThread(LuaThread* th, const u64* resumeArgs, u64 nResumeArgs) {
+  auto ensureStack = [&](size_t need) {
+    if (need > th->vstack.size()) {
+      u64* oldData = th->vstack.data();
+      th->vstack.resize(std::max(th->vstack.size() * 2, need + 256), TAG_NIL);
+      rebaseOpenUpvals(th->openUpvals, oldData, th->vstack.data());
+    }
+  };
+  auto pushFrame = [&](LuaClosure* cl, const u64* a, u64 na) {
+    LuaProto* fn = cl->proto;
+    size_t base = th->vtop;
+    ensureStack(base + fn->nregs + 2);
+    u64* R = th->vstack.data() + base;
+    th->vtop = base + fn->nregs;
+    for (u32 i = 0; i < fn->nregs; i++)
+      R[i] = TAG_NIL;
+    for (u32 i = 0; i < fn->nparams && i < na; i++)
+      R[i] = a[i];
+    if (fn->elemICs.size() < fn->code.size())
+      fn->elemICs.resize(fn->code.size());
+    CallFrame cf;
+    cf.cl = cl;
+    cf.base = base;
+    cf.pc = 0;
+    if (fn->isVararg && na > fn->nparams)
+      cf.varargs.assign(a + fn->nparams, a + na);
+    th->frames.push_back(std::move(cf));
+  };
+  auto deliverToTop = [&](const u64* vals, u64 nv) {
+    CallFrame& caller = th->frames.back();
+    u64* R = th->vstack.data() + caller.base;
+    if (caller.callKind == 1) {
+      caller.callKind = 0;
+      u64 first = nv > 0 ? vals[0] : TAG_NIL;
+      if (!isNil(first)) {
+        R[caller.retDst + 2] = first;
+        R[caller.retDst + 3] = first;
+        for (u16 k = 1; k < caller.nwant; k++)
+          R[caller.retDst + 3 + k] = k < nv ? vals[k] : TAG_NIL;
+        caller.pc = (size_t)((ptrdiff_t)caller.pc + caller.tforOff);
+      }
+      return;
+    }
+    if (caller.nwant == MULTRET) {
+      ensureRet(nv);
+      for (u64 k = 0; k < nv; k++)
+        retBuf[k] = vals[k];
+      nret = (u32)nv;
+    } else if (caller.nwant == 1) {
+      R[caller.retDst] = nv > 0 ? vals[0] : TAG_NIL;
+    } else if (caller.nwant > 1) {
+      for (u16 k = 0; k < caller.nwant; k++)
+        R[caller.retDst + k] = k < nv ? vals[k] : TAG_NIL;
+    }
+  };
+
+  if (!th->started) {
+    th->started = true;
+    pushFrame(th->entryFn, resumeArgs, nResumeArgs);
+  } else {
+    if (th->frames.empty()) {
+      // Bottom frame previously tail-called coroutine.yield; resumed args become final results
+      ensureRet(nResumeArgs);
+      for (u64 k = 0; k < nResumeArgs; k++)
+        retBuf[k] = resumeArgs[k];
+      nret = (u32)nResumeArgs;
+      th->status = CORO_DEAD;
+      return true;
+    }
+    deliverToTop(resumeArgs, nResumeArgs);
+  }
+
+  while (!th->frames.empty()) {
+    CallFrame& fr = th->frames.back();
+    LuaClosure* cl = fr.cl;
+    LuaProto* fn = cl->proto;
+    if (fr.pc >= fn->code.size()) {
+      nret = 0;
+      closeUpvalsIn(th->openUpvals, th->vstack.data() + fr.base);
+      th->vtop = fr.base;
+      th->frames.pop_back();
+      if (!th->frames.empty())
+        deliverToTop(retBuf.data(), nret);
+      continue;
+    }
+    const BC bc = fn->code[fr.pc++];
+    const u64* K = fn->consts.data();
+    u64* R = th->vstack.data() + fr.base;
+
+    switch (bc.op) {
+    case OP_LOADK: R[bc.a] = K[bc.b]; break;
+    case OP_MOVE: R[bc.a] = R[bc.b]; break;
+    case OP_GETGLOBAL: {
+      LuaTable* env = cl->env ? cl->env : th->env;
+      if (!env)
+        R[bc.a] = globalVals[bc.b];
+      else
+        R[bc.a] = getTable(valTbl(env), valStr(globalNames[bc.b]));
+      break;
+    }
+    case OP_SETGLOBAL: {
+      LuaTable* env = cl->env ? cl->env : th->env;
+      if (!env)
+        globalVals[bc.b] = R[bc.a];
+      else
+        setTable(valTbl(env), valStr(globalNames[bc.b]), R[bc.a]);
+      break;
+    }
+    case OP_GETUPVAL: R[bc.a] = *cl->upvals[bc.b]->loc; break;
+    case OP_SETUPVAL: *cl->upvals[bc.b]->loc = R[bc.a]; break;
+    case OP_CLOSE: closeUpvalsIn(th->openUpvals, R + bc.a); break;
+    case OP_CLOSURE: {
+      LuaProto* sub = fn->subProtos[bc.b];
+      LuaClosure* nc = makeClosure(sub);
+      nc->env = cl->env;
+      for (size_t i = 0; i < sub->upvalDescs.size(); i++) {
+        const UpvalDesc& d = sub->upvalDescs[i];
+        nc->upvals[i] = d.inStack ? findOrAddOpenUpvalIn(th->openUpvals, R + d.idx) : cl->upvals[d.idx];
+      }
+      R[bc.a] = valClosure(nc);
+      break;
+    }
+    case OP_NEWTABLE: R[bc.a] = valTbl(makeTable()); break;
+    case OP_NEWARR: {
+      u32 cnt = bc.b, src = (u32)bc.c;
+      if (cnt == 1)
+        R[bc.a] = valTbl(makeArr1(R[src]));
+      else if (cnt == 3)
+        R[bc.a] = valTbl(makeArr3(R[src], R[src + 1], R[src + 2]));
+      else {
+        LuaTable* t = makeTable();
+        for (u32 k = 0; k < cnt; k++)
+          rawSet(t, valNum((double)(k + 1)), R[src + k]);
+        R[bc.a] = valTbl(t);
+      }
+      break;
+    }
+    case OP_GETTABLE: R[bc.a] = getTable(R[bc.b], R[(u32)bc.c], &fn->elemICs[fr.pc - 1]); break;
+    case OP_SETTABLE: setTable(R[bc.a], R[bc.b], R[(u32)bc.c], &fn->elemICs[fr.pc - 1]); break;
+    case OP_GETI: R[bc.a] = getTable(R[bc.b], valNum((double)bc.c), &fn->elemICs[fr.pc - 1]); break;
+    case OP_SETI: setTable(R[bc.a], valNum((double)bc.b), R[(u32)bc.c], &fn->elemICs[fr.pc - 1]); break;
+    case OP_GETFIELD: R[bc.a] = getField(R[bc.b], &fn->propICs[(size_t)bc.c]); break;
+    case OP_SETFIELD: setField(R[bc.a], &fn->propICs[bc.b], R[(u32)bc.c]); break;
+    case OP_SELF: {
+      u64 obj = R[bc.b];
+      R[bc.a + 1] = obj;
+      R[bc.a] = getField(obj, &fn->propICs[(size_t)bc.c]);
+      break;
+    }
+    case OP_SETLIST: {
+      if (isTbl(R[bc.a])) {
+        LuaTable* t = asTbl(R[bc.a]);
+        i64 idx = bc.b;
+        for (u32 k = 0; k < nret; k++)
+          rawSet(t, valNum((double)(idx + k)), retBuf[k]);
+      }
+      break;
+    }
+    case OP_LEN: R[bc.a] = doLen(R[bc.b]); break;
+    case OP_ADD:
+    case OP_SUB:
+    case OP_MUL:
+    case OP_DIV:
+    case OP_MOD:
+    case OP_POW: {
+      u64 x = R[bc.b], y = R[(u32)bc.c];
+      if (isNum(x) && isNum(y)) {
+        double a = asNum(x), b = asNum(y);
+        R[bc.a] = valNum(bc.op == OP_ADD ? a + b : bc.op == OP_SUB ? a - b
+                                               : bc.op == OP_MUL   ? a * b
+                                               : bc.op == OP_DIV   ? a / b
+                                               : bc.op == OP_MOD   ? luaMod(a, b)
+                                                                   : std::pow(a, b));
+      } else
+        R[bc.a] = doArith(bc.op, x, y);
+      break;
+    }
+    case OP_CONCAT: R[bc.a] = doConcat(R[bc.b], R[(u32)bc.c]); break;
+    case OP_NEG: R[bc.a] = isNum(R[bc.b]) ? valNum(-asNum(R[bc.b])) : doNeg(R[bc.b]); break;
+    case OP_NOT: R[bc.a] = valBool(!isTruthy(R[bc.b])); break;
+    case OP_EQ: R[bc.a] = valBool(doEq(R[bc.b], R[(u32)bc.c])); break;
+    case OP_NE: R[bc.a] = valBool(!doEq(R[bc.b], R[(u32)bc.c])); break;
+    case OP_LT: R[bc.a] = valBool(doLt(R[bc.b], R[(u32)bc.c])); break;
+    case OP_LE: R[bc.a] = valBool(doLe(R[bc.b], R[(u32)bc.c])); break;
+    case OP_JMP: fr.pc = (size_t)((ptrdiff_t)fr.pc + bc.c); break;
+    case OP_JMPF:
+      if (!isTruthy(R[bc.a]))
+        fr.pc = (size_t)((ptrdiff_t)fr.pc + bc.c);
+      break;
+    case OP_JMPT:
+      if (isTruthy(R[bc.a]))
+        fr.pc = (size_t)((ptrdiff_t)fr.pc + bc.c);
+      break;
+    case OP_FORPREP: {
+      double i = 0, lim = 0, st = 0;
+      if (!toNumberVal(R[bc.a], i) || !toNumberVal(R[bc.a + 1], lim) || !toNumberVal(R[bc.a + 2], st))
+        raiseError("'for' initial/limit/step value must be a number");
+      R[bc.a] = valNum(i);
+      R[bc.a + 1] = valNum(lim);
+      R[bc.a + 2] = valNum(st);
+      if (!(st > 0 ? i <= lim : i >= lim))
+        fr.pc = (size_t)((ptrdiff_t)fr.pc + bc.c);
+      break;
+    }
+    case OP_FORLOOP: {
+      double st = asNum(R[bc.a + 2]), i = asNum(R[bc.a]) + st, lim = asNum(R[bc.a + 1]);
+      R[bc.a] = valNum(i);
+      if (st > 0 ? i <= lim : i >= lim)
+        fr.pc = (size_t)((ptrdiff_t)fr.pc + bc.c);
+      break;
+    }
+    case OP_TFORLOOP: {
+      u64 iter = R[bc.a];
+      u64 args2[2] = {R[bc.a + 1], R[bc.a + 2]};
+      if (isFunc(iter)) {
+        fr.callKind = 1;
+        fr.retDst = bc.a;
+        fr.nwant = bc.b;
+        fr.tforOff = bc.c;
+        pushFrame(asClosure(iter), args2, 2);
+      } else {
+        u64 first = call(iter, args2, 2, bc.b);
+        R = th->vstack.data() + fr.base;
+        if (!isNil(first)) {
+          R[bc.a + 2] = first;
+          R[bc.a + 3] = first;
+          for (u16 k = 1; k < bc.b; k++)
+            R[bc.a + 3 + k] = k < nret ? retBuf[k] : TAG_NIL;
+          fr.pc = (size_t)((ptrdiff_t)fr.pc + bc.c);
+        }
+      }
+      break;
+    }
+    case OP_CALL:
+    case OP_TAILCALL: {
+      bool isTail = (bc.op == OP_TAILCALL);
+      CallIC& ic = fn->callICs[(size_t)bc.c];
+      u64 callee = R[bc.a];
+      std::vector<u64> callArgs;
+      callArgs.reserve((size_t)bc.b + (ic.hasMultArg ? nret : 0));
+      for (u32 k = 0; k < bc.b; k++)
+        callArgs.push_back(R[bc.a + 1 + k]);
+      if (ic.hasMultArg)
+        for (u32 k = 0; k < nret; k++)
+          callArgs.push_back(retBuf[k]);
+      while (isTbl(callee)) {
+        u64 mm = getMetaEvent(callee, sCall);
+        if (mm == TAG_NIL)
+          raiseError("attempt to call a table value");
+        callArgs.insert(callArgs.begin(), callee);
+        callee = mm;
+      }
+      if (isCFunc(callee) && asCFunc(callee) == CF_CORO_YIELD) {
+        ensureRet(callArgs.size());
+        for (size_t k = 0; k < callArgs.size(); k++)
+          retBuf[k] = callArgs[k];
+        nret = (u32)callArgs.size();
+        if (isTail) {
+          closeUpvalsIn(th->openUpvals, th->vstack.data() + fr.base);
+          th->vtop = fr.base;
+          th->frames.pop_back();
+        } else {
+          fr.callKind = 0;
+          fr.retDst = bc.a;
+          fr.nwant = ic.nwant;
+        }
+        th->status = CORO_SUSPENDED;
+        return true;
+      }
+      if (isFunc(callee)) {
+        LuaClosure* nextCl = asClosure(callee);
+        if (isTail) {
+          size_t base = fr.base;
+          closeUpvalsIn(th->openUpvals, th->vstack.data() + base);
+          th->vtop = base;
+          th->frames.pop_back();
+          pushFrame(nextCl, callArgs.data(), callArgs.size());
+        } else {
+          fr.callKind = 0;
+          fr.retDst = bc.a;
+          fr.nwant = ic.nwant;
+          pushFrame(nextCl, callArgs.data(), callArgs.size());
+        }
+      } else if (isCFunc(callee)) {
+        u64 first = callCFunc(asCFunc(callee), callArgs.data(), callArgs.size());
+        if (isTail) {
+          if (nret == 1)
+            retBuf[0] = first;
+          closeUpvalsIn(th->openUpvals, th->vstack.data() + fr.base);
+          th->vtop = fr.base;
+          th->frames.pop_back();
+          if (!th->frames.empty())
+            deliverToTop(retBuf.data(), nret);
+        } else {
+          R = th->vstack.data() + fr.base;
+          if (ic.nwant == 1) {
+            R[bc.a] = first;
+          } else if (ic.nwant > 1 && ic.nwant != MULTRET) {
+            R[bc.a] = nret > 0 ? first : TAG_NIL;
+            for (u16 k = 1; k < ic.nwant; k++)
+              R[bc.a + k] = k < nret ? retBuf[k] : TAG_NIL;
+          }
+        }
+      } else {
+        raiseError("attempt to call a non-function value");
+      }
+      break;
+    }
+    case OP_VARARG: {
+      u64 nva = fr.varargs.size();
+      if (bc.b == MULTRET) {
+        ensureRet(nva);
+        for (u64 k = 0; k < nva; k++)
+          retBuf[k] = fr.varargs[k];
+        nret = (u32)nva;
+      } else {
+        for (u16 k = 0; k < bc.b; k++)
+          R[bc.a + k] = k < nva ? fr.varargs[k] : TAG_NIL;
+      }
+      break;
+    }
+    case OP_INTRIN: {
+      double x = 0, y = 0;
+      if (!toNumberVal(R[bc.b], x) || ((bc.c == IN_MIN || bc.c == IN_MAX) && !toNumberVal(R[bc.b + 1], y)))
+        raiseError("bad argument to math intrinsic");
+      double r = bc.c == IN_SQRT ? std::sqrt(x) : bc.c == IN_ABS ? std::fabs(x)
+                                              : bc.c == IN_FLOOR ? std::floor(x)
+                                              : bc.c == IN_MIN   ? (x < y ? x : y)
+                                                                 : (x > y ? x : y);
+      R[bc.a] = valNum(r);
+      break;
+    }
+    case OP_RET: {
+      if (bc.b == 0) {
+        nret = 0;
+      } else if (bc.b == 1) {
+        setRet(R[bc.a]);
+      } else if (bc.b == MULTRET) {
+        u32 prefix = (u32)bc.c;
+        u32 total = prefix + nret;
+        ensureRet(total);
+        if (prefix > 0) {
+          for (i64 k = (i64)nret - 1; k >= 0; k--)
+            retBuf[(size_t)(prefix + k)] = retBuf[(size_t)k];
+          for (u32 k = 0; k < prefix; k++)
+            retBuf[k] = R[bc.a + k];
+        }
+        nret = total;
+      } else {
+        ensureRet(bc.b);
+        for (u16 k = 0; k < bc.b; k++)
+          retBuf[k] = R[bc.a + k];
+        nret = bc.b;
+      }
+      closeUpvalsIn(th->openUpvals, th->vstack.data() + fr.base);
+      th->vtop = fr.base;
+      th->frames.pop_back();
+      if (!th->frames.empty())
+        deliverToTop(retBuf.data(), nret);
+      break;
+    }
+    }
+  }
+  th->status = CORO_DEAD;
+  return true;
+}
+
+bool VM::resumeThread(LuaThread* th, const u64* args, u64 nargs) {
+  if (th->status == CORO_DEAD) {
+    setRet(valStr(makeStr("cannot resume dead coroutine")));
+    return false;
+  }
+  if (th->status != CORO_SUSPENDED) {
+    setRet(valStr(makeStr("cannot resume non-suspended coroutine")));
+    return false;
+  }
+  LuaThread* prev = threadStack.empty() ? nullptr : threadStack.back();
+  if (prev)
+    prev->status = CORO_NORMAL;
+  th->status = CORO_RUNNING;
+  threadStack.push_back(th);
+
+  ErrFrame ef;
+  initErrFrame(ef);
+  // Restore to BEFORE th was pushed on error, so th gets cleaned up as dead
+  ef.savedThreadStackSize = threadStack.size() - 1;
+  ef.savedThread = prev;
+  ef.savedThVTop = prev ? prev->vtop : 0;
+  ef.savedThFrames = prev ? prev->frames.size() : 0;
+
+  if (setjmp(ef.env) == 0) {
+    execThread(th, args, nargs);
+    errTop = ef.prev;
+    threadStack.pop_back();
+    if (prev)
+      prev->status = CORO_RUNNING;
+    return true;
+  } else {
+    setRet(errVal);
+    return false;
+  }
+}
+
 u64 VM::call(u64 callee, u64* args, u64 nargs, u16 nwant) {
   (void)nwant;
   if (isCFunc(callee))
@@ -4624,7 +6756,7 @@ u64 VM::call(u64 callee, u64* args, u64 nargs, u16 nwant) {
   LuaClosure* cl = asClosure(callee);
   LuaProto* fn = cl->proto;
   fn->callCount++;
-  if (!interpOnly && target && !fn->jitEntry && !fn->jitTried && !fn->capturesOwnLocals) {
+  if (!interpOnly && target && !cl->env && !fn->hasCustomEnv && !fn->jitEntry && !fn->jitTried && !fn->capturesOwnLocals) {
     // Smart tier-up:
     // - Loop functions without GETFIELD/SETFIELD (fannkuch, mandelbrot, nsieve, spectralnorm) JIT on call #1!
     // - Functions with GETFIELD/SETFIELD or calls warm up ICs on call #1, JIT on call #2!
@@ -4652,7 +6784,7 @@ u64 VM::call(u64 callee, u64* args, u64 nargs, u16 nwant) {
         jitCompile(fn);
     }
   }
-  if (!interpOnly && fn->jitEntry) {
+  if (!interpOnly && fn->jitEntry && !cl->env) {
     u64 rv = fn->jitEntry(this, cl, args, nargs);
     if (nret == 1)
       retBuf[0] = rv;
@@ -4858,6 +6990,7 @@ static u64 hostTForLoop(VM* vm, u64* base, u64 nvars) {
 }
 static u64 hostClosure(VM* vm, LuaClosure* parent, LuaProto* sub) {
   LuaClosure* nc = vm->makeClosure(sub);
+  nc->env = parent->env;
   for (size_t i = 0; i < sub->upvalDescs.size(); i++) {
     const UpvalDesc& d = sub->upvalDescs[i];
     nc->upvals[i] = parent->upvals[d.idx];
@@ -5051,7 +7184,7 @@ static std::vector<Block*> buildBlocks(IRFunc* f, const std::vector<BC>& code) {
       if (tgt <= code.size())
         ld[tgt] = 1;
       ld[pc + 1] = 1;
-    } else if (bc.op == OP_RET && pc + 1 < code.size())
+    } else if ((bc.op == OP_RET || bc.op == OP_TAILCALL) && pc + 1 < code.size())
       ld[pc + 1] = 1;
   }
   std::vector<Block*> bm(code.size() + 1, nullptr);
@@ -5100,7 +7233,7 @@ static bool analyzeNumeric(VM& vm, LuaProto* fn, LuaClosure* cl,
                            std::unordered_map<LuaProto*, NumInfo>& allInfo,
                            std::unordered_map<LuaProto*, std::vector<NumCallSite>>& allCalls,
                            const std::vector<u8>* forcedParamKinds = nullptr) {
-  if (fn->isVararg || fn->capturesOwnLocals || fn->code.empty() || vm.anyArithMeta)
+  if (fn->isVararg || fn->capturesOwnLocals || fn->hasCustomEnv || fn->hasTailCall || fn->code.empty() || vm.anyArithMeta)
     return false;
   // Don't force functions whose loops contain field ops without warmed-up numeric PropICs
   u32 n = fn->nregs;
@@ -7768,7 +9901,7 @@ static std::vector<std::vector<u32>> computeLiveRegs(const LuaProto* fn) {
       else if (bc.op == OP_JMPF || bc.op == OP_JMPT || bc.op == OP_FORPREP || bc.op == OP_FORLOOP || bc.op == OP_TFORLOOP) {
         addSucc((size_t)((ptrdiff_t)pc + 1 + bc.c));
         addSucc(pc + 1);
-      } else if (bc.op != OP_RET)
+      } else if (bc.op != OP_RET && bc.op != OP_TAILCALL)
         addSucc(pc + 1);
 
       std::vector<u8> nin = nout;
@@ -7856,6 +9989,11 @@ static std::vector<std::vector<u32>> computeLiveRegs(const LuaProto* fn) {
           use(nin, bc.a + 1u + k);
         break;
       }
+      case OP_TAILCALL:
+        use(nin, bc.a);
+        for (u32 k = 0; k < bc.b; k++)
+          use(nin, bc.a + 1u + k);
+        break;
       case OP_VARARG:
         if (bc.b != MULTRET)
           for (u32 k = 0; k < bc.b; k++)
@@ -8778,12 +10916,14 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity, bo
       cur = body;
       break;
     }
-    case OP_CALL: {
+    case OP_CALL:
+    case OP_TAILCALL: {
+      bool isTailOp = (bc.op == OP_TAILCALL);
       CallIC* ic = &fn->callICs[(size_t)bc.c];
       Inst* callee = ld(cur, bc.a);
       flushRoots(cur, pc);
-      bool isTailRet = (ic->nwant == MULTRET && !ic->hasMultArg && pc + 1 < fn->code.size() && !bmap[pc + 1] &&
-                        fn->code[pc + 1].op == OP_RET && fn->code[pc + 1].b == MULTRET && fn->code[pc + 1].c == 0);
+      bool isTailRet = isTailOp || (ic->nwant == MULTRET && !ic->hasMultArg && pc + 1 < fn->code.size() && !bmap[pc + 1] &&
+                                    fn->code[pc + 1].op == OP_RET && fn->code[pc + 1].b == MULTRET && fn->code[pc + 1].c == 0);
       bool hasDispatch = false;
       if (!ic->hasMultArg && !ic->mega && ic->count > 0 && (ic->nwant <= 1 || isTailRet)) {
         for (u8 i = 0; i < ic->count; i++) {
@@ -8899,7 +11039,8 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity, bo
           if (isTailRet) {
             emitRetVal(slow, srv);
             cur = slow;
-            pc++;  // skip the following OP_RET *, MULTRET, 0
+            if (!isTailOp)
+              pc++;  // skip the following OP_RET *, MULTRET, 0
           } else {
             if (ic->nwant == 1)
               st(slow, bc.a, srv);
@@ -8916,7 +11057,9 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity, bo
       Inst* rv = B.call(cur, ic->hasMultArg ? H.callMult : H.call, IT_W,
                         {vmA, callee, callBuf, B.cW(cur, bc.b), B.cW(cur, (i64)(uintptr_t)ic)});
       coldPopRoots(cur, prevG);
-      if (ic->nwant == 1) {
+      if (isTailOp) {
+        emitRetVal(cur, rv);
+      } else if (ic->nwant == 1) {
         st(cur, bc.a, rv);
       } else if (ic->nwant > 1 && ic->nwant != MULTRET) {
         B.call(cur, H.copyRets, IT_VOID, {vmA, callBuf, B.cW(cur, ic->nwant)});
@@ -9044,7 +11187,44 @@ static void emitGenOsrWrapper(IRFunc* f, LuaProto* fn, u32 fastIdx) {
 
 JitEntryFn VM::jitCompile(LuaProto* root, i32 osrHeadPc) {
   root->jitTried = true;
-  if (!target || root->capturesOwnLocals)
+  if (!target || root->capturesOwnLocals || root->hasCustomEnv)
+    return nullptr;
+  // Keep potentially recursive / unwarmed tail-call functions in the O(1)-stack interpreter
+  auto isUnsafeTail = [](LuaProto* p, bool checkUncached) -> bool {
+    if (!p->hasTailCall)
+      return false;
+    if (checkUncached) {
+      for (const BC& bc : p->code) {
+        if (bc.op != OP_TAILCALL)
+          continue;
+        const CallIC& ic = p->callICs[(size_t)bc.c];
+        if (ic.count == 0 || ic.mega)
+          return true;
+      }
+    }
+    std::unordered_set<LuaProto*> seen;
+    std::vector<LuaProto*> work = {p};
+    while (!work.empty()) {
+      LuaProto* cur = work.back();
+      work.pop_back();
+      for (const BC& bc : cur->code) {
+        if (bc.op != OP_TAILCALL)
+          continue;
+        const CallIC& ic = cur->callICs[(size_t)bc.c];
+        for (u8 i = 0; i < ic.count; i++) {
+          if (!isFunc(ic.targets[i]))
+            continue;
+          LuaProto* tp = asClosure(ic.targets[i])->proto;
+          if (tp == p)
+            return true;
+          if (seen.insert(tp).second)
+            work.push_back(tp);
+        }
+      }
+    }
+    return false;
+  };
+  if (isUnsafeTail(root, true))
     return nullptr;
   IRModule M;
   M.wordBits = target->wordBits();
@@ -9120,7 +11300,7 @@ JitEntryFn VM::jitCompile(LuaProto* root, i32 osrHeadPc) {
           if (!isFunc(cic.targets[i]))
             continue;
           LuaProto* cp = asClosure(cic.targets[i])->proto;
-          if (cp->capturesOwnLocals)
+          if (cp->capturesOwnLocals || cp->hasCustomEnv || isUnsafeTail(cp, false))
             continue;
           if (!inBatch.count(cp) && batch.size() < maxBatch && (cp->code.size() <= 120 || !cp->jitEntry)) {
             inBatch.insert(cp);
@@ -9164,11 +11344,11 @@ JitEntryFn VM::jitCompile(LuaProto* root, i32 osrHeadPc) {
     for (LuaProto* fn : batch) {
       for (size_t pc = 0; pc < fn->code.size(); pc++) {
         const BC& bc = fn->code[pc];
-        if (bc.op != OP_CALL)
+        if (bc.op != OP_CALL && bc.op != OP_TAILCALL)
           continue;
         const CallIC& ic = fn->callICs[(size_t)bc.c];
-        bool isTail = (ic.nwant == MULTRET && !ic.hasMultArg && pc + 1 < fn->code.size() &&
-                       fn->code[pc + 1].op == OP_RET && fn->code[pc + 1].b == MULTRET && fn->code[pc + 1].c == 0);
+        bool isTail = (bc.op == OP_TAILCALL) || (ic.nwant == MULTRET && !ic.hasMultArg && pc + 1 < fn->code.size() &&
+                                                 fn->code[pc + 1].op == OP_RET && fn->code[pc + 1].b == MULTRET && fn->code[pc + 1].c == 0);
         if (ic.nwant > 1 && !isTail) {
           for (u8 i = 0; i < ic.count; i++)
             if (isFunc(ic.targets[i]))
@@ -9184,11 +11364,11 @@ JitEntryFn VM::jitCompile(LuaProto* root, i32 osrHeadPc) {
           continue;
         for (size_t pc = 0; pc < fn->code.size(); pc++) {
           const BC& bc = fn->code[pc];
-          if (bc.op != OP_CALL)
+          if (bc.op != OP_CALL && bc.op != OP_TAILCALL)
             continue;
           const CallIC& ic = fn->callICs[(size_t)bc.c];
-          bool isTail = (ic.nwant == MULTRET && !ic.hasMultArg && pc + 1 < fn->code.size() &&
-                         fn->code[pc + 1].op == OP_RET && fn->code[pc + 1].b == MULTRET && fn->code[pc + 1].c == 0);
+          bool isTail = (bc.op == OP_TAILCALL) || (ic.nwant == MULTRET && !ic.hasMultArg && pc + 1 < fn->code.size() &&
+                                                   fn->code[pc + 1].op == OP_RET && fn->code[pc + 1].b == MULTRET && fn->code[pc + 1].c == 0);
           if (!isTail)
             continue;
           for (u8 i = 0; i < ic.count; i++)
@@ -9216,10 +11396,10 @@ JitEntryFn VM::jitCompile(LuaProto* root, i32 osrHeadPc) {
           const PropIC& ic = fn->propICs[bc.b];
           if (ic.mega)
             canGC = true;
-        } else if (bc.op == OP_CALL) {
+        } else if (bc.op == OP_CALL || bc.op == OP_TAILCALL) {
           const CallIC& ic = fn->callICs[(size_t)bc.c];
-          bool isTail = (ic.nwant == MULTRET && !ic.hasMultArg && pc + 1 < fn->code.size() &&
-                         fn->code[pc + 1].op == OP_RET && fn->code[pc + 1].b == MULTRET && fn->code[pc + 1].c == 0);
+          bool isTail = (bc.op == OP_TAILCALL) || (ic.nwant == MULTRET && !ic.hasMultArg && pc + 1 < fn->code.size() &&
+                                                   fn->code[pc + 1].op == OP_RET && fn->code[pc + 1].b == MULTRET && fn->code[pc + 1].c == 0);
           if (ic.count == 0) {
             // Never-executed cold branch: rooted locally via coldPushRoots if ever reached
             continue;
@@ -9248,7 +11428,7 @@ JitEntryFn VM::jitCompile(LuaProto* root, i32 osrHeadPc) {
         if (batchMap[fn].fastCanGC)
           continue;
         for (const BC& bc : fn->code) {
-          if (bc.op != OP_CALL)
+          if (bc.op != OP_CALL && bc.op != OP_TAILCALL)
             continue;
           const CallIC& ic = fn->callICs[(size_t)bc.c];
           for (u8 i = 0; i < ic.count; i++) {
@@ -9465,7 +11645,7 @@ JitEntryFn VM::jitCompileForOsr(LuaProto* fn, LuaClosure* cl, size_t lpc, u64* R
           for (u32 r = 0; r < fn->nregs; r++)
             nout[r] |= lIn[(size_t)s][r];
       };
-      if (bc.op == OP_RET) {
+      if (bc.op == OP_RET || bc.op == OP_TAILCALL) {
       } else if (bc.op == OP_JMP) {
         addSucc(pc + 1 + bc.c);
       } else if (bc.op == OP_JMPF || bc.op == OP_JMPT || bc.op == OP_FORPREP || bc.op == OP_FORLOOP || bc.op == OP_TFORLOOP) {
@@ -9565,6 +11745,10 @@ JitEntryFn VM::jitCompileForOsr(LuaProto* fn, LuaClosure* cl, size_t lpc, u64* R
           use(bc.a + k);
         break;
       }
+      case OP_TAILCALL:
+        for (u32 k = 0; k <= bc.b; k++)
+          use(bc.a + k);
+        break;
       case OP_VARARG:
         if (bc.b != MULTRET)
           for (u32 k = 0; k < bc.b; k++)
@@ -9990,6 +12174,194 @@ world]=]
 end
 )lua",
        "return feat_test()"},
+      {"lua51-core",
+       R"lua(
+function core_test()
+  -- 1. Stackful coroutines: producer/consumer, wrap, multi-value yield/resume, status, errors
+  assert(coroutine.running() == nil)
+  local function coroStep(x)
+    local a, b = coroutine.yield(x, x * 10)
+    return a + b
+  end
+  local co = coroutine.create(function(init)
+    assert(coroutine.running() ~= nil)
+    assert(coroutine.status(coroutine.running()) == "running")
+    local r1 = coroStep(init)
+    local r2 = coroStep(r1 + 1)
+    return "done", r1, r2
+  end)
+  assert(type(co) == "thread" and coroutine.status(co) == "suspended")
+  local ok1, y1, y2 = coroutine.resume(co, 3)
+  assert(ok1 and y1 == 3 and y2 == 30 and coroutine.status(co) == "suspended")
+  collectgarbage("collect")  -- verify suspended coroutine stack survives GC
+  local ok2, y3, y4 = coroutine.resume(co, 5, 7)
+  assert(ok2 and y3 == 13 and y4 == 130)
+  local ok3, tag, r1, r2 = coroutine.resume(co, 100, 200)
+  assert(ok3 and tag == "done" and r1 == 12 and r2 == 300 and coroutine.status(co) == "dead")
+  local ok4, err4 = coroutine.resume(co)
+  assert(not ok4 and type(err4) == "string")
+
+  local outer, inner
+  inner = coroutine.create(function()
+    assert(coroutine.status(outer) == "normal" and coroutine.status(inner) == "running")
+    coroutine.yield("mid")
+    return "end"
+  end)
+  outer = coroutine.create(function()
+    local a, b = coroutine.resume(inner)
+    local c, d = coroutine.resume(inner)
+    return b .. "-" .. d
+  end)
+  local okn, resn = coroutine.resume(outer)
+  assert(okn and resn == "mid-end")
+
+  local gen = coroutine.wrap(function(n)
+    for i = 1, n do coroutine.yield(i, i * i) end
+  end)
+  local sumSq = 0
+  for i, sq in gen, 5 do sumSq = sumSq + sq end
+  assert(sumSq == 55)
+
+  local eco = coroutine.create(function()
+    coroutine.yield("step")
+    error("coro-err")
+  end)
+  local e1, v1 = coroutine.resume(eco)
+  assert(e1 and v1 == "step")
+  local e2, v2 = coroutine.resume(eco)
+  assert(not e2 and string.find(v2, "coro%-err") ~= nil and coroutine.status(eco) == "dead")
+
+  -- 2. Dynamic loading, modules, xpcall, setfenv/getfenv
+  local fn, lerr = loadstring("local a, b = ...; return a + b, a * b", "=addmul")
+  assert(type(fn) == "function" and lerr == nil)
+  local ls, lp = fn(6, 7)
+  assert(ls == 13 and lp == 42)
+  local badfn, baderr = loadstring("if then end")
+  assert(badfn == nil and type(baderr) == "string")
+
+  local modPath = "tmp/lua_mod_test.lua"
+  local mf = io.open(modPath, "w")
+  local usedTmpDir = true
+  if not mf then
+    usedTmpDir = false
+    modPath = os.tmpname()
+    mf = assert(io.open(modPath, "w"))
+  end
+  assert(mf:write("local m = ...; return { answer = 42, name = m }\n"))
+  assert(mf:close())
+  local lf = assert(loadfile(modPath))
+  assert(lf("lf").answer == 42)
+  assert(dofile(modPath).answer == 42)
+  if usedTmpDir then
+    package.loaded["lua_mod_test"] = nil
+    local oldP = package.path
+    package.path = "tmp/?.lua;" .. oldP
+    local req1 = require("lua_mod_test")
+    local req2 = require("lua_mod_test")
+    assert(req1 == req2 and req1.answer == 42 and req1.name == "lua_mod_test")
+    package.path = oldP
+    package.loaded["lua_mod_test"] = nil
+  end
+  assert(os.remove(modPath))
+
+  package.loaded["pre_test"] = nil
+  local preCalls = 0
+  package.preload["pre_test"] = function(nm)
+    preCalls = preCalls + 1
+    return { v = 77, nm = nm }
+  end
+  local pm1, pm2 = require("pre_test"), require("pre_test")
+  assert(pm1 == pm2 and preCalls == 1 and pm1.v == 77 and pm1.nm == "pre_test")
+  package.loaded["pre_test"] = nil
+
+  local xok, xres = xpcall(function() error("xboom") end, function(e) return "caught:" .. tostring(e) end)
+  assert(not xok and string.find(xres, "caught:.*xboom") ~= nil)
+
+  assert(getfenv(0) == _G)
+  local env = setmetatable({ x = 100, y = 23 }, { __index = _G })
+  local function envFn()
+    envOut = x + y
+    return envOut
+  end
+  assert(getfenv(envFn) == _G)
+  setfenv(envFn, env)
+  assert(getfenv(envFn) == env and envFn() == 123 and env.envOut == 123 and envOut == nil)
+
+  -- 3. io.* & os.* file round-trip (`tmp/lua_io_test.txt`, cleaned up after)
+  local ioPath = "tmp/lua_io_test.txt"
+  local wf = io.open(ioPath, "w")
+  if not wf then
+    ioPath = os.tmpname()
+    wf = assert(io.open(ioPath, "w"))
+  end
+  assert(io.type(wf) == "file")
+  assert(wf:write("alpha\n", "123 45.5\n", "omega\n"))
+  assert(wf:flush() and wf:close())
+  assert(io.type(wf) == "closed file" and io.type(123) == nil)
+  local rf = assert(io.open(ioPath, "r"))
+  local l1 = rf:read("*l")
+  local n1, n2 = rf:read("*n", "*n")
+  local _ = rf:read("*l")
+  local l3 = rf:read("*l")
+  assert(l1 == "alpha" and n1 == 123 and n2 == 45.5 and l3 == "omega" and rf:read("*l") == nil)
+  assert(rf:seek("set", 0) == 0 and rf:read(5) == "alpha")
+  assert(rf:seek("end", 0) == 21 and rf:seek("set", 0) == 0 and #rf:read("*a") == 21)
+  assert(rf:close())
+  local lns = {}
+  for line in io.lines(ioPath) do lns[#lns + 1] = line end
+  assert(table.concat(lns, "|") == "alpha|123 45.5|omega")
+  assert(os.remove(ioPath))
+  assert(os.getenv("PATH") ~= nil and os.getenv("RIVR_NO_SUCH_VAR_999") == nil)
+  assert(os.date("!%Y-%m-%d %H:%M:%S", 0) == "1970-01-01 00:00:00")
+  assert(os.date("!*t", 0).year == 1970)
+  assert(os.difftime(1000, 250) == 750)
+
+  -- 4. Full Lua 5.1 pattern matching
+  local mk, mv = string.match("key = 42", "(%a+)%s*=%s*(%d+)")
+  assert(mk == "key" and mv == "42")
+  local gm = {}
+  for a, b in string.gmatch("x=1, y=22", "(%a+)=(%d+)") do gm[#gm + 1] = a .. ":" .. b end
+  assert(table.concat(gm, ";") == "x:1;y:22")
+  assert(string.match("foo (a (b c) d) bar", "%b()") == "(a (b c) d)")
+  local fw = {}
+  for w in string.gmatch("one TWO three", "%f[%a]%a+%f[%A]") do fw[#fw + 1] = w end
+  assert(table.concat(fw, ",") == "one,TWO,three")
+  assert(string.match("<a><b><c>", "<.->") == "<a>")
+  local bq, bb = string.match("say 'hello' now", "([\"'])(.-)%1")
+  assert(bq == "'" and bb == "hello")
+  local gs1, gn1 = string.gsub("hi there", "(%a+)", "%1!")
+  assert(gs1 == "hi! there!" and gn1 == 2)
+  local gs2 = string.gsub("$a+$b", "%$(%a)", { a = "1", b = "2" })
+  assert(gs2 == "1+2")
+  local gs3 = string.gsub("a1 b2", "(%a)(%d)", function(c, d) return c:upper() .. tostring(tonumber(d) * 2) end)
+  assert(gs3 == "A2 B4")
+
+  -- 5. Weak tables (__mode = "v" & "k") and 100,000-deep mutual tail recursion
+  local wt = setmetatable({}, { __mode = "v" })
+  local live = { 1 }
+  wt.live = live
+  do local gone = { 2 }; wt.gone = gone end
+  collectgarbage("collect")
+  assert(wt.live == live and wt.gone == nil)
+
+  local wk = setmetatable({}, { __mode = "k" })
+  local liveK = {}
+  wk[liveK] = 1
+  do local deadK = {}; wk[deadK] = 2 end
+  collectgarbage("collect")
+  local wkc = 0
+  for _ in pairs(wk) do wkc = wkc + 1 end
+  assert(wkc == 1)
+
+  local even, odd
+  function even(n) if n == 0 then return true end return odd(n - 1) end
+  function odd(n) if n == 0 then return false end return even(n - 1) end
+  assert(even(100000) == true and odd(100000) == false)
+
+  return r1 + r2 + sumSq + ls + lp + env.envOut + n1 + wkc
+end
+)lua",
+       "return core_test()"},
   };
 
   std::printf("rivr Lua 5.1 JIT (%s)\n", hostTarget() ? hostTarget() : "interp-only");
