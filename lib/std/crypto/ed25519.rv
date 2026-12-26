@@ -1,0 +1,463 @@
+// rivr - std.crypto.ed25519: RFC 8032 Ed25519 digital signatures;
+// portable, constant-time signing, freestanding
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std.crypto.sha;
+import std.int;
+
+pub const isize ED25519_SEED_SIZE = 32;
+pub const isize ED25519_PUB_SIZE = 32;
+pub const isize ED25519_SIG_SIZE = 64;
+
+struct EdGf {
+    [16]i64 v;
+}
+
+// Extended homogeneous coordinates (X : Y : Z : T) with x = X/Z, y = Y/Z, xy = T/Z
+struct EdPoint {
+    EdGf x, y, z, t;
+}
+
+const [16]i64 ED_D = [
+    0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
+    0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203,
+];
+
+const [16]i64 ED_D2 = [
+    0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0,
+    0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406,
+];
+
+const [16]i64 ED_I = [
+    0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43,
+    0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83,
+];
+
+const [16]i64 ED_BX = [
+    0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c,
+    0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169,
+];
+
+const [16]i64 ED_BY = [
+    0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+    0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+];
+
+// Group order L = 2^252 + 27742317777372353535851937790883648493 (little-endian)
+const [32]u8 ED_L = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+];
+
+fn gf_zero(*EdGf r) {
+    for (isize i = 0; i < 16; i += 1)
+        r.v[i] = 0;
+}
+
+fn gf_one(*EdGf r) {
+    gf_zero(r);
+    r.v[0] = 1;
+}
+
+fn gf_copy(*EdGf dst, *EdGf src) {
+    for (isize i = 0; i < 16; i += 1)
+        dst.v[i] = src.v[i];
+}
+
+fn gf_load(*EdGf dst, *i64 src) {
+    for (isize i = 0; i < 16; i += 1)
+        dst.v[i] = src[i];
+}
+
+fn gf_car(*EdGf o) {
+    for (isize i = 0; i < 16; i += 1) {
+        o.v[i] += 1 << 16;
+        i64 c = o.v[i] >> 16;
+        if (i < 15)
+            o.v[i + 1] += c - 1;
+        else
+            o.v[0] += (c - 1) * 38;
+        o.v[i] -= c << 16;
+    }
+}
+
+fn gf_sel(*EdGf p, *EdGf q, i64 b) {
+    i64 c = ~(b - 1);
+    for (isize i = 0; i < 16; i += 1) {
+        i64 t = c & (p.v[i] ^ q.v[i]);
+        p.v[i] ^= t;
+        q.v[i] ^= t;
+    }
+}
+
+fn gf_add(*EdGf o, *EdGf a, *EdGf b) {
+    for (isize i = 0; i < 16; i += 1)
+        o.v[i] = a.v[i] + b.v[i];
+}
+
+fn gf_sub(*EdGf o, *EdGf a, *EdGf b) {
+    for (isize i = 0; i < 16; i += 1)
+        o.v[i] = a.v[i] - b.v[i];
+}
+
+fn gf_mul(*EdGf o, *EdGf a, *EdGf b) {
+    [31]i64 t;
+    for (isize i = 0; i < 31; i += 1)
+        t[i] = 0;
+    for (isize i = 0; i < 16; i += 1)
+        for (isize j = 0; j < 16; j += 1)
+            t[i + j] += a.v[i] * b.v[j];
+    for (isize i = 0; i < 15; i += 1)
+        t[i] += 38 * t[i + 16];
+    for (isize i = 0; i < 16; i += 1)
+        o.v[i] = t[i];
+    gf_car(o);
+    gf_car(o);
+}
+
+fn gf_sq(*EdGf o, *EdGf a) gf_mul(o, a, a);
+
+fn gf_pack(*u8 o, *EdGf n) {
+    EdGf t, m;
+    gf_copy(&t, n);
+    gf_car(&t);
+    gf_car(&t);
+    gf_car(&t);
+    for (isize j = 0; j < 2; j += 1) {
+        m.v[0] = t.v[0] - 0xffed;
+        for (isize i = 1; i < 15; i += 1) {
+            m.v[i] = t.v[i] - 0xffff - ((m.v[i - 1] >> 16) & 1);
+            m.v[i - 1] &= 0xffff;
+        }
+        m.v[15] = t.v[15] - 0x7fff - ((m.v[14] >> 16) & 1);
+        i64 b = (m.v[15] >> 16) & 1;
+        m.v[14] &= 0xffff;
+        gf_sel(&t, &m, 1 - b);
+    }
+    for (isize i = 0; i < 16; i += 1) {
+        o[2 * i] = (t.v[i] & 0xff) as u8;
+        o[2 * i + 1] = ((t.v[i] >> 8) & 0xff) as u8;
+    }
+}
+
+fn gf_unpack(*EdGf o, *u8 n) {
+    for (isize i = 0; i < 16; i += 1)
+        o.v[i] = n[2 * i] as i64 + (n[2 * i + 1] as i64 << 8);
+    o.v[15] &= 0x7fff;
+}
+
+fn bool gf_eq(*EdGf a, *EdGf b) {
+    [32]u8 pa, pb;
+    gf_pack(&pa[0], a);
+    gf_pack(&pb[0], b);
+    ct_eq(&pa[0], &pb[0], 32)
+}
+
+fn bool gf_is_zero(*EdGf a) {
+    [32]u8 pa;
+    gf_pack(&pa[0], a);
+    u8 acc = 0;
+    for (isize i = 0; i < 32; i += 1)
+        acc |= pa[i];
+    acc == 0
+}
+
+fn u8 gf_par(*EdGf a) {
+    [32]u8 pa;
+    gf_pack(&pa[0], a);
+    pa[0] & 1
+}
+
+fn gf_inv(*EdGf o, *EdGf inp) {
+    EdGf c;
+    gf_copy(&c, inp);
+    for (isize a = 253; a >= 0; a -= 1) {
+        gf_sq(&c, &c);
+        if (a != 2 && a != 4)
+            gf_mul(&c, &c, inp);
+    }
+    gf_copy(o, &c);
+}
+
+fn gf_pow2523(*EdGf o, *EdGf inp) {
+    EdGf c;
+    gf_copy(&c, inp);
+    for (isize a = 250; a >= 0; a -= 1) {
+        gf_sq(&c, &c);
+        if (a != 1)
+            gf_mul(&c, &c, inp);
+    }
+    gf_copy(o, &c);
+}
+
+// Unified complete twisted Edwards point addition (p = p + q)
+fn ed_add(*EdPoint p, *EdPoint q) {
+    EdGf a, b, c, d, e, f, g, h, t, d2;
+    gf_load(&d2, &ED_D2[0]);
+    gf_sub(&a, &p.y, &p.x);
+    gf_sub(&t, &q.y, &q.x);
+    gf_mul(&a, &a, &t);
+    gf_add(&b, &p.x, &p.y);
+    gf_add(&t, &q.x, &q.y);
+    gf_mul(&b, &b, &t);
+    gf_mul(&c, &p.t, &q.t);
+    gf_mul(&c, &c, &d2);
+    gf_mul(&d, &p.z, &q.z);
+    gf_add(&d, &d, &d);
+    gf_sub(&e, &b, &a);
+    gf_sub(&f, &d, &c);
+    gf_add(&g, &d, &c);
+    gf_add(&h, &b, &a);
+    gf_mul(&p.x, &e, &f);
+    gf_mul(&p.y, &h, &g);
+    gf_mul(&p.t, &e, &h);
+    gf_mul(&p.z, &f, &g);
+}
+
+fn ed_cswap(*EdPoint p, *EdPoint q, i64 b) {
+    gf_sel(&p.x, &q.x, b);
+    gf_sel(&p.y, &q.y, b);
+    gf_sel(&p.z, &q.z, b);
+    gf_sel(&p.t, &q.t, b);
+}
+
+fn ed_identity(*EdPoint p) {
+    gf_zero(&p.x);
+    gf_one(&p.y);
+    gf_one(&p.z);
+    gf_zero(&p.t);
+}
+
+fn ed_base(*EdPoint p) {
+    gf_load(&p.x, &ED_BX[0]);
+    gf_load(&p.y, &ED_BY[0]);
+    gf_one(&p.z);
+    gf_mul(&p.t, &p.x, &p.y);
+}
+
+// Constant-time scalar multiplication: out = scalar * base_pt
+fn ed_scalarmult(*EdPoint out, *EdPoint base_pt, *u8 scalar32) {
+    EdPoint p, q;
+    defer {
+        wipe_bytes(&p as *u8, sizeof(EdPoint));
+        wipe_bytes(&q as *u8, sizeof(EdPoint));
+    }
+    ed_identity(&p);
+    q = *base_pt;
+    for (isize i = 255; i >= 0; i -= 1) {
+        i64 b = ((scalar32[i >> 3] >> (i & 7) as u8) & 1) as i64;
+        ed_cswap(&p, &q, b);
+        ed_add(&q, &p);
+        ed_add(&p, &p);
+        ed_cswap(&p, &q, b);
+    }
+    *out = p;
+}
+
+fn ed_pack(*u8 out32, *EdPoint p) {
+    EdGf zi, tx, ty;
+    gf_inv(&zi, &p.z);
+    gf_mul(&tx, &p.x, &zi);
+    gf_mul(&ty, &p.y, &zi);
+    gf_pack(out32, &ty);
+    out32[31] ^= gf_par(&tx) << 7;
+}
+
+// Check canonical 255-bit y < 2^255 - 19
+fn bool y_is_canonical(*u8 enc32) {
+    if ((enc32[31] & 0x7f) != 0x7f)
+        return true;
+    for (isize i = 30; i >= 1; i -= 1)
+        if (enc32[i] != 0xff)
+            return true;
+    enc32[0] < 0xed
+}
+
+// RFC 8032 Section 5.1.3 point decompression
+fn bool ed_unpack(*EdPoint r, *u8 enc32) {
+    if (!y_is_canonical(enc32))
+        return false;
+    EdGf d, one, sqrt_m1, y2, u, v, v3, uv7, x, vx2, neg_x;
+    gf_load(&d, &ED_D[0]);
+    gf_one(&one);
+    gf_load(&sqrt_m1, &ED_I[0]);
+
+    gf_unpack(&r.y, enc32);
+    gf_one(&r.z);
+    gf_sq(&y2, &r.y);
+    gf_sub(&u, &y2, &one);
+    gf_mul(&v, &y2, &d);
+    gf_add(&v, &v, &one);
+
+    // x = u * v^3 * (u * v^7)^{(p-5)/8}
+    gf_sq(&v3, &v);
+    gf_mul(&v3, &v3, &v);
+    gf_sq(&uv7, &v3);
+    gf_mul(&uv7, &uv7, &v);
+    gf_mul(&uv7, &uv7, &u);
+    gf_pow2523(&x, &uv7);
+    gf_mul(&x, &x, &v3);
+    gf_mul(&x, &x, &u);
+
+    gf_sq(&vx2, &x);
+    gf_mul(&vx2, &vx2, &v);
+    if !gf_eq(&vx2, &u) {
+        gf_mul(&x, &x, &sqrt_m1);
+        gf_sq(&vx2, &x);
+        gf_mul(&vx2, &vx2, &v);
+        if (!gf_eq(&vx2, &u))
+            return false;
+    }
+
+    u8 sign = enc32[31] >> 7;
+    if (gf_is_zero(&x) && sign != 0)
+        return false;
+    if gf_par(&x) != sign {
+        EdGf zero;
+        gf_zero(&zero);
+        gf_sub(&neg_x, &zero, &x);
+        gf_copy(&x, &neg_x);
+    }
+    gf_copy(&r.x, &x);
+    gf_mul(&r.t, &r.x, &r.y);
+    true
+}
+
+// Reduce 64-byte little-endian integer modulo group order L
+fn mod_l(*u8 r32, *i64 x) {
+    for (isize i = 63; i >= 32; i -= 1) {
+        i64 carry = 0;
+        for (isize j = i - 32; j < i - 12; j += 1) {
+            x[j] += carry - 16 * x[i] * (ED_L[j - (i - 32)] as i64);
+            carry = (x[j] + 128) >> 8;
+            x[j] -= carry << 8;
+        }
+        x[i - 12] += carry;
+        x[i] = 0;
+    }
+    i64 carry = 0;
+    for (isize j = 0; j < 32; j += 1) {
+        x[j] += carry - (x[31] >> 4) * (ED_L[j] as i64);
+        carry = x[j] >> 8;
+        x[j] &= 255;
+    }
+    for (isize j = 0; j < 32; j += 1)
+        x[j] -= carry * (ED_L[j] as i64);
+    for (isize i = 0; i < 32; i += 1) {
+        x[i + 1] += x[i] >> 8;
+        r32[i] = (x[i] & 255) as u8;
+    }
+}
+
+fn reduce_64(*u8 out32, *u8 in64) {
+    [64]i64 x;
+    defer wipe_bytes(&x[0] as *u8, sizeof(x));
+    for (isize i = 0; i < 64; i += 1)
+        x[i] = in64[i] as i64;
+    mod_l(out32, &x[0]);
+}
+
+fn bool scalar_lt_l(*u8 s32) {
+    for (isize i = 31; i >= 0; i -= 1) {
+        if (s32[i] < ED_L[i])
+            return true;
+        if (s32[i] > ED_L[i])
+            return false;
+    }
+    false
+}
+
+// RFC 8032 Section 5.1.5: derive 32-byte public key from 32-byte secret seed
+pub fn ed25519_public(*u8 pub32, *u8 seed32) {
+    [SHA512_SIZE]u8 az;
+    EdPoint base, a;
+    defer {
+        wipe_bytes(&az[0], sizeof(az));
+        wipe_bytes(&a as *u8, sizeof(EdPoint));
+    }
+    sha512(seed32, ED25519_SEED_SIZE, &az[0]);
+    az[0] &= 248;
+    az[31] = (az[31] & 63) | 64;
+    ed_base(&base);
+    ed_scalarmult(&a, &base, &az[0]);
+    ed_pack(pub32, &a);
+}
+
+// RFC 8032 Section 5.1.6: deterministic Ed25519 signature (64 bytes)
+pub fn ed25519_sign(*u8 sig64, *u8 msg, isize msg_len, *u8 seed32, *u8 pub32) {
+    [SHA512_SIZE]u8 az, rh, kh;
+    [32]u8 r, k;
+    [64]i64 x;
+    EdPoint base, rp;
+    defer {
+        wipe_bytes(&az[0], sizeof(az));
+        wipe_bytes(&rh[0], sizeof(rh));
+        wipe_bytes(&kh[0], sizeof(kh));
+        wipe_bytes(&r[0], sizeof(r));
+        wipe_bytes(&k[0], sizeof(k));
+        wipe_bytes(&x[0] as *u8, sizeof(x));
+        wipe_bytes(&rp as *u8, sizeof(EdPoint));
+    }
+
+    sha512(seed32, ED25519_SEED_SIZE, &az[0]);
+    az[0] &= 248;
+    az[31] = (az[31] & 63) | 64;
+
+    Sha512 h;
+    h.init();
+    h.update(&az[32], 32);
+    h.update(msg, msg_len);
+    h.finish(&rh[0]);
+    reduce_64(&r[0], &rh[0]);
+
+    ed_base(&base);
+    ed_scalarmult(&rp, &base, &r[0]);
+    ed_pack(sig64, &rp);
+
+    h.init();
+    h.update(sig64, 32);
+    h.update(pub32, ED25519_PUB_SIZE);
+    h.update(msg, msg_len);
+    h.finish(&kh[0]);
+    reduce_64(&k[0], &kh[0]);
+
+    for (isize i = 0; i < 64; i += 1)
+        x[i] = 0;
+    for (isize i = 0; i < 32; i += 1)
+        x[i] = r[i] as i64;
+    for (isize i = 0; i < 32; i += 1)
+        for (isize j = 0; j < 32; j += 1)
+            x[i + j] += (k[i] as i64) * (az[j] as i64);
+    mod_l(&sig64[32], &x[0]);
+}
+
+// RFC 8032 Section 5.1.7: verify 64-byte Ed25519 signature
+pub fn bool ed25519_verify(*u8 pub32, *u8 msg, isize msg_len, *u8 sig64) {
+    if (!scalar_lt_l(&sig64[32]))
+        return false;
+
+    EdPoint a, r_pt, base, sb, ka;
+    if (!ed_unpack(&a, pub32) || !ed_unpack(&r_pt, sig64))
+        return false;
+
+    [SHA512_SIZE]u8 kh;
+    [32]u8 k;
+    Sha512 h;
+    h.init();
+    h.update(sig64, 32);
+    h.update(pub32, ED25519_PUB_SIZE);
+    h.update(msg, msg_len);
+    h.finish(&kh[0]);
+    reduce_64(&k[0], &kh[0]);
+
+    ed_base(&base);
+    ed_scalarmult(&sb, &base, &sig64[32]);
+    ed_scalarmult(&ka, &a, &k[0]);
+    ed_add(&r_pt, &ka);
+
+    [32]u8 lhs, rhs;
+    ed_pack(&lhs[0], &sb);
+    ed_pack(&rhs[0], &r_pt);
+    ct_eq(&lhs[0], &rhs[0], 32)
+}

@@ -1,0 +1,219 @@
+// rivr - std.crypto.sha3: FIPS 202 Keccak-f[1600], SHA3-256, SHA3-512,
+// SHAKE128, and SHAKE256; portable, constant-time, freestanding
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std.int;
+
+pub const isize SHA3_256_SIZE = 32;
+pub const isize SHA3_512_SIZE = 64;
+pub const isize SHAKE128_RATE = 168;
+pub const isize SHAKE256_RATE = 136;
+pub const isize SHA3_256_RATE = 136;
+pub const isize SHA3_512_RATE = 72;
+
+const [24]u64 KECCAK_RC = [
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+    0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+    0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+];
+
+const [24]u8 KECCAK_RHO = [
+    1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
+];
+
+const [24]u8 KECCAK_PI = [
+    10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
+];
+
+pub fn keccak_f1600(*u64 st) {
+    [5]u64 bc;
+    for (isize round = 0; round < 24; round += 1) {
+        // Theta
+        for (isize i = 0; i < 5; i += 1)
+            bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
+        for (isize i = 0; i < 5; i += 1) {
+            u64 t = bc[(i + 4) % 5] ^ rotl64(bc[(i + 1) % 5], 1);
+            for (isize j = 0; j < 25; j += 5)
+                st[j + i] ^= t;
+        }
+
+        // Rho + Pi
+        u64 t = st[1];
+        for (isize i = 0; i < 24; i += 1) {
+            isize j = KECCAK_PI[i] as isize;
+            bc[0] = st[j];
+            st[j] = rotl64(t, KECCAK_RHO[i] as u64);
+            t = bc[0];
+        }
+
+        // Chi
+        for (isize j = 0; j < 25; j += 5) {
+            for (isize i = 0; i < 5; i += 1)
+                bc[i] = st[j + i];
+            for (isize i = 0; i < 5; i += 1)
+                st[j + i] ^= (~bc[(i + 1) % 5]) & bc[(i + 2) % 5];
+        }
+
+        // Iota
+        st[0] ^= KECCAK_RC[round];
+    }
+}
+
+pub struct Keccak {
+    [25]u64 st;
+    isize rate, pos;
+
+    fn init(isize r) {
+        for (isize i = 0; i < 25; i += 1)
+            st[i] = 0;
+        rate = r;
+        pos = 0;
+    }
+
+    fn absorb(*u8 data, isize len) {
+        isize off = 0;
+        while off < len {
+            if pos == 0 && len - off >= rate {
+                isize words = rate >> 3;
+                for (isize i = 0; i < words; i += 1)
+                    st[i] ^= load_le64(&data[off + i * 8]);
+                keccak_f1600(&st[0]);
+                off += rate;
+                continue;
+            }
+            st[pos >> 3] ^= (data[off] as u64) << ((pos & 7) * 8);
+            pos += 1;
+            off += 1;
+            if pos == rate {
+                keccak_f1600(&st[0]);
+                pos = 0;
+            }
+        }
+    }
+
+    fn finalize(u8 domain) {
+        st[pos >> 3] ^= (domain as u64) << ((pos & 7) * 8);
+        isize last = rate - 1;
+        st[last >> 3] ^= (0x80 as u64) << ((last & 7) * 8);
+        keccak_f1600(&st[0]);
+        pos = 0;
+    }
+
+    fn squeeze(*u8 out, isize len) {
+        isize off = 0;
+        while off < len {
+            if pos == rate {
+                keccak_f1600(&st[0]);
+                pos = 0;
+            }
+            if pos == 0 && len - off >= rate {
+                isize words = rate >> 3;
+                for (isize i = 0; i < words; i += 1)
+                    store_le64(&out[off + i * 8], st[i]);
+                off += rate;
+                pos = rate;
+                continue;
+            }
+            out[off] = ((st[pos >> 3] >> ((pos & 7) * 8)) & 0xff) as u8;
+            pos += 1;
+            off += 1;
+        }
+    }
+
+    fn wipe() {
+        wipe_bytes(&st[0] as *u8, sizeof(st));
+        pos = 0;
+    }
+}
+
+pub struct Sha3_256 {
+    Keccak k;
+
+    fn init() k.init(SHA3_256_RATE);
+
+    fn update(*u8 data, isize len) k.absorb(data, len);
+
+    fn finish(*u8 out32) {
+        k.finalize(0x06);
+        k.squeeze(out32, SHA3_256_SIZE);
+        k.wipe();
+    }
+}
+
+pub struct Sha3_512 {
+    Keccak k;
+
+    fn init() k.init(SHA3_512_RATE);
+
+    fn update(*u8 data, isize len) k.absorb(data, len);
+
+    fn finish(*u8 out64) {
+        k.finalize(0x06);
+        k.squeeze(out64, SHA3_512_SIZE);
+        k.wipe();
+    }
+}
+
+pub struct Shake128 {
+    Keccak k;
+
+    fn init() k.init(SHAKE128_RATE);
+
+    fn update(*u8 data, isize len) k.absorb(data, len);
+
+    fn finish() k.finalize(0x1f);
+
+    fn squeeze(*u8 out, isize len) k.squeeze(out, len);
+
+    fn wipe() k.wipe();
+}
+
+pub struct Shake256 {
+    Keccak k;
+
+    fn init() k.init(SHAKE256_RATE);
+
+    fn update(*u8 data, isize len) k.absorb(data, len);
+
+    fn finish() k.finalize(0x1f);
+
+    fn squeeze(*u8 out, isize len) k.squeeze(out, len);
+
+    fn wipe() k.wipe();
+}
+
+pub fn sha3_256(*u8 data, isize len, *u8 out32) {
+    Sha3_256 h;
+    h.init();
+    h.update(data, len);
+    h.finish(out32);
+}
+
+pub fn sha3_512(*u8 data, isize len, *u8 out64) {
+    Sha3_512 h;
+    h.init();
+    h.update(data, len);
+    h.finish(out64);
+}
+
+pub fn shake128(*u8 data, isize len, *u8 out, isize out_len) {
+    Shake128 x;
+    x.init();
+    x.update(data, len);
+    x.finish();
+    x.squeeze(out, out_len);
+    x.wipe();
+}
+
+pub fn shake256(*u8 data, isize len, *u8 out, isize out_len) {
+    Shake256 x;
+    x.init();
+    x.update(data, len);
+    x.finish();
+    x.squeeze(out, out_len);
+    x.wipe();
+}

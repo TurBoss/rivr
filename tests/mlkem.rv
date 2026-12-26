@@ -1,0 +1,65 @@
+// std.crypto.mlkem test vectors: FIPS 203 ML-KEM-768 keygen, encaps, decaps,
+// implicit rejection, and invalid encapsulation key rejection
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// modes: base pic obj soft
+import lib.testing;
+import std;
+import std.crypto.mlkem;
+import std.crypto.sha3;
+import std.int;
+
+fn main() {
+    [32]u8 d, z, m;
+    for (isize i = 0; i < 32; i += 1) {
+        d[i] = (i * 3 + 1) as u8;
+        z[i] = (i * 5 + 2) as u8;
+        m[i] = (i * 7 + 3) as u8;
+    }
+
+    [MLKEM768_EK_SIZE]u8 ek;
+    [MLKEM768_DK_SIZE]u8 dk;
+    [MLKEM768_CT_SIZE]u8 ct;
+    [MLKEM768_SS_SIZE]u8 ss_enc, ss_dec, ss_rej, ss_rej_exp;
+    [SHA3_256_SIZE]u8 h_ek, h_dk, h_ct;
+
+    mlkem768_keygen_internal(&d[0], &z[0], &ek[0], &dk[0]);
+    bool enc_ok = mlkem768_encaps_internal(&ek[0], &m[0], &ct[0], &ss_enc[0]);
+    mlkem768_decaps(&dk[0], &ct[0], &ss_dec[0]);
+
+    sha3_256(&ek[0], MLKEM768_EK_SIZE, &h_ek[0]);
+    sha3_256(&dk[0], MLKEM768_DK_SIZE, &h_dk[0]);
+    sha3_256(&ct[0], MLKEM768_CT_SIZE, &h_ct[0]);
+    print_hex(&h_ek[0], SHA3_256_SIZE);
+    print_hex(&h_dk[0], SHA3_256_SIZE);
+    print_hex(&h_ct[0], SHA3_256_SIZE);
+    print_hex(&ss_enc[0], MLKEM768_SS_SIZE);
+    printf("enc_ok=%d match=%d\n", enc_ok as i64, ct_eq(&ss_enc[0], &ss_dec[0],
+        MLKEM768_SS_SIZE) as i64);
+
+    // Tampered ciphertext must trigger implicit rejection J(z || ct)
+    ct[0] ^= 0x01;
+    mlkem768_decaps(&dk[0], &ct[0], &ss_rej[0]);
+    Shake256 j;
+    j.init();
+    j.update(&z[0], 32);
+    j.update(&ct[0], MLKEM768_CT_SIZE);
+    j.finish();
+    j.squeeze(&ss_rej_exp[0], MLKEM768_SS_SIZE);
+    j.wipe();
+    printf("rej_match=%d rej_diff=%d\n", ct_eq(&ss_rej[0], &ss_rej_exp[0], MLKEM768_SS_SIZE) as i64,
+        (!ct_eq(&ss_rej[0], &ss_enc[0], MLKEM768_SS_SIZE)) as i64);
+
+    // Invalid encapsulation key (coefficient = 3329 = 0x0d01) must be rejected
+    ek[0] = 0x01;
+    ek[1] = (ek[1] & 0xf0) | 0x0d;
+    bool bad_ek = mlkem768_encaps_internal(&ek[0], &m[0], &ct[0], &ss_enc[0]);
+    printf("bad_ek=%d\n", bad_ek as i64);
+
+    // Randomized round-trip
+    bool r_kg = mlkem768_keygen(&ek[0], &dk[0]);
+    bool r_en = mlkem768_encaps(&ek[0], &ct[0], &ss_enc[0]);
+    mlkem768_decaps(&dk[0], &ct[0], &ss_dec[0]);
+    printf("rand_ok=%d\n", (r_kg && r_en && ct_eq(&ss_enc[0], &ss_dec[0],
+        MLKEM768_SS_SIZE)) as i64);
+}

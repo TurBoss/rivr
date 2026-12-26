@@ -1,5 +1,6 @@
-// rivr - lib.ssh: minimal RFC 4251-4254/5656 OpenSSH-compatible SSH-2 client
-// transport (ecdh-sha2-nistp256, aes128-ctr + hmac-sha2-256, aes128-gcm@openssh.com),
+// rivr - lib.ssh: OpenSSH-compatible SSH-2 client transport (RFC 4251-4254/5656/8709/8731/10042:
+// mlkem768x25519-sha256, mlkem768nistp256-sha256, curve25519-sha256, ecdh-sha2-nistp256;
+// chacha20-poly1305@openssh.com, aes128-gcm@openssh.com, aes128-ctr + hmac-sha2-256),
 // authentication (none, password, keyboard-interactive) and session channels
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
@@ -7,6 +8,9 @@
 import std;
 import std.crypto;
 import std.crypto.aes;
+import std.crypto.chacha;
+import std.crypto.ed25519;
+import std.crypto.mlkem;
 import std.crypto.sha;
 import std.crypto.x509;
 import std.errno;
@@ -26,13 +30,13 @@ pub const u32 SSH_MAX_CHAN_PKT = 32 * 1024;
 const u32 WIN_ADJUST_THRESH = 64 * 1024;
 
 const *u8 CLIENT_BANNER = "SSH-2.0-rivr_0.1";
-pub const *u8 KEX_ALGOS = "ecdh-sha2-nistp256";
-const *u8 HOST_KEY_ALGOS = "ecdsa-sha2-nistp256,rsa-sha2-256,rsa-sha2-512";
-pub const *u8 CIPHER_ALGOS = "aes128-ctr,aes128-gcm@openssh.com";
+pub const *u8 KEX_ALGOS = "mlkem768x25519-sha256,mlkem768nistp256-sha256,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256";
+const *u8 HOST_KEY_ALGOS = "ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-256,rsa-sha2-512";
+pub const *u8 CIPHER_ALGOS = "chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes128-ctr";
 pub const *u8 MAC_ALGOS = "hmac-sha2-256";
 pub const *u8 COMP_ALGOS = "none";
 
-// RFC 4253 / 4252 / 4254 / 5656 / 8308 SSH-2 message numbers
+// RFC 4253 / 4252 / 4254 / 5656 / 8308 / 10042 SSH-2 message numbers
 pub const u8 SSH_MSG_DISCONNECT = 1;
 pub const u8 SSH_MSG_IGNORE = 2;
 pub const u8 SSH_MSG_UNIMPLEMENTED = 3;
@@ -44,6 +48,8 @@ pub const u8 SSH_MSG_KEXINIT = 20;
 pub const u8 SSH_MSG_NEWKEYS = 21;
 pub const u8 SSH_MSG_KEX_ECDH_INIT = 30;
 pub const u8 SSH_MSG_KEX_ECDH_REPLY = 31;
+pub const u8 SSH_MSG_KEX_HYBRID_INIT = 30;
+pub const u8 SSH_MSG_KEX_HYBRID_REPLY = 31;
 pub const u8 SSH_MSG_USERAUTH_REQUEST = 50;
 pub const u8 SSH_MSG_USERAUTH_FAILURE = 51;
 pub const u8 SSH_MSG_USERAUTH_SUCCESS = 52;
@@ -231,7 +237,9 @@ pub struct SshReader {
     }
 }
 
-pub enum CipherMode { None, Aes128Ctr, Aes128Gcm }
+pub enum KexAlgo { None, Mlkem768X25519, Mlkem768Nistp256, Curve25519, EcdhNistp256 }
+
+pub enum CipherMode { None, Aes128Ctr, Aes128Gcm, Chacha20Poly1305 }
 
 pub struct CipherState {
     CipherMode mode;
@@ -240,6 +248,7 @@ pub struct CipherState {
     [AES128_KEY_SIZE]u8 key;
     [AES_BLOCK_SIZE]u8 iv;
     [SHA256_SIZE]u8 mac_key;
+    [64]u8 chacha_key;  // K_1 (payload + Poly1305) || K_2 (packet length)
     u32 seq;
 
     ~CipherState() {
@@ -247,8 +256,34 @@ pub struct CipherState {
         wipe_bytes(&key[0], sizeof(key));
         wipe_bytes(&iv[0], sizeof(iv));
         wipe_bytes(&mac_key[0], sizeof(mac_key));
+        wipe_bytes(&chacha_key[0], sizeof(chacha_key));
         wipe_bytes(&gcm as *u8, sizeof(Aes128Gcm));
     }
+}
+
+pub fn bool bytes_all_zero(*u8 p, isize n) {
+    u8 acc = 0;
+    for (isize i = 0; i < n; i += 1)
+        acc |= p[i];
+    acc == 0
+}
+
+pub fn KexAlgo parse_kex(Str name) {
+    if (name.eq_c("mlkem768x25519-sha256"))
+        return KexAlgo.Mlkem768X25519;
+    if (name.eq_c("mlkem768nistp256-sha256"))
+        return KexAlgo.Mlkem768Nistp256;
+    if (name.eq_c("curve25519-sha256") || name.eq_c("curve25519-sha256@libssh.org"))
+        return KexAlgo.Curve25519;
+    if (name.eq_c("ecdh-sha2-nistp256"))
+        return KexAlgo.EcdhNistp256;
+    KexAlgo.None
+}
+
+// OpenSSH chacha20-poly1305@openssh.com DJB 64-bit nonce mapped onto RFC 8439 96-bit nonce
+fn ssh_chacha_nonce(u32 seq, *u8 nonce12) {
+    mem_set(nonce12, 0, 8);
+    store_be32(&nonce12[8], seq);
 }
 
 pub fn bool read_exact_fd(i64 fd, *u8 dst, isize n) {
@@ -353,11 +388,35 @@ pub fn bool namelist_pick_c(*u8 client_list, Str server_list, *Str out) {
 }
 
 pub fn CipherMode parse_cipher(Str name) {
+    if (name.eq_c("chacha20-poly1305@openssh.com"))
+        return CipherMode.Chacha20Poly1305;
     if (name.eq_c("aes128-ctr"))
         return CipherMode.Aes128Ctr;
     if (name.eq_c("aes128-gcm@openssh.com"))
         return CipherMode.Aes128Gcm;
     CipherMode.None
+}
+
+pub fn activate_cipher(*CipherState cs, CipherMode mode, *u8 k_enc, isize k_len, *u8 h_val, *u8 sid,
+        bool c2s) {
+    u8 iv_ch = if (c2s) 'A' else 'B';
+    u8 key_ch = if (c2s) 'C' else 'D';
+    u8 mac_ch = if (c2s) 'E' else 'F';
+    switch mode {
+    case CipherMode.Chacha20Poly1305:
+        derive_key(k_enc, k_len, h_val, key_ch, sid, &cs.chacha_key[0], 64);
+    case CipherMode.Aes128Gcm:
+        derive_key(k_enc, k_len, h_val, iv_ch, sid, &cs.iv[0], GCM_IV_SIZE);
+        derive_key(k_enc, k_len, h_val, key_ch, sid, &cs.key[0], AES128_KEY_SIZE);
+        cs.gcm.init(&cs.key[0]);
+    case CipherMode.Aes128Ctr:
+        derive_key(k_enc, k_len, h_val, iv_ch, sid, &cs.iv[0], AES_BLOCK_SIZE);
+        derive_key(k_enc, k_len, h_val, key_ch, sid, &cs.key[0], AES128_KEY_SIZE);
+        derive_key(k_enc, k_len, h_val, mac_ch, sid, &cs.mac_key[0], SHA256_SIZE);
+        cs.aes.init(&cs.key[0]);
+    case CipherMode.None:
+    }
+    cs.mode = mode;
 }
 
 pub fn hash_str(*Sha256 h, *u8 s, isize len) {
@@ -439,6 +498,17 @@ pub fn bool verify_ssh_sig(Str expected_alg, *u8 ks, isize ks_len, *u8 sig, isiz
     Str key_type;
     if (!kr.get_s(&key_type))
         return false;
+
+    if expected_alg.eq_c("ssh-ed25519") {
+        if (!key_type.eq_c("ssh-ed25519"))
+            return false;
+        Str pk;
+        if (!kr.get_s(&pk) || kr.pos != kr.n || pk.n != ED25519_PUB_SIZE)
+            return false;
+        if (sig_blob.n != ED25519_SIG_SIZE)
+            return false;
+        return ed25519_verify(pk.p, msg, msg_len, sig_blob.p);
+    }
 
     if expected_alg.eq_c("ecdsa-sha2-nistp256") {
         if (!key_type.eq_c("ecdsa-sha2-nistp256"))
@@ -561,8 +631,11 @@ pub struct SshConn {
     fn *u8 prog_name() return if (prog != null) prog else "ssh";
 
     fn bool send_packet(*u8 payload, isize len) {
-        isize align = if (tx.mode == CipherMode.None) 8 else AES_BLOCK_SIZE;
-        isize base = if (tx.mode == CipherMode.Aes128Gcm) 1 + len else 4 + 1 + len;
+        bool aead_unpadded_len = tx.mode == CipherMode.Aes128Gcm ||
+            tx.mode == CipherMode.Chacha20Poly1305;
+        isize align = if (tx.mode == CipherMode.None ||
+            tx.mode == CipherMode.Chacha20Poly1305) 8 else AES_BLOCK_SIZE;
+        isize base = if (aead_unpadded_len) 1 + len else 4 + 1 + len;
         isize pad = align - (base % align);
         if (pad < 4)
             pad += align;
@@ -601,6 +674,22 @@ pub struct SshConn {
                 return false;
             gcm_iv_inc(&tx.iv[0]);
             wire.put_bytes(&tag[0], GCM_TAG_SIZE);
+            if (!write_all(fd, wire.p, wire.n))
+                return false;
+        case CipherMode.Chacha20Poly1305:
+            [CHACHA_NONCE_SIZE]u8 nonce;
+            [64]u8 poly_key;
+            [POLY1305_TAG_SIZE]u8 tag;
+            defer wipe_bytes(&poly_key[0], sizeof(poly_key));
+            ssh_chacha_nonce(tx.seq, &nonce[0]);
+            chacha20_block(&tx.chacha_key[0], 0, &nonce[0], &poly_key[0]);
+            chacha20_xor(&tx.chacha_key[32], 0, &nonce[0], wire.p, wire.p, 4);
+            chacha20_xor(&tx.chacha_key[0], 1, &nonce[0], &wire.p[4], &wire.p[4], pkt_len);
+            Poly1305 p;
+            poly1305_init(&p, &poly_key[0]);
+            poly1305_update(&p, wire.p, 4 + pkt_len);
+            poly1305_final(&p, &tag[0]);
+            wire.put_bytes(&tag[0], POLY1305_TAG_SIZE);
             if (!write_all(fd, wire.p, wire.n))
                 return false;
         }
@@ -678,6 +767,36 @@ pub struct SshConn {
             if (!rx.gcm.open(&rx.iv[0], &aad[0], 4, wire.p, pkt_len, &tag[0], wire.p))
                 return false;
             gcm_iv_inc(&rx.iv[0]);
+            pad = wire.p[0] as isize;
+            if (pad < 4 || pad >= pkt_len)
+                return false;
+            rx_pkt.put_bytes(&wire.p[1], pkt_len - 1 - pad);
+        case CipherMode.Chacha20Poly1305:
+            [4]u8 enc_len, dec_len;
+            [CHACHA_NONCE_SIZE]u8 nonce;
+            [64]u8 poly_key;
+            [POLY1305_TAG_SIZE]u8 got_tag, exp_tag;
+            defer wipe_bytes(&poly_key[0], sizeof(poly_key));
+            if (!read_exact_deadline(fd, &enc_len[0], 4, read_deadline_ns))
+                return false;
+            ssh_chacha_nonce(rx.seq, &nonce[0]);
+            chacha20_xor(&rx.chacha_key[32], 0, &nonce[0], &enc_len[0], &dec_len[0], 4);
+            pkt_len = load_be32(&dec_len[0]) as isize;
+            if (pkt_len < 8 || pkt_len > MAX_PACKET || pkt_len % 8 != 0)
+                return false;
+            wire.resize(pkt_len);
+            if (!read_exact_deadline(fd, wire.p, pkt_len, read_deadline_ns) ||
+                    !read_exact_deadline(fd, &got_tag[0], POLY1305_TAG_SIZE, read_deadline_ns))
+                return false;
+            chacha20_block(&rx.chacha_key[0], 0, &nonce[0], &poly_key[0]);
+            Poly1305 p;
+            poly1305_init(&p, &poly_key[0]);
+            poly1305_update(&p, &enc_len[0], 4);
+            poly1305_update(&p, wire.p, pkt_len);
+            poly1305_final(&p, &exp_tag[0]);
+            if (!ct_eq(&got_tag[0], &exp_tag[0], POLY1305_TAG_SIZE))
+                return false;
+            chacha20_xor(&rx.chacha_key[0], 1, &nonce[0], wire.p, wire.p, pkt_len);
             pad = wire.p[0] as isize;
             if (pad < 4 || pad >= pkt_len)
                 return false;
@@ -829,44 +948,122 @@ pub struct SshConn {
         if (rx_mode == CipherMode.Aes128Ctr && !namelist_pick_c(MAC_ALGOS, s_s2c_mac, &neg_mac_s2c))
             return false;
 
-        if (verbose)
-            fprintf(stderr, "%s: kex=%.*s cipher=%.*s/%.*s\n", prog_name(), neg_kex.n as i64,
-                neg_kex.p, neg_c2s.n as i64, neg_c2s.p, neg_s2c.n as i64, neg_s2c.p);
-
-        // ephemeral NIST P-256 ECDH (RFC 5656)
-        [P256_SIZE]u8 priv, shared;
-        defer {
-            wipe_bytes(&priv[0], sizeof(priv));
-            wipe_bytes(&shared[0], sizeof(shared));
-        }
-        [P256_PUB_SIZE]u8 qc;
-        if (!p256_keygen(&priv[0], &qc[0]))
+        KexAlgo kex_algo = parse_kex(neg_kex);
+        if (kex_algo == KexAlgo.None)
             return false;
 
+        if (verbose)
+            fprintf(stderr, "%s: kex=%.*s host=%.*s cipher=%.*s/%.*s\n", prog_name(),
+                neg_kex.n as i64, neg_kex.p, neg_host.n as i64, neg_host.p, neg_c2s.n as i64,
+                neg_c2s.p, neg_s2c.n as i64, neg_s2c.p);
+
+        // Ephemeral key exchange: ML-KEM-768 hybrid (RFC 10042), X25519 (RFC 8731), or P-256 (RFC 5656)
+        [MLKEM768_DK_SIZE]u8 mlkem_dk;
+        [MLKEM768_EK_SIZE]u8 mlkem_ek;
+        [X25519_SIZE]u8 x_priv, x_pub;
+        [P256_SIZE]u8 p_priv;
+        [P256_PUB_SIZE]u8 p_pub;
+        [MLKEM768_SS_SIZE]u8 ss_pq;
+        [32]u8 ss_cl, k_raw;
+        defer {
+            wipe_bytes(&mlkem_dk[0], sizeof(mlkem_dk));
+            wipe_bytes(&x_priv[0], sizeof(x_priv));
+            wipe_bytes(&p_priv[0], sizeof(p_priv));
+            wipe_bytes(&ss_pq[0], sizeof(ss_pq));
+            wipe_bytes(&ss_cl[0], sizeof(ss_cl));
+            wipe_bytes(&k_raw[0], sizeof(k_raw));
+        }
+
+        SshBuf c_init;
+        switch kex_algo {
+        case KexAlgo.Mlkem768X25519:
+            if (!mlkem768_keygen(&mlkem_ek[0], &mlkem_dk[0]) ||
+                    !rand_bytes(&x_priv[0], X25519_SIZE))
+                return false;
+            x25519_public(&x_pub[0], &x_priv[0]);
+            c_init.put_bytes(&mlkem_ek[0], MLKEM768_EK_SIZE);
+            c_init.put_bytes(&x_pub[0], X25519_SIZE);
+        case KexAlgo.Mlkem768Nistp256:
+            if (!mlkem768_keygen(&mlkem_ek[0], &mlkem_dk[0]) || !p256_keygen(&p_priv[0], &p_pub[0]))
+                return false;
+            c_init.put_bytes(&mlkem_ek[0], MLKEM768_EK_SIZE);
+            c_init.put_bytes(&p_pub[0], P256_PUB_SIZE);
+        case KexAlgo.Curve25519:
+            if (!rand_bytes(&x_priv[0], X25519_SIZE))
+                return false;
+            x25519_public(&x_pub[0], &x_priv[0]);
+            c_init.put_bytes(&x_pub[0], X25519_SIZE);
+        case KexAlgo.EcdhNistp256:
+            if (!p256_keygen(&p_priv[0], &p_pub[0]))
+                return false;
+            c_init.put_bytes(&p_pub[0], P256_PUB_SIZE);
+        case KexAlgo.None:
+            return false;
+        }
+
         tx_pkt.clear();
-        tx_pkt.put_u8(SSH_MSG_KEX_ECDH_INIT);
-        tx_pkt.put_str(&qc[0], P256_PUB_SIZE);
+        tx_pkt.put_u8(SSH_MSG_KEX_HYBRID_INIT);
+        tx_pkt.put_str(c_init.p, c_init.n);
         if (!send_packet(tx_pkt.p, tx_pkt.n))
             return false;
 
-        if (!recv_packet() || rx_pkt.p[0] != SSH_MSG_KEX_ECDH_REPLY)
+        if (!recv_packet() || rx_pkt.p[0] != SSH_MSG_KEX_HYBRID_REPLY)
             return false;
 
         SshReader kr(&rx_pkt.p[1], rx_pkt.n - 1);
-        *u8 ks = null, qs = null, sig = null;
-        isize ks_len = 0, qs_len = 0, sig_len = 0;
-        if (!kr.get_str(&ks, &ks_len) || !kr.get_str(&qs, &qs_len) || !kr.get_str(&sig, &sig_len))
+        *u8 ks = null, s_reply = null, sig = null;
+        isize ks_len = 0, s_reply_len = 0, sig_len = 0;
+        if (!kr.get_str(&ks, &ks_len) || !kr.get_str(&s_reply, &s_reply_len) ||
+                !kr.get_str(&sig, &sig_len))
             return false;
-        if (qs_len != P256_PUB_SIZE || !p256_ecdh(&priv[0], qs, &shared[0]))
+
+        SshBuf k_enc;
+        defer if (k_enc.p != null)
+            wipe_bytes(k_enc.p, k_enc.cap);
+
+        switch kex_algo {
+        case KexAlgo.Mlkem768X25519:
+            if (s_reply_len != MLKEM768_CT_SIZE + X25519_SIZE)
+                return false;
+            mlkem768_decaps(&mlkem_dk[0], s_reply, &ss_pq[0]);
+            x25519(&ss_cl[0], &x_priv[0], &s_reply[MLKEM768_CT_SIZE]);
+            if (bytes_all_zero(&ss_cl[0], X25519_SIZE))
+                return false;
+            Sha256 kh;
+            kh.init();
+            kh.update(&ss_pq[0], MLKEM768_SS_SIZE);
+            kh.update(&ss_cl[0], X25519_SIZE);
+            kh.finish(&k_raw[0]);
+            k_enc.put_str(&k_raw[0], SHA256_SIZE);
+        case KexAlgo.Mlkem768Nistp256:
+            if (s_reply_len != MLKEM768_CT_SIZE + P256_PUB_SIZE)
+                return false;
+            mlkem768_decaps(&mlkem_dk[0], s_reply, &ss_pq[0]);
+            if (!p256_ecdh(&p_priv[0], &s_reply[MLKEM768_CT_SIZE], &ss_cl[0]))
+                return false;
+            Sha256 kh;
+            kh.init();
+            kh.update(&ss_pq[0], MLKEM768_SS_SIZE);
+            kh.update(&ss_cl[0], P256_SIZE);
+            kh.finish(&k_raw[0]);
+            k_enc.put_str(&k_raw[0], SHA256_SIZE);
+        case KexAlgo.Curve25519:
+            if (s_reply_len != X25519_SIZE)
+                return false;
+            x25519(&ss_cl[0], &x_priv[0], s_reply);
+            if (bytes_all_zero(&ss_cl[0], X25519_SIZE))
+                return false;
+            k_enc.put_mpint(&ss_cl[0], X25519_SIZE);
+        case KexAlgo.EcdhNistp256:
+            if (s_reply_len != P256_PUB_SIZE || !p256_ecdh(&p_priv[0], s_reply, &ss_cl[0]))
+                return false;
+            k_enc.put_mpint(&ss_cl[0], P256_SIZE);
+        case KexAlgo.None:
             return false;
+        }
 
         if (verbose)
             print_host_fingerprint(prog_name(), ks, ks_len);
-
-        SshBuf k_mpint;
-        defer if (k_mpint.p != null)
-            wipe_bytes(k_mpint.p, k_mpint.cap);
-        k_mpint.put_mpint(&shared[0], P256_SIZE);
 
         [SHA256_SIZE]u8 h_val;
         Sha256 st;
@@ -876,9 +1073,9 @@ pub struct SshConn {
         hash_str(&st, ic.p, ic.n);
         hash_str(&st, is_buf.p, is_buf.n);
         hash_str(&st, ks, ks_len);
-        hash_str(&st, &qc[0], P256_PUB_SIZE);
-        hash_str(&st, qs, qs_len);
-        st.update(k_mpint.p, k_mpint.n);
+        hash_str(&st, c_init.p, c_init.n);
+        hash_str(&st, s_reply, s_reply_len);
+        st.update(k_enc.p, k_enc.n);
         st.finish(&h_val[0]);
 
         if !verify_host_sig(neg_host, ks, ks_len, sig, sig_len, &h_val[0]) {
@@ -897,29 +1094,8 @@ pub struct SshConn {
         if (!recv_packet() || rx_pkt.p[0] != SSH_MSG_NEWKEYS)
             return false;
 
-        isize tx_iv_len = if (tx_mode == CipherMode.Aes128Gcm) GCM_IV_SIZE else AES_BLOCK_SIZE;
-        isize rx_iv_len = if (rx_mode == CipherMode.Aes128Gcm) GCM_IV_SIZE else AES_BLOCK_SIZE;
-        derive_key(k_mpint.p, k_mpint.n, &h_val[0], 'A', &session_id[0], &tx.iv[0], tx_iv_len);
-        derive_key(k_mpint.p, k_mpint.n, &h_val[0], 'B', &session_id[0], &rx.iv[0], rx_iv_len);
-        derive_key(k_mpint.p, k_mpint.n, &h_val[0], 'C', &session_id[0], &tx.key[0],
-            AES128_KEY_SIZE);
-        derive_key(k_mpint.p, k_mpint.n, &h_val[0], 'D', &session_id[0], &rx.key[0],
-            AES128_KEY_SIZE);
-        derive_key(k_mpint.p, k_mpint.n, &h_val[0], 'E', &session_id[0], &tx.mac_key[0],
-            SHA256_SIZE);
-        derive_key(k_mpint.p, k_mpint.n, &h_val[0], 'F', &session_id[0], &rx.mac_key[0],
-            SHA256_SIZE);
-
-        if (tx_mode == CipherMode.Aes128Gcm)
-            tx.gcm.init(&tx.key[0]);
-        else
-            tx.aes.init(&tx.key[0]);
-        if (rx_mode == CipherMode.Aes128Gcm)
-            rx.gcm.init(&rx.key[0]);
-        else
-            rx.aes.init(&rx.key[0]);
-        tx.mode = tx_mode;
-        rx.mode = rx_mode;
+        activate_cipher(&tx, tx_mode, k_enc.p, k_enc.n, &h_val[0], &session_id[0], true);
+        activate_cipher(&rx, rx_mode, k_enc.p, k_enc.n, &h_val[0], &session_id[0], false);
         if (verbose)
             fprintf(stderr, "%s: newkeys active\n", prog_name());
         true

@@ -1,0 +1,59 @@
+// std.crypto.sha3 test vectors: FIPS 202 SHA3-256, SHA3-512, SHAKE128, SHAKE256
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// modes: base pic obj soft
+import lib.testing;
+import std;
+import std.crypto.sha3;
+import std.int;
+
+fn main() {
+    [SHA3_256_SIZE]u8 d256, d256_s;
+    [SHA3_512_SIZE]u8 d512;
+    [64]u8 xof128, xof256;
+
+    // Empty string
+    sha3_256("", 0, &d256[0]);
+    print_hex(&d256[0], SHA3_256_SIZE);
+    sha3_512("", 0, &d512[0]);
+    print_hex(&d512[0], SHA3_512_SIZE);
+
+    // "abc"
+    sha3_256("abc", 3, &d256[0]);
+    print_hex(&d256[0], SHA3_256_SIZE);
+    sha3_512("abc", 3, &d512[0]);
+    print_hex(&d512[0], SHA3_512_SIZE);
+
+    // Multi-block streaming absorb (> 136 bytes)
+    [200]u8 msg;
+    for (isize i = 0; i < 200; i += 1)
+        msg[i] = (i & 0xff) as u8;
+    sha3_256(&msg[0], 200, &d256[0]);
+    Sha3_256 st;
+    st.init();
+    st.update(&msg[0], 17);
+    st.update(&msg[17], 136);
+    st.update(&msg[153], 47);
+    st.finish(&d256_s[0]);
+    printf("stream=%d\n", ct_eq(&d256[0], &d256_s[0], SHA3_256_SIZE) as i64);
+    print_hex(&d256[0], SHA3_256_SIZE);
+
+    // SHAKE128 and SHAKE256 (one-shot and multi-block streaming squeeze)
+    shake128("abc", 3, &xof128[0], 64);
+    print_hex(&xof128[0], 64);
+    shake256(&msg[0], 200, &xof256[0], 64);
+    print_hex(&xof256[0], 64);
+
+    [400]u8 big1, big2;
+    shake128("mlkem", 5, &big1[0], 400);
+    Shake128 s128;
+    s128.init();
+    s128.update("ml", 2);
+    s128.update("kem", 3);
+    s128.finish();
+    s128.squeeze(&big2[0], 3);
+    s128.squeeze(&big2[3], 168);
+    s128.squeeze(&big2[171], 229);
+    s128.wipe();
+    printf("shake128_stream=%d\n", ct_eq(&big1[0], &big2[0], 400) as i64);
+}

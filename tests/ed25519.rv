@@ -1,0 +1,61 @@
+// std.crypto.ed25519 test vectors: RFC 8032 Section 7.1 Tests 1, 2, 3
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// modes: base pic obj soft
+import lib.testing;
+import std;
+import std.crypto.ed25519;
+
+fn main() {
+    // RFC 8032 Section 7.1 Test 1 (empty message)
+    [32]u8 sk1 = [
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
+        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
+        0x7f, 0x60,
+    ];
+    [32]u8 pk1;
+    [64]u8 sig1;
+    ed25519_public(&pk1[0], &sk1[0]);
+    ed25519_sign(&sig1[0], "", 0, &sk1[0], &pk1[0]);
+    print_hex(&pk1[0], 32);
+    print_hex(&sig1[0], 64);
+    bool ok1 = ed25519_verify(&pk1[0], "", 0, &sig1[0]);
+    sig1[0] ^= 1;
+    bool bad1 = ed25519_verify(&pk1[0], "", 0, &sig1[0]);
+    sig1[0] ^= 1;
+    printf("t1_ok=%d t1_bad=%d\n", ok1 as i64, bad1 as i64);
+
+    // RFC 8032 Section 7.1 Test 2 (1-byte message 0x72)
+    [32]u8 sk2 = [
+        0x4c, 0xcd, 0x08, 0x9b, 0x28, 0xff, 0x96, 0xda, 0x9d, 0xb6, 0xc3, 0x46, 0xec, 0x11, 0x4e,
+        0x0f, 0x5b, 0x8a, 0x31, 0x9f, 0x35, 0xab, 0xa6, 0x24, 0xda, 0x8c, 0xf6, 0xed, 0x4f, 0xb8,
+        0xa6, 0xfb,
+    ];
+    [1]u8 m2 = [0x72];
+    [32]u8 pk2;
+    [64]u8 sig2;
+    ed25519_public(&pk2[0], &sk2[0]);
+    ed25519_sign(&sig2[0], &m2[0], 1, &sk2[0], &pk2[0]);
+    print_hex(&pk2[0], 32);
+    print_hex(&sig2[0], 64);
+    bool ok2 = ed25519_verify(&pk2[0], &m2[0], 1, &sig2[0]);
+    // Malleable signature (S >= L) must be rejected
+    sig2[63] = 0x10;
+    bool bad_s = ed25519_verify(&pk2[0], &m2[0], 1, &sig2[0]);
+    printf("t2_ok=%d bad_s=%d\n", ok2 as i64, bad_s as i64);
+
+    // RFC 8032 Section 7.1 Test 3 (2-byte message 0xaf 0x82)
+    [32]u8 sk3 = [
+        0xc5, 0xaa, 0x8d, 0xf4, 0x3f, 0x9f, 0x83, 0x7b, 0xed, 0xb7, 0x44, 0x2f, 0x31, 0xdc, 0xb7,
+        0xb1, 0x66, 0xd3, 0x85, 0x35, 0x07, 0x6f, 0x09, 0x4b, 0x85, 0xce, 0x3a, 0x2e, 0x0b, 0x44,
+        0x58, 0xf7,
+    ];
+    [2]u8 m3 = [0xaf, 0x82];
+    [32]u8 pk3;
+    [64]u8 sig3;
+    ed25519_public(&pk3[0], &sk3[0]);
+    ed25519_sign(&sig3[0], &m3[0], 2, &sk3[0], &pk3[0]);
+    print_hex(&pk3[0], 32);
+    print_hex(&sig3[0], 64);
+    printf("t3_ok=%d\n", ed25519_verify(&pk3[0], &m3[0], 2, &sig3[0]) as i64);
+}

@@ -84,7 +84,7 @@ wait "$SRV_PID"
 echo "-- exit $rc"
 grep -q 'term=vt100' "$d/out" && echo tty-ok
 
-# OpenSSH independently verifies the server's exchange signature.
+# OpenSSH independently verifies key exchange, ciphers, and publickey auth.
 if ssh -V 2>&1 | grep -q OpenSSH; then
 	start_sshd 22446 -u testuser || exit 1
 	if ! ssh -F /dev/null -T -o BatchMode=yes -o ConnectTimeout=5 \
@@ -98,6 +98,33 @@ if ssh -V 2>&1 | grep -q OpenSSH; then
 		exit 1
 	fi
 	wait "$SRV_PID"
+	if ssh -Q kex 2>/dev/null | grep -qx mlkem768x25519-sha256; then
+		if ! grep -q "kex=mlkem768x25519-sha256" "$d/srv.log" ||
+		    ! grep -q "chacha20-poly1305@openssh.com" "$d/srv.log"; then
+			echo "OpenSSH did not negotiate PQ KEX + ChaCha20-Poly1305"
+			cat "$d/srv.log"
+			exit 1
+		fi
+	fi
+	if command -v ssh-keygen >/dev/null 2>&1 &&
+	    ssh -Q kex 2>/dev/null | grep -qx mlkem768nistp256-sha256; then
+		ssh-keygen -q -t ed25519 -N "" -f "$d/id_ed25519" || exit 1
+		cp "$d/id_ed25519.pub" "$d/authorized_keys" || exit 1
+		start_sshd 22449 -u testuser -k "$d/authorized_keys" || exit 1
+		if ! ssh -F /dev/null -T -o BatchMode=yes -o ConnectTimeout=5 \
+		    -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$d/known_hosts" \
+		    -o IdentitiesOnly=yes -i "$d/id_ed25519" \
+		    -o KexAlgorithms=mlkem768nistp256-sha256 \
+		    -p 22449 testuser@127.0.0.1 'echo pq-ed25519-ok' > "$d/out" 2> "$d/err" ||
+		    [ "$(cat "$d/out")" != pq-ed25519-ok ]; then
+			echo "OpenSSH PQ/Ed25519 auth failed"
+			cat "$d/err" "$d/srv.log"
+			kill "$SRV_PID" 2>/dev/null
+			wait "$SRV_PID"
+			exit 1
+		fi
+		wait "$SRV_PID"
+	fi
 fi
 
 rm -rf "$d"
