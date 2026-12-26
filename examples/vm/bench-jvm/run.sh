@@ -32,6 +32,8 @@ DEFAULT_BENCHES=(
     NSieve
     BinaryTrees
     Richards
+    SciMark
+    CollectionsBench
 )
 
 if [ "$#" -gt 0 ]; then
