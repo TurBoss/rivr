@@ -2195,6 +2195,23 @@ Working end to end on all targets:
   - Limits: thread-local variables that a shared library defines are an error;
     gdb does not show the program's; Windows, and hosts whose JIT cannot call
     C functions yet (HP-PA, IA-64).
+- Proof-of-concept language VMs on `librivr.a` (`examples/vm/`, 2026-12-26):
+  - `examples/vm/luajit.cc`: Lua 5.x subset lexer/parser/bytecode interpreter
+    with NaN-boxed `LuaVal` + contiguous numeric `LuaTable` backing and
+    dual-path RIR SSA JIT (unboxed numeric + hoisted array-guard fast path
+    auto-vectorizing `dot` to AVX2 `vf64` FMA, plus NaN-boxed dynamic path with
+    `JitSym` callbacks; 13.8x–55.4x over interpreter on x86-64).
+  - `examples/vm/jsjit.cc`: JavaScript subset lexer/parser/bytecode interpreter
+    with NaN-boxed `JSVal`, hidden classes (`Shape`), `Float64Array`/`Int32Array`,
+    and RIR SSA JIT with hoisted-bounds unboxed `TypedArray` auto-vectorization
+    (`saxpy+dot` 220.9x over interpreter) and `PropIC` shape-guarded property
+    loads/stores with polymorphic `JitSym` fallback.
+  - `examples/vm/jvm.cc`: standard JVM `.class` (`0xCAFEBABE`) binary loader,
+    bytecode interpreter, heap objects/arrays, and RIR method JIT compiling
+    class methods together into one `IRModule` with bounds-checked arrays,
+    inlined calls, and `tableswitch` -> `Op::Switch` lowering (19.7x–243.6x
+    over interpreter, ~1.7 ms compile time).
+  - `Makefile`: added `examples-vm` and `test-vm` targets linking `librivr.a`.
 - Performance, missed optimizations, and deduplication pass (2026-12-26):
   - Codegen & optimizer wins: bottom-up interprocedural callee-preserved
     register propagation across `compileFused`, `regalloc`, `spill`, `licm`,

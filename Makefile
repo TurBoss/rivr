@@ -168,6 +168,17 @@ test-jit-api: $(BUILD)/librivr.a tests/jit_api.cc
 	$(CXX) $(RIVR_CXXFLAGS) -o $(BUILD)/jit_api tests/jit_api.cc $(BUILD)/librivr.a $(LDFLAGS)
 	$(BUILD)/jit_api
 
+VM_PROGS := $(BUILD)/luajit $(BUILD)/jsjit $(BUILD)/jvm
+$(VM_PROGS): $(BUILD)/%: examples/vm/%.cc $(BUILD)/librivr.a
+	$(CXX) $(RIVR_CXXFLAGS) -o $@ $< $(BUILD)/librivr.a $(LDFLAGS)
+
+.PHONY: examples-vm test-vm
+examples-vm: $(VM_PROGS)
+test-vm: $(VM_PROGS)
+	$(BUILD)/luajit --test --verify-ir
+	$(BUILD)/jsjit --test --verify-ir
+	$(BUILD)/jvm --test --verify-ir
+
 .PHONY: test-codegen
 test test-all: test-codegen
 test-codegen: $(BUILD)/rivr
