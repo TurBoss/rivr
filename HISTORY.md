@@ -2196,11 +2196,20 @@ Working end to end on all targets:
     gdb does not show the program's; Windows, and hosts whose JIT cannot call
     C functions yet (HP-PA, IA-64).
 - Proof-of-concept language VMs on `librivr.a` (`examples/vm/`, 2026-12-26):
-  - `examples/vm/luajit.cc`: Lua 5.x subset lexer/parser/bytecode interpreter
-    with NaN-boxed `LuaVal` + contiguous numeric `LuaTable` backing and
-    dual-path RIR SSA JIT (unboxed numeric + hoisted array-guard fast path
-    auto-vectorizing `dot` to AVX2 `vf64` FMA, plus NaN-boxed dynamic path with
-    `JitSym` callbacks; 13.8x–55.4x over interpreter on x86-64).
+  - `examples/vm/luajit.cc` & `examples/vm/bench/`: Lua 5.1-ish lexer, parser,
+    bytecode VM, mark-and-sweep GC, hidden-class `Shape` + contiguous
+    `numArr`/`boxArr`/`inlineArr[4]` `LuaTable`, closures/upvalues, multiple
+    returns/varargs, generic `for`, metatables, colon methods, `^`, and
+    Lua 5.1 stdlib (`math`, `table`, `string`, `io`, `os`, `bit`, `pcall`,
+    `arg`); dual-path RIR SSA JIT (unboxed numeric + hoisted array/field-burst
+    guards + immutable upvalue specialization, plus general batch JIT with
+    4-entry polymorphic `PropIC`/`CallIC` and fixed-arity inlined calls).
+    Passes 8 standard Lua 5.1 benchmarks (`spectralnorm`, `nbody`,
+    `fannkuchredux`, `mandelbrot`, `nsieve`, `binarytrees`, `scimark`,
+    `richards`) byte-for-byte against Lua 5.5.1 and LuaJIT 2.1 with `--verify-ir`
+    clean: 4.80x faster than Lua 5.5.1 geomean and 78% of LuaJIT 2.1 geomean
+    (beating LuaJIT 2.1 on `binarytrees` 1.54x and `mandelbrot` 1.02x; `make
+    bench-lua`).
   - `examples/vm/jsjit.cc`: JavaScript subset lexer/parser/bytecode interpreter
     with NaN-boxed `JSVal`, hidden classes (`Shape`), `Float64Array`/`Int32Array`,
     and RIR SSA JIT with hoisted-bounds unboxed `TypedArray` auto-vectorization

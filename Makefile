@@ -172,12 +172,15 @@ VM_PROGS := $(BUILD)/luajit $(BUILD)/jsjit $(BUILD)/jvm
 $(VM_PROGS): $(BUILD)/%: examples/vm/%.cc $(BUILD)/librivr.a
 	$(CXX) $(RIVR_CXXFLAGS) -o $@ $< $(BUILD)/librivr.a $(LDFLAGS)
 
-.PHONY: examples-vm test-vm
+.PHONY: examples-vm test-vm bench-lua
 examples-vm: $(VM_PROGS)
 test-vm: $(VM_PROGS)
 	$(BUILD)/luajit --test --verify-ir
 	$(BUILD)/jsjit --test --verify-ir
 	$(BUILD)/jvm --test --verify-ir
+
+bench-lua: $(BUILD)/luajit
+	RIVR_LUAJIT=$(BUILD)/luajit examples/vm/bench/run.sh
 
 .PHONY: test-codegen
 test test-all: test-codegen
