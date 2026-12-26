@@ -2197,39 +2197,54 @@ Working end to end on all targets:
     C functions yet (HP-PA, IA-64).
 - Proof-of-concept language VMs on `librivr.a` (`examples/vm/`, 2026-12-26):
   - `examples/vm/luajit.cc` & `examples/vm/bench/`: Lua 5.1-ish lexer, parser,
-    bytecode VM, mark-and-sweep GC, hidden-class `Shape`, compact `TableHdr`
-    union (`numArr`/`boxArr`/`boolArr`/`intArr`/`inlineArr[4]`), closures/
-    upvalues, multiple returns/varargs, generic `for`, metatables, colon
-    methods, `^`, and Lua 5.1 stdlib (`math`, `table`, `string`, `io`, `os`,
-    `bit`, `pcall`, `arg`); RIR SSA JIT with branch probabilities, disjoint
-    TBAA classes, exact-integer shadow slots, hoisted array/bool/offset/
-    field-burst guards, immutable upvalue specialization, speculative closure
-    inlining, `OP_FORLOOP`/`OP_JMP` OSR, and polymorphic `PropIC`/`CallIC`
-    batching. Passes 8 standard Lua 5.1 benchmarks byte-for-byte against Lua
-    5.1.5, Lua 5.5.1, and LuaJIT 2.1 with `--verify-ir` clean: **10.53x**
-    Lua 5.1.5, **6.78x** Lua 5.5.1, and **1.10x** LuaJIT 2.1 geomean (`make
-    bench-lua`).
+    bytecode VM, mark-and-sweep GC (with ephemeron weak tables `__mode`),
+    stackful coroutines (`coroutine.*`), dynamic loading/modules (`loadstring`,
+    `loadfile`, `dofile`, `require`/`package.*`, `xpcall`, `_G`, `setfenv`/
+    `getfenv`), full `io.*`/`os.*` file handles, full Lua 5.1 patterns
+    (`%bxy`, `%f[set]`, `%1..%9`, `match`/`gmatch`/`gsub`), O(1) proper tail
+    calls (`OP_TAILCALL`), hidden-class `Shape`, compact `TableHdr` union
+    (`numArr`/`boxArr`/`boolArr`/`intArr`/`inlineArr[4]`), closures/upvalues,
+    multiple returns/varargs, generic `for`, metatables, colon methods, and
+    RIR SSA JIT (branch probabilities, disjoint TBAA classes, exact-integer
+    shadow slots, hoisted array/bool/offset/field-burst guards, immutable
+    upvalue specialization, speculative closure inlining, `OP_FORLOOP`/
+    `OP_JMP` OSR, and polymorphic `PropIC`/`CallIC` batching). Passes 8
+    standard Lua 5.1 benchmarks byte-for-byte against Lua 5.1.5, Lua 5.5.1,
+    and LuaJIT 2.1 with `--verify-ir` clean: **10.5x** Lua 5.1.5, **6.7x**
+    Lua 5.5.1, and **1.09–1.10x** LuaJIT 2.1 geomean (`make bench-lua`).
   - `examples/vm/jsjit.cc` & `examples/vm/bench-js/`: ES6+ JavaScript VM
     (arrow functions, `class`/`extends`/`super`, destructuring, shorthand/
     computed props/spread, optional chaining `?.`, getters/setters, closures,
-    `try`/`catch`/`finally`, `JSON`, `Map`, `Set`, `RegExp`, full `TypedArray`
-    family, `SlabPool` + mark-and-sweep GC) and RIR SSA JIT (branch
-    probabilities, `Shape::nonNumMask` unboxed field bursts, static `TypedArray`
-    inference + indirect-gather unboxed loops, inline integer `B_MOD`, unified
-    OSR+normal lowering, and polymorphic `PropIC`/`CallIC` batching). Passes
-    9 standard JS benchmarks byte-for-byte against QuickJS and Node.js v26.8.1
-    (V8) with `--verify-ir` clean: **13.59x** QuickJS and **1.53x** Node v26
-    geomean, 9/9 sweep (`make bench-js`).
-  - `examples/vm/jvm.cc` & `examples/vm/bench-jvm/`: multi-class JVM (`-cp`,
+    `try`/`catch`/`finally`, `Promise` + FIFO microtask queue, `async`/`await`,
+    `setTimeout`/`clearTimeout`, generators `function*`/`yield`/`yield*` +
+    lazy `[Symbol.iterator]`, `Symbol`, arbitrary-precision `BigInt`,
+    ephemeron `WeakMap`/`WeakSet`, `ArrayBuffer`/`DataView`, `Proxy`/`Reflect`,
+    `Object.defineProperty`/`freeze`, labeled `break`/`continue`, `eval`/`new
+    Function`, CommonJS `require` & ES `import`/`export`, `JSON`, `Map`, `Set`,
+    `RegExp`, full `TypedArray` family, `SlabPool` + mark-and-sweep GC) and
+    RIR SSA JIT (branch probabilities, `Shape::nonNumMask` unboxed field
+    bursts, static `TypedArray` inference + indirect-gather unboxed loops,
+    inline integer `B_MOD`, unified OSR+normal lowering, and polymorphic
+    `PropIC`/`CallIC` batching). Passes 9 standard JS benchmarks byte-for-byte
+    against QuickJS and Node.js v26.8.1 (V8) with `--verify-ir` clean:
+    **13.4–13.6x** QuickJS and **1.50–1.53x** Node v26 geomean, 9/9 sweep
+    (`make bench-js`).
+  - `examples/vm/jvm.cc` & `examples/vm/bench-jvm/`: multi-class JVM (`-cp`
+    with self-contained ZIP/DEFLATE `.jar` loader & `-jar` `MANIFEST.MF`,
     `0xCAFEBABE`, `<clinit>`, inheritance/vtables, `invokedynamic`
-    `StringConcatFactory` & `LambdaMetafactory`, `try`/`catch`/`athrow`,
-    `ArrayList`/`HashMap`/`HashSet`/`Arrays.sort`/`Random`/`Enum`/`String`/
-    `Math`/`PrintStream.printf`, 64 KB slab + mark-and-sweep GC) and single-
-    `IRModule` RIR method JIT (CHA + 4-way PIC devirtualization/inlining,
-    branch probabilities, inline 7-inst bump-pointer `new`, packed `JHeader`,
-    direct `Math` lowering). Passes 9 `javac 26`-compiled Java benchmarks
-    byte-for-byte against OpenJDK 26 HotSpot with `--verify-ir` clean:
-    **2.72x** OpenJDK 26 geomean, 9/9 sweep (`make bench-jvm`).
+    `StringConcatFactory` & `LambdaMetafactory`, real `pthread` `Thread` +
+    `synchronized` monitors + `wait`/`notify`, Reflection `Class`/`Method`/
+    `Field`/`Constructor` + `LineNumberTable` stack traces, `try`/`catch`/
+    `athrow`, `java.io.*`, `ArrayList`/`LinkedList`/`ArrayDeque`/
+    `PriorityQueue`/`HashMap`/`TreeMap`/`HashSet`/`Collections`/`Optional`/
+    `Arrays`/`Random`/`BigInteger`/`Pattern`/`Matcher`/`Enum`/`String`/`Math`/
+    `PrintStream.printf`, 64 KB slab + mark-and-sweep GC) and single-`IRModule`
+    RIR method JIT (CHA + 4-way PIC devirtualization/inlining, branch
+    probabilities, inline 7-inst bump-pointer `new`, packed `JHeader`, direct
+    `Math` lowering, JIT `try`/`catch` & `ACC_SYNCHRONIZED`). Passes 9
+    `javac 26`-compiled Java benchmarks byte-for-byte against OpenJDK 26
+    HotSpot with `--verify-ir` clean: **2.75x** OpenJDK 26 geomean, 9/9 sweep
+    (`make bench-jvm`).
   - `Makefile`: added `examples-vm`, `test-vm`, `bench-lua`, `bench-js`, and
     `bench-jvm` targets linking `librivr.a`.
 - Performance, missed optimizations, and deduplication pass (2026-12-26):
