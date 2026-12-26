@@ -64,6 +64,8 @@ pub const i64 SOCK_DGRAM = 2;
 pub const i64 SOL_SOCKET = 0xffff;
 pub const i64 SO_REUSEADDR = 0x4;
 pub const i64 SO_BROADCAST = 0x20;
+pub const i64 MSG_DONTWAIT = 0x40;
+pub const i64 MSG_NOSIGNAL = 0x4000;
 
 // the bits of a return address that are not part of it
 pub const usize RA_FLAGS = 0;
@@ -196,7 +198,6 @@ const i16 POLLOUT = 0x04;
 const i16 POLLERR = 0x08;
 const i16 POLLHUP = 0x10;
 const i16 POLLNVAL = 0x20;
-const isize MSG_DONTWAIT = 0x40;
 const i64 POLL_MS = 10;
 // a command line's most UTF-16 units, its end included (CreateProcessW); the
 // most handles of WaitForMultipleObjects (MAXIMUM_WAIT_OBJECTS) and its
@@ -881,7 +882,7 @@ fn isize waits(isize s, isize flags, i16 event) {
     [2]isize one;
     one[0] = s;
     one[1] = event as isize;
-    if ((flags & MSG_DONTWAIT) == 0)
+    if ((flags & MSG_DONTWAIT as isize) == 0)
         return 0;
     if !VISTA {
         // a set of one socket and no time, as poll below without WSAPoll
@@ -1704,6 +1705,14 @@ fn isize calls(isize nr, isize a, isize b, isize c, isize d, isize e, isize f) {
         // (FileEndOfFileInformation is 20 to NT)
         [2]isize io;
         return done(nt(syscall("ntdll.dll!NtSetInformationFile", handle(a), &io[0], &end, 8, 20)));
+    }
+    if nr == NR_TRUNCATE as isize {
+        isize fd = open(a, O_WRONLY);
+        if (fd < 0)
+            return fd;
+        isize r = calls(NR_FTRUNCATE as isize, fd, b, 0, 0, 0, 0);
+        syscall("kernel32.dll!CloseHandle", handle(fd));
+        return r;
     }
     if (nr == NR_FSYNC as isize)
         return done(syscall("kernel32.dll!FlushFileBuffers", handle(a)));

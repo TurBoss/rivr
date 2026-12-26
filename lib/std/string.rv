@@ -48,9 +48,25 @@ pub fn mem_set(*u8 d, u8 c, isize n) {
 
 // the first position of c in n bytes at p, -1 if none (C's memchr)
 pub fn isize mem_chr(*u8 p, u8 c, isize n) {
-    for (isize i = 0; i < n; i += 1)
+    const u64 LO = 0x0101010101010101, HI = 0x8080808080808080;
+    isize i = 0;
+    while i < n && ((&p[i] as usize & 7) != 0) {
         if (p[i] == c)
             return i;
+        i += 1;
+    }
+    u64 pat = c as u64 * LO;
+    while i <= n - 8 {
+        u64 w = load_ne64(&p[i]) ^ pat;
+        if (((w - LO) & ~w & HI) != 0)
+            break;
+        i += 8;
+    }
+    while i < n {
+        if (p[i] == c)
+            return i;
+        i += 1;
+    }
     -1
 }
 

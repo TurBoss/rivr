@@ -116,8 +116,10 @@ ARM::ARM(bool macos, bool krnl) {
   name = macos ? "arm64-macos" : krnl ? "arm64-krnl"
                                       : "arm64";
   macho = libCalls = macos;
-  if (macos)
+  if (macos) {
     symPrefix = "_";
+    syscallFn = "__rv_syscall";
+  }
   dwarfSP = 31;
   dwarfRA = 30;
   elfMachine = 183;  // EM_AARCH64

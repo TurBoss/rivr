@@ -1247,6 +1247,267 @@ static void format(Out& o, const char* f, va_list ap) {
   }
 }
 
+static bool isSpace(int c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+
+// where vfscanf and vsscanf read their text
+struct In {
+  FILE* f;
+  const char* s;
+  size_t n = 0;
+  int get() {
+    int c = f ? fgetc(f) : (*s ? (unsigned char)*s++ : EOF);
+    if (c != EOF)
+      n++;
+    return c;
+  }
+  void unget(int c) {
+    if (c == EOF)
+      return;
+    n--;
+    if (f)
+      ungetc(c, f);
+    else
+      s--;
+  }
+};
+
+static int scan(In& in, const char* f, va_list ap) {
+  int assigned = 0;
+  auto skipSpace = [&]() {
+    int c;
+    while ((c = in.get()) != EOF && isSpace(c))
+      ;
+    return c;
+  };
+  auto storeInt = [&](int size, u64 v) {
+    if (size == 1)
+      *va_arg(ap, unsigned char*) = (unsigned char)v;
+    else if (size == 2)
+      *va_arg(ap, unsigned short*) = (unsigned short)v;
+    else if (size == 8)
+      *va_arg(ap, u64*) = v;
+    else
+      *va_arg(ap, unsigned*) = (unsigned)v;
+  };
+  for (; *f; f++) {
+    if (isSpace((unsigned char)*f)) {
+      int c = skipSpace();
+      in.unget(c);
+      continue;
+    }
+    if (*f != '%') {
+      int c = in.get();
+      if (c != (unsigned char)*f) {
+        in.unget(c);
+        return assigned || c != EOF ? assigned : EOF;
+      }
+      continue;
+    }
+    f++;
+    if (*f == '%') {
+      int c = skipSpace();
+      if (c != '%') {
+        in.unget(c);
+        return assigned || c != EOF ? assigned : EOF;
+      }
+      continue;
+    }
+    bool suppress = *f == '*';
+    if (suppress)
+      f++;
+    size_t width = 0;
+    for (; *f >= '0' && *f <= '9'; f++)
+      width = width * 10 + (size_t)(*f - '0');
+    int size = sizeof(int);
+    bool isLong = false;
+    for (;; f++)
+      if (*f == 'h')
+        size = size > 1 ? size / 2 : 1;
+      else if (*f == 'l') {
+        size = isLong ? 8 : sizeof(long);
+        isLong = true;
+      } else if (*f == 'j' || *f == 'L') {
+        size = 8;
+        isLong = true;
+      } else if (*f == 'z' || *f == 't')
+        size = sizeof(size_t);
+      else
+        break;
+    char conv = *f;
+    if (!conv)
+      break;
+    if (conv == 'n') {
+      if (!suppress)
+        storeInt(size, (u64)in.n);
+      continue;
+    }
+    if (conv == 'c') {
+      size_t want = width ? width : 1, got = 0;
+      char* dst = suppress ? nullptr : va_arg(ap, char*);
+      for (; got < want; got++) {
+        int c = in.get();
+        if (c == EOF)
+          break;
+        if (dst)
+          dst[got] = (char)c;
+      }
+      if (got < want)
+        return assigned ? assigned : EOF;
+      if (!suppress)
+        assigned++;
+      continue;
+    }
+    int c = skipSpace();
+    if (c == EOF)
+      return assigned ? assigned : EOF;
+    size_t rem = width ? width : (size_t)-1;
+    if (conv == 's') {
+      char* dst = suppress ? nullptr : va_arg(ap, char*);
+      size_t got = 0;
+      while (c != EOF && !isSpace(c)) {
+        if (dst)
+          dst[got] = (char)c;
+        got++;
+        if (--rem == 0) {
+          c = EOF;
+          break;
+        }
+        c = in.get();
+      }
+      if (c != EOF)
+        in.unget(c);
+      if (dst)
+        dst[got] = 0;
+      if (!suppress)
+        assigned++;
+      continue;
+    }
+    if ((conv | 32) == 'f' || (conv | 32) == 'e' || (conv | 32) == 'g' || (conv | 32) == 'a') {
+      char sbuf[64], *buf = sbuf;
+      size_t n = 0, cap = sizeof(sbuf);
+      auto push = [&](char ch) {
+        if (n + 1 >= cap) {
+          size_t nc = cap * 2;
+          char* nb = (char*)malloc(nc);
+          if (!nb)
+            return false;
+          memcpy(nb, buf, n);
+          if (buf != sbuf)
+            free(buf);
+          buf = nb;
+          cap = nc;
+        }
+        buf[n++] = ch;
+        return true;
+      };
+      auto next = [&]() {
+        if (--rem == 0)
+          return EOF;
+        return in.get();
+      };
+      if (c == '+' || c == '-') {
+        push((char)c);
+        c = next();
+      }
+      int base = 10;
+      bool dot = false, exp = false, expSign = false;
+      if (c == '0') {
+        push('0');
+        c = next();
+        if ((c | 32) == 'x') {
+          base = 16;
+          push((char)c);
+          c = next();
+        }
+      }
+      while (c != EOF) {
+        if (!exp && c == '.' && !dot) {
+          dot = true;
+          push('.');
+        } else if (!exp && (c | 32) == (base == 16 ? 'p' : 'e')) {
+          exp = true;
+          push((char)c);
+        } else if (exp && !expSign && (buf[n - 1] | 32) == (base == 16 ? 'p' : 'e') && (c == '+' || c == '-')) {
+          expSign = true;
+          push((char)c);
+        } else if (digitOf((char)c) < (exp ? 10 : base)) {
+          push((char)c);
+        } else {
+          in.unget(c);
+          break;
+        }
+        c = next();
+      }
+      buf[n] = 0;
+      char* end = buf;
+      double val = parseFloat(buf, &end, isLong ? 53 : 24, isLong ? -1074 : -149, isLong ? 1024 : 128);
+      bool ok = end != buf;
+      if (buf != sbuf)
+        free(buf);
+      if (!ok)
+        break;
+      if (!suppress) {
+        if (isLong)
+          *va_arg(ap, double*) = val;
+        else
+          *va_arg(ap, float*) = (float)val;
+        assigned++;
+      }
+      continue;
+    }
+    int base = conv == 'o' ? 8 : (conv | 32) == 'x' || conv == 'p' ? 16
+                             : conv == 'i'                         ? 0
+                                                                   : 10;
+    if (conv == 'p')
+      size = sizeof(void*);
+    else if (conv != 'd' && conv != 'i' && conv != 'u' && conv != 'o' && (conv | 32) != 'x') {
+      in.unget(c);
+      break;
+    }
+    bool neg = false, any = false;
+    if (c == '+' || c == '-') {
+      neg = c == '-';
+      c = --rem ? in.get() : EOF;
+    }
+    if ((base == 0 || base == 16) && c == '0') {
+      any = true;
+      if (--rem) {
+        int c2 = in.get();
+        if ((c2 | 32) == 'x') {
+          base = 16;
+          c = --rem ? in.get() : EOF;
+        } else {
+          if (base == 0)
+            base = 8;
+          c = c2;
+        }
+      } else
+        c = EOF;
+    } else if (base == 0)
+      base = 10;
+    u64 v = 0;
+    while (c != EOF) {
+      int d = digitOf((char)c);
+      if (d >= base) {
+        in.unget(c);
+        break;
+      }
+      v = v * (u32)base + (u32)d;
+      any = true;
+      c = --rem ? in.get() : EOF;
+    }
+    if (!any)
+      break;
+    if (neg)
+      v = 0 - v;
+    if (!suppress) {
+      storeInt(size, v);
+      assigned++;
+    }
+  }
+  return assigned;
+}
+
 extern "C" {
 
 double strtod(const char* s, char** end) { return parseFloat(s, end, 53, -1074, 1024); }
@@ -1272,6 +1533,16 @@ int vfprintf(FILE* f, const char* fmt, va_list ap) {
   return (int)(o.total + o.n);
 }
 
+int vfscanf(FILE* f, const char* fmt, va_list ap) {
+  In in{f, nullptr, 0};
+  return scan(in, fmt, ap);
+}
+
+int vsscanf(const char* s, const char* fmt, va_list ap) {
+  In in{nullptr, s, 0};
+  return scan(in, fmt, ap);
+}
+
 int snprintf(char* p, size_t n, const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -1290,6 +1561,27 @@ int printf(const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
   int r = vfprintf(stdout, fmt, ap);
+  va_end(ap);
+  return r;
+}
+int fscanf(FILE* f, const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int r = vfscanf(f, fmt, ap);
+  va_end(ap);
+  return r;
+}
+int sscanf(const char* s, const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int r = vsscanf(s, fmt, ap);
+  va_end(ap);
+  return r;
+}
+int scanf(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int r = vfscanf(stdin, fmt, ap);
   va_end(ap);
   return r;
 }

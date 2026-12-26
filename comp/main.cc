@@ -633,7 +633,7 @@ extern "C"
     const char* p = readFile(icon, bytes);
     T->peIcon = std::string_view(p, bytes);
   }
-  if ((shared || pie) && T->syscallFn && !T->pe)
+  if ((shared || pie) && T->syscallFn && !T->pe && !T->macho)
     fatal("target '%s' is freestanding, its ABI has no dynamic loader: %s is not supported", target,
           shared ? "-shared" : "-pie");
   if ((shared || pie) && !T->elfRelative && !T->pe && !T->macho)

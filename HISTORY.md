@@ -2245,8 +2245,14 @@ Working end to end on all targets:
   - Stdlib, runtime & OS layers: enforce `setgroups`/`setgid`/`setuid`
     privilege drop in Linux `std.session`; harden `std.alloc` against
     double-free; fix `lib/selfhost/libc.cc` LLP64 `sizeClass`, 64-bit `mmap`,
-    `realpath`/`fread`/`fwrite`/`format`, and word-sized `mem*`; add per-arch
-    `SIGACT_ABI` in `std.signal`; harden TLS 1.2/1.3 & X.509 checks,
+    `realpath`/`fread`/`fwrite`/`format`, `fscanf`/`sscanf`, and word-sized
+    `mem*`; add per-arch `SIGACT_ABI` in `std.signal`, full `libSystem`
+    `__rv_syscall` wrapper for `arm64-macos` and `x86-64-macos`, `AT_PAGESZ`
+    in `std.proc`, MIPS/SPARC/Alpha/HPPA `std.termios`, `NR_TRUNCATE` on
+    Windows/DOS/AmigaOS, `krnl` `signal`/`io`/`termios` parity, static HPACK
+    Huffman tables in `std.http2`, SWAR `mem_chr` in `std.string`, multi-entry
+    loop hoisting in `codegen/licm.cc`, and word-chunk slice string `switch`
+    lowering in `front/lower.cc`; harden TLS 1.2/1.3 & X.509 checks,
     `lib/c/string`, introsort `std::sort`, `unwind.rv`, `std.rv` precision &
     short-write retry, native-endian `std.string` ops, `windows.rv` `fstatx` &
     `WidePath`, `m68k-amigaos`/`ppc-macos`/`darwin`/`krnl`, and `std` modules.

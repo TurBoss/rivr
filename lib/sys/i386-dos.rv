@@ -906,6 +906,14 @@ pub inline fn isize __rv_syscall(isize nr, isize a, isize b, isize c, isize d, i
         return getcwd(a as usize as *u8, b);
     if (nr == NR_FTRUNCATE as isize)
         return truncate(a, b);
+    if nr == NR_TRUNCATE as isize {
+        isize fd = open(a, O_WRONLY as isize);
+        if (fd < 0)
+            return fd;
+        isize r = truncate(fd, b);
+        close(fd);
+        return r;
+    }
     if nr == NR_FSYNC as isize {
         Real r = { .bx = a as u32, .ax = 0x6800 };
         return if (a < 0) -EBADF else if (search(a) != null) 0 else zero(dos(&r));

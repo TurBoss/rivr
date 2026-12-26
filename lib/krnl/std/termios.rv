@@ -4,6 +4,7 @@
 
 import sys;
 import std.io;
+import std.string;
 import std.term;
 
 const u32 KRNL_ICANON = 0x0002;
@@ -16,6 +17,8 @@ struct KrnlTtyAttributes {
 const u32 TTY_GET = 0;
 const u32 TTY_SET = 1;
 const u32 TTY_GET_WINDOW = 3;
+const u32 TTY_SET_WINDOW = 4;
+const u32 TTY_SET_CONTROLLING = 5;
 
 pub fn i64 tcgetattr(i64 fd, *Termios t) {
     KrnlTtyAttributes attrs;
@@ -61,6 +64,36 @@ pub fn bool isatty(i64 fd) {
 
 pub fn bool winsize(i64 fd, *Winsize ws) {
     krnl_tty_control(fd, TTY_GET_WINDOW, ws as *u8, sizeof(Winsize) as u32, false) == 0
+}
+
+pub fn bool set_winsize(i64 fd, isize rows, isize cols) {
+    Winsize ws = { .ws_row = rows as u16, .ws_col = cols as u16 };
+    krnl_tty_control(fd, TTY_SET_WINDOW, &ws as *u8, sizeof(Winsize) as u32, true) == 0
+}
+
+pub fn bool tcsetctty(i64 fd) return krnl_tty_control(fd, TTY_SET_CONTROLLING, null, 0, false) == 0;
+
+pub fn bool pty_open(*i64 master_out, *String slave_path) {
+    i64 ctl = open("/dev/pts/ptmx", O_RDWR);
+    if (ctl < 0)
+        return false;
+    defer close(ctl);
+    [16]u8 status;
+    i64 n = read(ctl, &status[0], countof(status));
+    if (n <= 4)
+        return false;
+    Str info(&status[0], n as isize);
+    isize end = info.find_byte(' ', 4);
+    if (!info.starts_with(Str("pty=")) || end <= 4)
+        return false;
+    slave_path.clear();
+    slave_path.append("/dev/pts/");
+    slave_path.append(info.slice(4, end));
+    String name(slave_path.view());
+    name.append("/master");
+    *master_out = open(name.c(), O_RDWR);
+    slave_path.append("/slave");
+    *master_out >= 0
 }
 
 pub fn isize, isize term_size(i64 fd, isize def_rows, isize def_cols) {

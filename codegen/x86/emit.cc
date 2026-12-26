@@ -101,8 +101,10 @@ X86::X86(bool i386, bool macos, bool krnl, bool windows, bool ilp32, bool dos) {
                               : ilp32   ? "x32"
                                         : "x86-64";
   macho = libCalls = macos;
-  if (macos)
+  if (macos) {
     symPrefix = "_";
+    syscallFn = "__rv_syscall";
+  }
   latFAdd = 4;
   latFMA = 5;
   dwarfSP = 7;

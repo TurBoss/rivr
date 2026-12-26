@@ -311,7 +311,7 @@ struct CParser::ConstVars : CSaved {
       s.v->global = s.global;
       s.v->mem = s.mem;
     }
-    all.clear();
+    all.reset();
   }
   ~ConstVars() {
     restore();

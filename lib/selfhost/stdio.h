@@ -35,5 +35,10 @@ int fprintf(FILE* f, const char* fmt, ...);
 int snprintf(char* p, size_t n, const char* fmt, ...);
 int vfprintf(FILE* f, const char* fmt, va_list ap);
 int vsnprintf(char* p, size_t n, const char* fmt, va_list ap);
+int vfscanf(FILE* f, const char* fmt, va_list ap);
+int vsscanf(const char* s, const char* fmt, va_list ap);
+int fscanf(FILE* f, const char* fmt, ...);
+int sscanf(const char* s, const char* fmt, ...);
+int scanf(const char* fmt, ...);
 int rename(const char* from, const char* to);
 }

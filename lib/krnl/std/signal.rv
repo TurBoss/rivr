@@ -5,6 +5,28 @@
 import sys;
 import std.sigtab;
 
+pub struct SigAction {
+    usize handler, flags, restorer;
+    [2]u64 mask;
+}
+
+pub fn i64 sigaction(i64 sig, *SigAction act, *SigAction old) {
+    if old != null {
+        old.handler = SIG_DFL;
+        old.flags = 0;
+        old.restorer = 0;
+        old.mask[0] = 0;
+        old.mask[1] = 0;
+    }
+    if (act == null)
+        return 0;
+    if (act.handler == SIG_IGN)
+        return signal_ignore(sig);
+    if (act.handler == SIG_DFL)
+        return signal_default(sig);
+    -ENOSYS
+}
+
 pub fn i64 kill(i64 pid, i64 sig) {
     // kSignal checks child/UID permissions even for SIGKILL. kKill is supervisor-only.
     i64 r = krnl_ring_call(KRNL_OP_SIGNAL, pid as u32, 0, 0, sig as u32);

@@ -41,9 +41,9 @@ struct LicmScratch {
   Vec<u64> live, inLoop;
   Vec<Vec<u32>> added;
   Vec<Pair<u32, u32>> cand;
-  Vec<u32> order, body;
+  Vec<u32> order, body, between;
   Vec<u32> nd, blk, first, last, cost;
-  Vec<u8> bad, rd, drop, preUse;
+  Vec<u8> bad, rd, drop, preUse, pathDef;
   Vec<i32> firstKid, nextSib, heads;
   Vec<Ent> ents;
   Vec<u64> keys, kx;
@@ -61,6 +61,7 @@ struct LicmScratch {
         TRIM_VEC(cand),
         TRIM_VEC(order),
         TRIM_VEC(body),
+        TRIM_VEC(between),
         TRIM_VEC(nd),
         TRIM_VEC(blk),
         TRIM_VEC(first),
@@ -70,6 +71,7 @@ struct LicmScratch {
         TRIM_VEC(rd),
         TRIM_VEC(drop),
         TRIM_VEC(preUse),
+        TRIM_VEC(pathDef),
         TRIM_VEC(firstKid),
         TRIM_VEC(nextSib),
         TRIM_VEC(heads),
@@ -204,31 +206,158 @@ struct Licm {
           good &= !T.ri.allocatable.has(u) && !defd.has(u) && !(calls && T.ri.callerSaved.has(u) && !f.callPreserved.has(u));
         else if (v[u - VREG0].nIn)
           good &= v[u - VREG0].ok;
+        else if (sc.pathDef.n && sc.pathDef[u - VREG0])
+          good = false;
       for (u32 d : ds)
         v[d - VREG0].ok &= good;
     }
   }
 
-  // loop l's body to its preheader, before the jump to the header
+  // loop l's body to its preheader (or immediate dominator when it has none),
+  // before the jump to the header
   RIVR_NOINLINE void hoist(const LoopNest& L, u32 l) {
-    if (L.pre[l] < 0)
-      return;
     const Preds& preds = blockPreds(f);
     const DomTree& D = blockDominators(f);
     Vec<u32>& body = sc.body;
     body.clear();
     for (u32 b : L.body[l])
       body.push(b);
-    u32 h = body[0], P = (u32)L.pre[l];
-    i32 jt = jumpAt(f, T, P, h);
+    u32 h = body[0];
+    bool hasPre = L.pre[l] >= 0;
+    u32 P = 0, ins = 0;
+    Vec<u32>& between = sc.between;
+    Vec<u8>& pathDef = sc.pathDef;
+    between.clear();
+    pathDef.clear();
+    if (hasPre) {
+      P = (u32)L.pre[l];
+      ins = (u32)jumpAt(f, T, P, h);
+    } else {
+      if (!h || !D.has(h) || D.idom[h] < 0)
+        return;
+      P = (u32)D.idom[h];
+      if (L.has(l, P) || L.inner[P] != L.parent[l])
+        return;
+      u32 realSuccs = 0;
+      for (u32 s : f.blocks[P].succs)
+        realSuccs += (i32)s != f.blocks[P].ehPad;
+      if (realSuccs > 2 || blockFreqs(f).freq[P] >= blockFreqs(f).freq[h])
+        return;
+      // find the latest point at or before the first jump in P where no
+      // implicit resource (>= RES0, e.g. condition flags) is live
+      const Vec<MInst>& pi = f.blocks[P].insts;
+      u32 firstBr = pi.n, lastBr = pi.n;
+      for (u32 k = 0; k < pi.n; k++) {
+        if (pi[k].flags & MF_DBG)
+          continue;
+        if (pi[k].op == OP_TABLE || pi[k].op == T.ri.tailCall)
+          return;
+        if (blockJump(T, pi[k])) {
+          if (firstBr == pi.n)
+            firstBr = k;
+          lastBr = k;
+        }
+      }
+      if (firstBr == pi.n)
+        return;
+      SchedInfo si;
+      Vec<u32> liveRes;
+      i32 found = -1;
+      for (u32 k = pi.n; k-- > 0;) {
+        const MInst& m = pi[k];
+        if (m.flags & MF_DBG)
+          continue;
+        if (m.op == T.ri.entry)
+          return;
+        ops(m);
+        si.reset();
+        T.schedInfo(m, si);
+        bool hasRes = false;
+        for (u32 x : si.uses)
+          hasRes |= x >= RES0;
+        for (u32 x : si.defs)
+          hasRes |= x >= RES0;
+        bool jmp = blockJump(T, m);
+        bool uncond = jmp && k == lastBr && (realSuccs == 1 || k > firstBr);
+        if (jmp && !uncond && !hasRes && (!m.nu || m.pred))
+          return;
+        if (clob) {
+          if (liveRes.n)
+            return;
+        } else {
+          if (liveRes.n && (m.op == OP_ASM || (si.cls == OC_NONE && !hasRes && !(jmp && m.nu && !m.pred))))
+            return;
+          for (u32 d : si.defs)
+            for (u32 q = 0; q < liveRes.n;)
+              if (liveRes[q] == d) {
+                liveRes[q] = liveRes.back();
+                liveRes.pop();
+              } else
+                q++;
+          for (u32 u : si.uses)
+            if (u >= RES0) {
+              bool seen = false;
+              for (u32 x : liveRes)
+                seen |= x == u;
+              if (!seen)
+                liveRes.push(u);
+            }
+        }
+        if (k <= firstBr && !liveRes.n) {
+          found = (i32)k;
+          break;
+        }
+      }
+      if (found < 0)
+        return;
+      ins = (u32)found;
+      // blocks strictly on outside paths from P to h: none in a deeper loop
+      Vec<u8> seen;
+      seen.assign(nb, 0);
+      seen[P] = 1;
+      for (u32 q : preds[h])
+        if (D.has(q) && !L.has(l, q) && !seen[q]) {
+          seen[q] = 1;
+          between.push(q);
+        }
+      for (u32 i = 0; i < between.n; i++) {
+        if (L.inner[between[i]] != L.parent[l])
+          return;
+        for (u32 q : preds[between[i]])
+          if (D.has(q) && !L.has(l, q) && !seen[q]) {
+            seen[q] = 1;
+            between.push(q);
+          }
+      }
+    }
     Vec<MInst>& pi = f.blocks[P].insts;
     msort(body, [&](u32 a, u32 b) { return D.place[a] < D.place[b]; });
     // the loop's definitions and reads, none between those of a chain;
     // candidates in the blocks each iteration runs (dominating the latches)
     defd = RegSet();
     calls = false;
+    if (!hasPre) {
+      pathDef.assign(nv, 0);
+      auto scanPath = [&](const Vec<MInst>& is, u32 from) {
+        for (u32 k = from; k < is.n; k++) {
+          if (is[k].flags & MF_DBG)
+            continue;
+          ops(is[k]);
+          calls |= clob;
+          for (u32 d : ds)
+            if (isVreg(d))
+              pathDef[d - VREG0] = 1;
+            else
+              defd.set(d);
+        }
+      };
+      scanPath(pi, ins);
+      for (u32 b : between)
+        scanPath(f.blocks[b].insts, 0);
+    }
     touched.clear();
     cand.clear();
+    SchedInfo csi;
     for (u32 b : body) {
       bool every = true;
       for (u32 p : preds[h])
@@ -240,6 +369,13 @@ struct Licm {
         ops(is[k]);
         calls |= clob;
         bool c = is[k].op != OP_ASM && (every || T.rematCost(is[k]) > 1) && !(is[k].flags & (MF_VOL | MF_HERE)) && !is[k].pred && !clob && ds.n && T.invariant(is[k]);
+        if (c && !hasPre) {
+          csi.reset();
+          T.schedInfo(is[k], csi);
+          for (u32 u : csi.uses)
+            if (u >= RES0)
+              c = false;
+        }
         for (u32 u : us)
           if (isVreg(u) && !self(u)) {
             VReg& x = touch(u);
@@ -265,9 +401,33 @@ struct Licm {
             v[d - VREG0].ok = false;
       }
     }
+    // when hoisting into a non-preheader dominator, a moved vreg must not be
+    // live at (P, ins) (e.g. along an outer-loop path that skips loop l)
+    if (!hasPre) {
+      live.fill(0);
+      for (u32 s : f.blocks[P].succs) {
+        for (u32 k = lv->inOff[s]; k < lv->inOff[s + 1]; k++)
+          if (v[lv->in[k]].canon == lv->in[k] + VREG0)
+            live[lv->in[k] >> 6] |= 1ull << (lv->in[k] & 63);
+        for (u32 x : added[s])
+          if (v[x].canon == x + VREG0)
+            live[x >> 6] |= 1ull << (x & 63);
+      }
+      for (u32 k = pi.n; k-- > ins;) {
+        if (pi[k].flags & MF_DBG)
+          continue;
+        ops(pi[k]);
+        for (u32 d : ds)
+          if (isVreg(d))
+            live[(d - VREG0) >> 6] &= ~(1ull << ((d - VREG0) & 63));
+        for (u32 u : us)
+          if (isVreg(u))
+            live[(u - VREG0) >> 6] |= 1ull << ((u - VREG0) & 63);
+      }
+    }
     // a vreg moves when all its definitions are here and no value enters
     for (u32 r : touched)
-      v[r].ok &= v[r].nIn == v[r].ndef && !liveIn(h, r);
+      v[r].ok &= v[r].nIn == v[r].ndef && !liveIn(h, r) && (hasPre || !(live[r >> 6] >> (r & 63) & 1));
     auto resetTouched = [&]() {
       for (u32 r : touched)
         v[r].nIn = v[r].reads = v[r].mreads = v[r].cost = v[r].ok = v[r].mark = v[r].touched = 0;
@@ -360,10 +520,17 @@ struct Licm {
           continue;
         }
         moved.push(is[k]);
-        for (u32 d : ds)
-          if (v[d - VREG0].reads > v[d - VREG0].mreads)
+        for (u32 d : ds) {
+          bool liveOut = v[d - VREG0].reads > v[d - VREG0].mreads;
+          for (const ExitEdge& ex : L.exits[l])
+            liveOut |= liveIn(ex.to, d - VREG0);
+          if (liveOut) {
             for (u32 q : body)
               addLive(q, d - VREG0);
+            for (u32 q : between)
+              addLive(q, d - VREG0);
+          }
+        }
       }
       is.resize(w);
     }
@@ -379,12 +546,18 @@ struct Licm {
       for (u32 r : gone)
         if (liveIn(b, r))
           addLive(b, rep(r + VREG0) - VREG0);
-    // before the preheader's jump, at its source position
+    // before the insertion point, at its source position
+    u32 ref = ins;
+    while (ref < pi.n && (pi[ref].flags & MF_DBG))
+      ref++;
+    u32 line = ref < pi.n ? pi[ref].line : 0;
+    u16 file = ref < pi.n ? pi[ref].file : 0;
+    u16 site = ref < pi.n ? pi[ref].site : 0;
     for (MInst& m : moved) {
-      m.line = pi[jt].line;
-      m.file = pi[jt].file;
-      m.site = pi[jt].site;
-      pi.insert(jt++, m);
+      m.line = line;
+      m.file = file;
+      m.site = site;
+      pi.insert(ins++, m);
     }
     // their readers: here, in the loop and where they are live (markers anywhere)
     for (u32 b = 0; b < f.blocks.n && merged; b++) {

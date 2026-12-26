@@ -3320,12 +3320,24 @@ struct Lower {
       br(hit);
       return;
     }
-    for (u32 j = off; j < end; j++) {
-      u8 want = j < len ? (u8)lit[j] : 0;
+    u32 maxW = !nul && (M.features & FT_MISALIGNED) ? M.wordBits / 8 : 1;
+    for (u32 j = off; j < end;) {
+      u32 w = maxW;
+      while (w > end - j)
+        w >>= 1;
+      u64 want = 0;
+      for (u32 k = 0; k < w; k++)
+        want |= (u64)(j + k < len ? (u8)lit[j + k] : 0u) << (8 * (M.bigEndian ? w - 1 - k : k));
       Inst* p = j ? bin(Op::Add, ptr, cnst((i64)j)) : ptr;
-      Inst* b = load(p, types.tu8, 0);
+      Type* ct = w == 1 ? types.tu8 : w == 2 ? types.tu16
+                                  : w == 4   ? types.tu32
+                                             : types.tu64;
+      if (w > 1)
+        ct = types.qual(ct, false, false, false, 1);
+      Inst* b = load(p, ct, 0);
       Inst* ok = bin(Op::Eq, b, cnst((i64)want));
-      if (j + 1 == end)
+      j += w;
+      if (j == end)
         condbr(ok, hit, miss);
       else {
         Block* nxt = newBlock(false);

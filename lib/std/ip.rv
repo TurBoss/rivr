@@ -8,8 +8,6 @@ pub const i64 AF_INET = 2;
 pub const i64 SHUT_RD = 0;
 pub const i64 SHUT_WR = 1;
 pub const i64 SHUT_RDWR = 2;
-pub const i64 MSG_DONTWAIT = 0x40;
-pub const i64 MSG_NOSIGNAL = 0x4000;
 
 // dotted-quad IPv4 ("a.b.c.d") into host-order u32
 pub fn bool parse_ipv4(Str s, *u32 out) {

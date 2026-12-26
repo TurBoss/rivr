@@ -866,7 +866,7 @@ RIVR_NOINLINE static void configureIRModule(IRModule& M, Target& T, const Compil
   M.macho = T.macho;
   M.hunk = T.hunk;
   M.softFloat = T.softFloat;
-  M.libCalls = T.pe || (T.libCalls && !opt.object);
+  M.libCalls = T.pe || (T.libCalls && (!opt.object || (T.macho && T.ptrBits() == 64)));
   M.trap = T.trap;
   M.trapBytes = T.trapBytes;
   M.interpose = opt.object && T.pic && !T.pe && !T.macho;
@@ -2679,7 +2679,7 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
     loadedPath.reset();
     exitOnErrors();
     // main may be in C, which uses the pub functions
-    sema(m, T.ptrBits() / 8, T.maxAlign, !lib && !cFiles.n, T.syscallFn && !T.argsFn, &T, opt.dumpIr);
+    sema(m, T.ptrBits() / 8, T.maxAlign, !lib && !cFiles.n, T.syscallFn && !T.argsFn && !T.macho, &T, opt.dumpIr);
     exitOnErrors();
     if (cFiles.n) {
       Vec<const char*> dirs;

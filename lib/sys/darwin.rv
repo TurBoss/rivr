@@ -60,18 +60,18 @@ pub const i64 NR_SWAPON = 85;
 pub const i64 NR_UMOUNT2 = 159;
 pub const i64 NR_MOUNT = 167;
 pub const i64 NR_STATFS = 345;
-pub const i64 NR_GETCWD = -1;
-pub const i64 NR_GETDENTS64 = -1;
-pub const i64 NR_PPOLL = -1;
-pub const i64 NR_UTIMENSAT = -1;
-pub const i64 NR_NANOSLEEP = -1;
+pub const i64 NR_GETCWD = 1001;
+pub const i64 NR_GETDENTS64 = 1002;
+pub const i64 NR_PPOLL = 1003;
+pub const i64 NR_UTIMENSAT = 1004;
+pub const i64 NR_NANOSLEEP = 1005;
 pub const i64 NR_CLOCK_SETTIME = -1;
-pub const i64 NR_CLOCK_GETTIME = -1;
-pub const i64 NR_UNAME = -1;
+pub const i64 NR_CLOCK_GETTIME = 1006;
+pub const i64 NR_UNAME = 1007;
 pub const i64 NR_SETHOSTNAME = -1;
 pub const i64 NR_PIVOT_ROOT = -1;
 pub const i64 NR_SWAPOFF = -1;
-pub const i64 NR_STATX = -1;
+pub const i64 NR_STATX = 1008;
 pub const i64 NR_IO_URING_SETUP = -1;
 pub const i64 NR_IO_URING_ENTER = -1;
 pub const i64 NR_IO_URING_REGISTER = -1;
@@ -131,6 +131,8 @@ pub const i64 SOCK_DGRAM = 2;
 pub const i64 SOL_SOCKET = 0xffff;
 pub const i64 SO_REUSEADDR = 0x4;
 pub const i64 SO_BROADCAST = 0x20;
+pub const i64 MSG_DONTWAIT = 0x80;
+pub const i64 MSG_NOSIGNAL = 0x80000;
 
 pub const usize RA_FLAGS = 0;
 
@@ -144,4 +146,366 @@ pub struct RawStatFs {
     [16]u8 f_fstypename;
     [1024]u8 f_mntonname, f_mntfromname;
     [8]u32 f_reserved;
+}
+
+// 64-bit Darwin struct stat (__DARWIN_STRUCT_STAT64, 144 bytes)
+struct DarwinStat {
+    u32 dev;
+    u16 mode, nlink;
+    u64 ino;
+    u32 uid, gid, rdev, pad0;
+    i64 atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns, btime, btime_ns;
+    i64 size, blocks;
+    u32 blksize, flags, gen;
+    i32 lspare;
+    [2]i64 qspare;
+}
+
+// Linux UAPI struct statx (256 bytes)
+struct DarwinStatx {
+    u32 mask, blksize;
+    u64 attributes;
+    u32 nlink, uid, gid;
+    u16 mode, pad;
+    u64 ino, size, blocks, attributes_mask;
+    i64 atime;
+    u32 atime_ns, pad1;
+    i64 btime;
+    u32 btime_ns, pad2;
+    i64 ctime;
+    u32 ctime_ns, pad3;
+    i64 mtime;
+    u32 mtime_ns, pad4;
+    u32 rdev_major, rdev_minor, dev_major, dev_minor;
+    [14]u64 rest;
+}
+
+struct DarwinTimespec {
+    i64 sec, nsec;
+}
+
+struct DarwinTimeval {
+    i64 sec;
+    i32 usec, pad;
+}
+
+struct DarwinSigIn {
+    usize handler, tramp;
+    u32 mask;
+    i32 flags;
+}
+
+struct DarwinSigLib {
+    usize handler;
+    u32 mask;
+    i32 flags;
+}
+
+pub fn i64 darwin_err() return -(*(syscall("/usr/lib/libSystem.B.dylib!__error") as usize as *i32) as i64);
+
+pub fn i64 darwin_res(i64 r) return if (r < 0) darwin_err() else r;
+
+pub fn i64 darwin_resi(i64 r) {
+    i64 v = (r as i32) as i64;
+    if (v < 0) darwin_err() else v
+}
+
+pub fn i64 darwin_statx(i64 fd, i64 path, i64 flags, *u8 out, fn i64(i64, *u8) fn_stat,
+        fn i64(i64, *u8) fn_lstat, fn i64(i64, *u8) fn_fstat) {
+    DarwinStat s = {};
+    i64 e = 0;
+    // AT_EMPTY_PATH (Linux 0x1000)
+    if ((flags & 0x1000) != 0 && (path == 0 || *(path as usize as *u8) == 0))
+        e = darwin_resi(fn_fstat(fd, &s as *u8));
+    else
+        e = darwin_resi(if ((flags & AT_SYMLINK_NOFOLLOW) != 0) fn_lstat(path,
+            &s as *u8) else fn_stat(path, &s as *u8));
+    if (e < 0)
+        return e;
+    *DarwinStatx x = out as *DarwinStatx;
+    *x = { .mask = 0xfff, .blksize = s.blksize, .nlink = s.nlink as u32, .uid = s.uid, .gid = s.gid,
+        .mode = s.mode, .ino = s.ino, .size = s.size as u64, .blocks = s.blocks as u64,
+        .atime = s.atime, .atime_ns = s.atime_ns as u32, .btime = s.btime,
+        .btime_ns = s.btime_ns as u32, .ctime = s.ctime, .ctime_ns = s.ctime_ns as u32,
+        .mtime = s.mtime, .mtime_ns = s.mtime_ns as u32, .rdev_major = s.rdev >> 24,
+        .rdev_minor = s.rdev & 0xffffff, .dev_major = s.dev >> 24, .dev_minor = s.dev & 0xffffff };
+    0
+}
+
+// Linux getdents64 from Darwin's 64-bit __getdirentries64 records
+fn i64 darwin_getdents(i64 fd, *u8 out, i64 n) {
+    if (n < 28)
+        return -22;
+    [4096]u8 b;
+    i64 pos = 0, o = 0, want = if (n < sizeof(b) as i64) n else sizeof(b) as i64;
+    while o == 0 {
+        i64 r = darwin_res(syscall("/usr/lib/libSystem.B.dylib!__getdirentries64", fd, &b[0], want,
+            &pos));
+        if (r <= 0)
+            return r;
+        for (i64 i = 0; i < r;) {
+            *u8 d = &b[i];
+            u64 ino = *(d as *u64);
+            i64 reclen = *(&d[16] as *u16) as i64;
+            if (reclen < 22 || i + reclen > r)
+                break;
+            i64 len = *(&d[18] as *u16) as i64, size = (len + 27) & -8;
+            i += reclen;
+            if (ino == 0 || o + size > n)
+                continue;
+            *u8 e = &out[o];
+            *(e as *u64) = ino;
+            *(&e[8] as *u64) = *(&d[8] as *u64);
+            *(&e[16] as *u16) = size as u16;
+            e[18] = d[20];
+            for (i64 k = 0; k < len; k += 1)
+                e[19 + k] = d[21 + k];
+            e[19 + len] = 0;
+            o += size;
+        }
+    }
+    o
+}
+
+fn i64 darwin_getcwd(*u8 buf, i64 size) {
+    if (syscall("/usr/lib/libSystem.B.dylib!getcwd", buf, size) == 0)
+        return darwin_err();
+    i64 n = 0;
+    while (n < size && buf[n] != 0)
+        n += 1;
+    n + 1
+}
+
+fn i64 darwin_clock(i64 clk, i64 ts) {
+    // Linux CLOCK_MONOTONIC=1, PROCESS_CPUTIME=2, THREAD_CPUTIME=3 -> Darwin 6, 12, 16
+    i64 dclk = if (clk == 1) 6 else if (clk == 2) 12 else if (clk == 3) 16 else clk;
+    darwin_resi(syscall("/usr/lib/libSystem.B.dylib!clock_gettime", dclk, ts))
+}
+
+fn i64 darwin_poll(i64 fds, i64 nfds, *DarwinTimespec ts) {
+    i64 ms = if (ts == null) -1 else ts.sec * 1000 + (ts.nsec + 999999) / 1000000;
+    darwin_resi(syscall("/usr/lib/libSystem.B.dylib!poll", fds, nfds, ms))
+}
+
+pub fn i64 darwin_utimensat(i64 fd, i64 path, *u8 ts_raw, fn i64(i64, *u8) fn_stat,
+        fn i64(i64, *u8) fn_fstat) {
+    if (ts_raw == null)
+        return darwin_resi(if (path == 0) syscall("/usr/lib/libSystem.B.dylib!futimes", fd,
+            0) else syscall("/usr/lib/libSystem.B.dylib!utimes", path, 0));
+    *DarwinTimespec ts = ts_raw as *DarwinTimespec;
+    DarwinTimespec now = {};
+    if (ts[0].nsec == 0x3fffffff || ts[1].nsec == 0x3fffffff)
+        darwin_clock(0, &now as usize as i64);
+    DarwinStat s = {};
+    if ts[0].nsec == 0x3ffffffe || ts[1].nsec == 0x3ffffffe {
+        i64 e = darwin_resi(if (path == 0) fn_fstat(fd, &s as *u8) else fn_stat(path, &s as *u8));
+        if (e < 0)
+            return e;
+    }
+    [2]DarwinTimespec was = [{ s.atime, s.atime_ns }, { s.mtime, s.mtime_ns }];
+    [2]DarwinTimeval tv;
+    for (isize i = 0; i < 2; i += 1) {
+        *DarwinTimespec t = if (ts[i].nsec == 0x3fffffff) &now else if (ts[i].nsec ==
+            0x3ffffffe) &was[i] else &ts[i];
+        tv[i].sec = t.sec;
+        tv[i].usec = (t.nsec / 1000) as i32;
+        tv[i].pad = 0;
+    }
+    darwin_resi(if (path == 0) syscall("/usr/lib/libSystem.B.dylib!futimes", fd,
+        &tv[0]) else syscall("/usr/lib/libSystem.B.dylib!utimes", path, &tv[0]))
+}
+
+pub fn i64 darwin_pipe2(*i32 fds, i64 flags, fn i64(i64, i64, i64) fn_fcntl) {
+    i64 r = darwin_resi(syscall("/usr/lib/libSystem.B.dylib!pipe", fds));
+    if (r < 0)
+        return r;
+    if (flags & 0x1000000) != 0 {
+        fn_fcntl(fds[0] as i64, 2, 1);
+        fn_fcntl(fds[1] as i64, 2, 1);
+    }
+    if (flags & O_NONBLOCK) != 0 {
+        fn_fcntl(fds[0] as i64, 4, O_NONBLOCK);
+        fn_fcntl(fds[1] as i64, 4, O_NONBLOCK);
+    }
+    0
+}
+
+pub fn i64 darwin_dup3(i64 oldfd, i64 newfd, i64 flags, fn i64(i64, i64, i64) fn_fcntl) {
+    if (oldfd == newfd)
+        return -22;
+    i64 r = darwin_resi(syscall("/usr/lib/libSystem.B.dylib!dup2", oldfd, newfd));
+    if (r >= 0 && (flags & 0x1000000) != 0)
+        fn_fcntl(r, 2, 1);
+    r
+}
+
+pub fn i64 darwin_accept4(i64 fd, i64 addr, i64 addrlen, i64 flags,
+        fn i64(i64, i64, i64) fn_fcntl) {
+    i64 c = darwin_resi(syscall("/usr/lib/libSystem.B.dylib!accept", fd, addr, addrlen));
+    if (c >= 0 && (flags & O_NONBLOCK) != 0)
+        fn_fcntl(c, 4, O_NONBLOCK);
+    c
+}
+
+fn i64 darwin_socket(i64 family, i64 kind, i64 proto) {
+    i64 fd = darwin_resi(syscall("/usr/lib/libSystem.B.dylib!socket", family, kind & 15, proto));
+    if fd >= 0 {
+        // SO_NOSIGPIPE for MSG_NOSIGNAL compatibility across macOS releases
+        i32 one = 1;
+        syscall("/usr/lib/libSystem.B.dylib!setsockopt", fd, SOL_SOCKET, 0x1022, &one, 4);
+    }
+    fd
+}
+
+fn i64 darwin_sigaction(i64 sig, *DarwinSigIn act, *u8 old) {
+    DarwinSigLib na = {};
+    if act != null {
+        na.handler = act.handler;
+        na.mask = act.mask;
+        na.flags = act.flags;
+    }
+    darwin_resi(syscall("/usr/lib/libSystem.B.dylib!sigaction", sig,
+        if (act != null) &na as usize as i64 else 0, old as usize as i64))
+}
+
+fn i64 darwin_wait4(i64 pid, i64 status, i64 opts, i64 ru) {
+    i64 r = darwin_resi(syscall("/usr/lib/libSystem.B.dylib!wait4", pid, status, opts, ru));
+    if r > 0 && ru != 0 {
+        // 64-bit Darwin struct timeval has 32-bit tv_usec + 32-bit padding
+        *Rusage u = ru as usize as *Rusage;
+        u.utime_usec &= 0xffffffff;
+        u.stime_usec &= 0xffffffff;
+    }
+    r
+}
+
+// Linux struct utsname (6 x 65 bytes) from Darwin's struct utsname (5 x 256 bytes)
+fn i64 darwin_uname(*u8 out) {
+    [1280]u8 u;
+    i64 r = darwin_resi(syscall("/usr/lib/libSystem.B.dylib!uname", &u[0]));
+    if (r < 0)
+        return r;
+    for (isize i = 0; i < 390; i += 1)
+        out[i] = 0;
+    for (isize f = 0; f < 5; f += 1)
+        for (isize i = 0; i < 64 && u[f * 256 + i] != 0; i += 1)
+            out[f * 65 + i] = u[f * 256 + i];
+    0
+}
+
+pub inline fn i64 darwin_syscall(i64 nr, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
+    if (nr == NR_WRITE)
+        return darwin_res(syscall("/usr/lib/libSystem.B.dylib!write", a, b, c));
+    if (nr == NR_READ)
+        return darwin_res(syscall("/usr/lib/libSystem.B.dylib!read", a, b, c));
+    if (nr == NR_CLOSE)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!close", a));
+    if nr == NR_EXIT {
+        syscall("/usr/lib/libSystem.B.dylib!_exit", a);
+        return 0;
+    }
+    if (nr == NR_LSEEK)
+        return darwin_res(syscall("/usr/lib/libSystem.B.dylib!lseek", a, b, c));
+    if nr == NR_MMAP {
+        i64 r = syscall("/usr/lib/libSystem.B.dylib!mmap", a, b, c, d, e, f);
+        return if (r == -1) darwin_err() else r;
+    }
+    if (nr == NR_MUNMAP)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!munmap", a, b));
+    if (nr == NR_MPROTECT)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!mprotect", a, b, c));
+    if (nr == NR_GETDENTS64)
+        return darwin_getdents(a, b as usize as *u8, c);
+    if (nr == NR_GETCWD)
+        return darwin_getcwd(a as usize as *u8, b);
+    if (nr == NR_CLOCK_GETTIME)
+        return darwin_clock(a, b);
+    if (nr == NR_PPOLL)
+        return darwin_poll(a, b, c as usize as *DarwinTimespec);
+    if (nr == NR_NANOSLEEP)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!nanosleep", a, b));
+    if (nr == NR_TRUNCATE)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!truncate", a, b));
+    if (nr == NR_FTRUNCATE)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!ftruncate", a, b));
+    if (nr == NR_FSYNC)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!fsync", a));
+    if nr == NR_SYNC {
+        syscall("/usr/lib/libSystem.B.dylib!sync");
+        return 0;
+    }
+    if (nr == NR_CLONE)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!fork"));
+    if (nr == NR_EXECVE)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!execve", a, b, c));
+    if (nr == NR_WAIT4)
+        return darwin_wait4(a, b, c, d);
+    if (nr == NR_CHDIR)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!chdir", a));
+    if (nr == NR_CHROOT)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!chroot", a));
+    if (nr == NR_GETPID)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!getpid"));
+    if (nr == NR_SETSID)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!setsid"));
+    if (nr == NR_SETUID)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!setuid", a));
+    if (nr == NR_SETGID)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!setgid", a));
+    if (nr == NR_SETGROUPS)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!setgroups", a, b));
+    if (nr == NR_SETPRIORITY)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!setpriority", a, b, c));
+    if (nr == NR_KILL)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!kill", a, b));
+    if (nr == NR_RT_SIGACTION)
+        return darwin_sigaction(a, b as usize as *DarwinSigIn, c as usize as *u8);
+    if (nr == NR_UMASK)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!umask", a));
+    if (nr == NR_UNAME)
+        return darwin_uname(a as usize as *u8);
+    if (nr == NR_RENAMEAT2)
+        return if (e != 0) -ENOSYS else darwin_resi(syscall("/usr/lib/libSystem.B.dylib!renameat",
+            a, b, c, d));
+    if (nr == NR_FCHMOD)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!fchmod", a, b));
+    if (nr == NR_FCHMODAT)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!fchmodat", a, b, c, d));
+    if (nr == NR_FCHOWNAT)
+        return if ((e & 0x1000) != 0) darwin_resi(syscall("/usr/lib/libSystem.B.dylib!fchown", a, c,
+            d)) else darwin_resi(syscall("/usr/lib/libSystem.B.dylib!fchownat", a, b, c, d, e));
+    if (nr == NR_LINKAT)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!linkat", a, b, c, d, e));
+    if (nr == NR_UNLINKAT)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!unlinkat", a, b, c));
+    if (nr == NR_READLINKAT)
+        return darwin_res(syscall("/usr/lib/libSystem.B.dylib!readlinkat", a, b, c, d));
+    if (nr == NR_SYMLINKAT)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!symlinkat", a, b, c));
+    if (nr == NR_MKDIRAT)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!mkdirat", a, b, c));
+    if (nr == NR_MKNODAT)
+        return if (a == AT_FDCWD) darwin_resi(syscall("/usr/lib/libSystem.B.dylib!mknod", b, c,
+            d)) else -ENOSYS;
+    if (nr == NR_SOCKET)
+        return darwin_socket(a, b, c);
+    if (nr == NR_CONNECT)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!connect", a, b, c));
+    if (nr == NR_BIND)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!bind", a, b, c));
+    if (nr == NR_LISTEN)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!listen", a, b));
+    if (nr == NR_SENDTO)
+        return darwin_res(syscall("/usr/lib/libSystem.B.dylib!sendto", a, b, c, d & ~MSG_NOSIGNAL,
+            e, f));
+    if (nr == NR_RECVFROM)
+        return darwin_res(syscall("/usr/lib/libSystem.B.dylib!recvfrom", a, b, c, d & ~MSG_NOSIGNAL,
+            e, f));
+    if (nr == NR_SETSOCKOPT)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!setsockopt", a, b, c, d, e));
+    if (nr == NR_GETSOCKNAME)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!getsockname", a, b, c));
+    if (nr == NR_SHUTDOWN)
+        return darwin_resi(syscall("/usr/lib/libSystem.B.dylib!shutdown", a, b));
+    -ENOSYS
 }
