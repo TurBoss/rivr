@@ -2197,30 +2197,41 @@ Working end to end on all targets:
     C functions yet (HP-PA, IA-64).
 - Proof-of-concept language VMs on `librivr.a` (`examples/vm/`, 2026-12-26):
   - `examples/vm/luajit.cc` & `examples/vm/bench/`: Lua 5.1-ish lexer, parser,
-    bytecode VM, mark-and-sweep GC, hidden-class `Shape` + contiguous
-    `numArr`/`boxArr`/`inlineArr[4]` `LuaTable`, closures/upvalues, multiple
-    returns/varargs, generic `for`, metatables, colon methods, `^`, and
-    Lua 5.1 stdlib (`math`, `table`, `string`, `io`, `os`, `bit`, `pcall`,
-    `arg`); dual-path RIR SSA JIT (unboxed numeric + hoisted array/field-burst
-    guards + immutable upvalue specialization, plus general batch JIT with
-    4-entry polymorphic `PropIC`/`CallIC` and fixed-arity inlined calls).
-    Passes 8 standard Lua 5.1 benchmarks (`spectralnorm`, `nbody`,
-    `fannkuchredux`, `mandelbrot`, `nsieve`, `binarytrees`, `scimark`,
-    `richards`) byte-for-byte against Lua 5.5.1 and LuaJIT 2.1 with `--verify-ir`
-    clean: 4.80x faster than Lua 5.5.1 geomean and 78% of LuaJIT 2.1 geomean
-    (beating LuaJIT 2.1 on `binarytrees` 1.54x and `mandelbrot` 1.02x; `make
+    bytecode VM, mark-and-sweep GC, hidden-class `Shape`, compact `TableHdr`
+    union (`numArr`/`boxArr`/`boolArr`/`intArr`/`inlineArr[4]`), closures/
+    upvalues, multiple returns/varargs, generic `for`, metatables, colon
+    methods, `^`, and Lua 5.1 stdlib (`math`, `table`, `string`, `io`, `os`,
+    `bit`, `pcall`, `arg`); RIR SSA JIT with branch probabilities, disjoint
+    TBAA classes, exact-integer shadow slots, hoisted array/bool/offset/
+    field-burst guards, immutable upvalue specialization, speculative closure
+    inlining, `OP_FORLOOP`/`OP_JMP` OSR, and polymorphic `PropIC`/`CallIC`
+    batching. Passes 8 standard Lua 5.1 benchmarks byte-for-byte against Lua
+    5.1.5, Lua 5.5.1, and LuaJIT 2.1 with `--verify-ir` clean: **10.53x**
+    Lua 5.1.5, **6.78x** Lua 5.5.1, and **1.10x** LuaJIT 2.1 geomean (`make
     bench-lua`).
-  - `examples/vm/jsjit.cc`: JavaScript subset lexer/parser/bytecode interpreter
-    with NaN-boxed `JSVal`, hidden classes (`Shape`), `Float64Array`/`Int32Array`,
-    and RIR SSA JIT with hoisted-bounds unboxed `TypedArray` auto-vectorization
-    (`saxpy+dot` 220.9x over interpreter) and `PropIC` shape-guarded property
-    loads/stores with polymorphic `JitSym` fallback.
-  - `examples/vm/jvm.cc`: standard JVM `.class` (`0xCAFEBABE`) binary loader,
-    bytecode interpreter, heap objects/arrays, and RIR method JIT compiling
-    class methods together into one `IRModule` with bounds-checked arrays,
-    inlined calls, and `tableswitch` -> `Op::Switch` lowering (19.7x–243.6x
-    over interpreter, ~1.7 ms compile time).
-  - `Makefile`: added `examples-vm` and `test-vm` targets linking `librivr.a`.
+  - `examples/vm/jsjit.cc` & `examples/vm/bench-js/`: ES6+ JavaScript VM
+    (arrow functions, `class`/`extends`/`super`, destructuring, shorthand/
+    computed props/spread, optional chaining `?.`, getters/setters, closures,
+    `try`/`catch`/`finally`, `JSON`, `Map`, `Set`, `RegExp`, full `TypedArray`
+    family, `SlabPool` + mark-and-sweep GC) and RIR SSA JIT (branch
+    probabilities, `Shape::nonNumMask` unboxed field bursts, static `TypedArray`
+    inference + indirect-gather unboxed loops, inline integer `B_MOD`, unified
+    OSR+normal lowering, and polymorphic `PropIC`/`CallIC` batching). Passes
+    9 standard JS benchmarks byte-for-byte against QuickJS and Node.js v26.8.1
+    (V8) with `--verify-ir` clean: **13.59x** QuickJS and **1.53x** Node v26
+    geomean, 9/9 sweep (`make bench-js`).
+  - `examples/vm/jvm.cc` & `examples/vm/bench-jvm/`: multi-class JVM (`-cp`,
+    `0xCAFEBABE`, `<clinit>`, inheritance/vtables, `invokedynamic`
+    `StringConcatFactory` & `LambdaMetafactory`, `try`/`catch`/`athrow`,
+    `ArrayList`/`HashMap`/`HashSet`/`Arrays.sort`/`Random`/`Enum`/`String`/
+    `Math`/`PrintStream.printf`, 64 KB slab + mark-and-sweep GC) and single-
+    `IRModule` RIR method JIT (CHA + 4-way PIC devirtualization/inlining,
+    branch probabilities, inline 7-inst bump-pointer `new`, packed `JHeader`,
+    direct `Math` lowering). Passes 9 `javac 26`-compiled Java benchmarks
+    byte-for-byte against OpenJDK 26 HotSpot with `--verify-ir` clean:
+    **2.72x** OpenJDK 26 geomean, 9/9 sweep (`make bench-jvm`).
+  - `Makefile`: added `examples-vm`, `test-vm`, `bench-lua`, `bench-js`, and
+    `bench-jvm` targets linking `librivr.a`.
 - Performance, missed optimizations, and deduplication pass (2026-12-26):
   - Codegen & optimizer wins: bottom-up interprocedural callee-preserved
     register propagation across `compileFused`, `regalloc`, `spill`, `licm`,
