@@ -112,6 +112,8 @@ enum TableFlags : u32 {
   TF_MARKED = 1u << 2,
   TF_PROTO = 1u << 3,
   TF_ALIVE = 1u << 4,
+  TF_BOOL_MODE = 1u << 5,
+  TF_INT_MODE = 1u << 6,
 };
 
 struct TableExtra {
@@ -121,13 +123,16 @@ struct TableExtra {
 };
 
 // Standard-layout prefix accessed directly by JIT machine code via offsetof.
+// numArr, boxArr, boolArr, and intArr are mutually exclusive (selected by TF_*_MODE).
 struct TableHdr {
-  double* numArr;
-  i64 numLen;
-  i64 numCap;
-  u64* boxArr;
-  i64 boxLen;
-  i64 boxCap;
+  union {
+    double* numArr;
+    u64* boxArr;
+    u8* boolArr;  // 0 = nil, 1 = false, 2 = true
+    i64* intArr;  // exact integers in [-2^48, 2^48] for private non-escaping tables
+  };
+  i64 arrLen;
+  i64 arrCap;
   u64* slots;
   u32 shapeId;
   u32 flags;
@@ -387,6 +392,12 @@ struct LuaProto {
   std::vector<PropIC> propICs;
   std::vector<ElemIC> elemICs;
   std::vector<CallIC> callICs;
+  struct ForOsrEntry {
+    JitEntryFn fn = nullptr;
+    bool tried = false;
+  };
+  std::unordered_map<u32, ForOsrEntry> forOsr;
+  std::unordered_map<u32, u32> backEdgeCount;
 };
 
 // ── Slab Allocator for GC Objects ───────────────────────────────────────────
@@ -471,7 +482,7 @@ struct VM {
   // JIT / CLI config
   Target* target = nullptr;
   bool interpOnly = false, forceJit = false, dumpIr = false, verifyIr = false, silentPrint = false;
-  u32 jitThreshold = 2, jitCompiled = 0;
+  u32 jitThreshold = 2, jitCompiled = 0, interpWarmupDepth = 0;
   std::chrono::steady_clock::time_point startTime;
 
   VM() : startTime(std::chrono::steady_clock::now()) {
@@ -517,16 +528,21 @@ struct VM {
   }
 
   static void freeTableContents(LuaTable* t) {
-    if (t->numArr)
-      std::free(t->numArr);
-    if (t->boxArr && t->boxArr != t->inlineArr)
+    if (t->flags & TF_NUM_MODE) {
+      if (t->numArr)
+        std::free(t->numArr);
+    } else if (t->flags & TF_BOOL_MODE) {
+      if (t->boolArr)
+        std::free(t->boolArr);
+    } else if (t->boxArr && t->boxArr != t->inlineArr) {
       std::free(t->boxArr);
+    }
     if (t->slots)
       std::free(t->slots);
     if (t->extra)
       delete t->extra;
-    t->numArr = nullptr;
     t->boxArr = nullptr;
+    t->arrLen = t->arrCap = 0;
     t->slots = nullptr;
     t->extra = nullptr;
     t->flags = 0;
@@ -582,8 +598,8 @@ struct VM {
     t->flags |= TF_MARKED;
     if (t->metatable)
       markTable(t->metatable);
-    if (t->boxArr)
-      for (i64 i = 0; i < t->boxLen; i++)
+    if (!(t->flags & (TF_NUM_MODE | TF_BOOL_MODE | TF_INT_MODE)) && t->boxArr)
+      for (i64 i = 0; i < t->arrLen; i++)
         markVal(t->boxArr[i]);
     if (t->slots && t->shapeId != SHAPE_DICT) {
       u32 ns = shapes[t->shapeId].nslots;
@@ -705,10 +721,8 @@ struct VM {
     if (tblPool.live >= gcThreshold)
       runGC();
     LuaTable* t = tblPool.alloc();
-    t->numArr = nullptr;
-    t->numLen = t->numCap = 0;
     t->boxArr = nullptr;
-    t->boxLen = t->boxCap = 0;
+    t->arrLen = t->arrCap = 0;
     t->slots = nullptr;
     t->shapeId = SHAPE_EMPTY;
     t->flags = TF_ALIVE;
@@ -725,11 +739,9 @@ struct VM {
       gcTop = gf.prev;
     }
     LuaTable* t = tblPool.alloc();
-    t->numArr = nullptr;
-    t->numLen = t->numCap = 0;
     t->boxArr = t->inlineArr;
-    t->boxLen = 1;
-    t->boxCap = 4;
+    t->arrLen = 1;
+    t->arrCap = 4;
     t->inlineArr[0] = v0;
     t->slots = nullptr;
     t->shapeId = SHAPE_EMPTY;
@@ -748,11 +760,9 @@ struct VM {
       gcTop = gf.prev;
     }
     LuaTable* t = tblPool.alloc();
-    t->numArr = nullptr;
-    t->numLen = t->numCap = 0;
     t->boxArr = t->inlineArr;
-    t->boxLen = 3;
-    t->boxCap = 4;
+    t->arrLen = 3;
+    t->arrCap = 4;
     t->inlineArr[0] = v0;
     t->inlineArr[1] = v1;
     t->inlineArr[2] = v2;
@@ -844,47 +854,80 @@ struct VM {
   void tblDemoteNum(LuaTable* t) {
     if (!(t->flags & TF_NUM_MODE))
       return;
-    i64 len = t->numLen;
+    double* oldArr = t->numArr;
+    i64 len = t->arrLen, oldCap = t->arrCap;
     if (len <= 4) {
       t->boxArr = t->inlineArr;
-      t->boxCap = 4;
+      t->arrCap = 4;
     } else {
-      t->boxCap = t->numCap;
-      t->boxArr = (u64*)std::malloc((size_t)t->boxCap * sizeof(u64));
+      t->arrCap = oldCap;
+      t->boxArr = (u64*)std::malloc((size_t)oldCap * sizeof(u64));
     }
     for (i64 i = 0; i < len; i++)
-      t->boxArr[i] = valNum(t->numArr[i]);
-    t->boxLen = len;
-    std::free(t->numArr);
-    t->numArr = nullptr;
-    t->numLen = t->numCap = 0;
+      t->boxArr[i] = valNum(oldArr[i]);
+    t->arrLen = len;
+    std::free(oldArr);
     t->flags &= ~TF_NUM_MODE;
   }
+  void tblGrowBool(LuaTable* t, i64 need) {
+    if (need <= t->arrCap)
+      return;
+    i64 ncap = t->arrCap ? t->arrCap * 2 : 16;
+    while (ncap < need)
+      ncap *= 2;
+    u8* nb = (u8*)std::malloc((size_t)ncap);
+    if (t->arrLen > 0)
+      std::memcpy(nb, t->boolArr, (size_t)t->arrLen);
+    if (t->boolArr)
+      std::free(t->boolArr);
+    t->boolArr = nb;
+    t->arrCap = ncap;
+  }
+  void tblDemoteBool(LuaTable* t) {
+    if (!(t->flags & TF_BOOL_MODE))
+      return;
+    u8* oldArr = t->boolArr;
+    i64 len = t->arrLen, oldCap = t->arrCap;
+    if (len <= 4) {
+      t->boxArr = t->inlineArr;
+      t->arrCap = 4;
+    } else {
+      t->arrCap = oldCap;
+      t->boxArr = (u64*)std::malloc((size_t)oldCap * sizeof(u64));
+    }
+    for (i64 i = 0; i < len; i++) {
+      u8 b = oldArr[i];
+      t->boxArr[i] = b == 0 ? TAG_NIL : (b == 1 ? VAL_FALSE : VAL_TRUE);
+    }
+    t->arrLen = len;
+    std::free(oldArr);
+    t->flags &= ~TF_BOOL_MODE;
+  }
   void tblGrowBox(LuaTable* t, i64 need) {
-    if (need <= t->boxCap)
+    if (need <= t->arrCap)
       return;
     if (!t->boxArr && need <= 4) {
       t->boxArr = t->inlineArr;
-      t->boxCap = 4;
+      t->arrCap = 4;
       return;
     }
-    i64 ncap = t->boxCap ? t->boxCap * 2 : 8;
+    i64 ncap = t->arrCap ? t->arrCap * 2 : 8;
     while (ncap < need)
       ncap *= 2;
     u64* nb = (u64*)std::malloc((size_t)ncap * sizeof(u64));
-    if (t->boxLen > 0)
-      std::memcpy(nb, t->boxArr, (size_t)t->boxLen * sizeof(u64));
+    if (t->arrLen > 0)
+      std::memcpy(nb, t->boxArr, (size_t)t->arrLen * sizeof(u64));
     if (t->boxArr && t->boxArr != t->inlineArr)
       std::free(t->boxArr);
     t->boxArr = nb;
-    t->boxCap = ncap;
+    t->arrCap = ncap;
   }
   void tblPushNum(LuaTable* t, double d) {
-    if (t->numLen == t->numCap) {
-      t->numCap = t->numCap ? t->numCap * 2 : 16;
-      t->numArr = (double*)std::realloc(t->numArr, (size_t)t->numCap * sizeof(double));
+    if (t->arrLen == t->arrCap) {
+      t->arrCap = t->arrCap ? t->arrCap * 2 : 16;
+      t->numArr = (double*)std::realloc(t->numArr, (size_t)t->arrCap * sizeof(double));
     }
-    t->numArr[t->numLen++] = d;
+    t->numArr[t->arrLen++] = d;
   }
   void tblDemoteDict(LuaTable* t) {
     if (t->shapeId == SHAPE_DICT)
@@ -954,16 +997,32 @@ struct VM {
     t->shapeId = nsid;
   }
 
+  void tblDemoteInt(LuaTable* t) {
+    if (!(t->flags & TF_INT_MODE))
+      return;
+    for (i64 i = 0; i < t->arrLen; i++)
+      t->numArr[i] = (double)t->intArr[i];
+    t->flags = (t->flags & ~TF_INT_MODE) | TF_NUM_MODE;
+  }
+
   u64 rawGet(LuaTable* t, u64 key) {
     if (isNum(key)) {
       double d = asNum(key);
       i64 k = (i64)d;
       if ((double)k == d && k >= 1) {
         if (t->flags & TF_NUM_MODE) {
-          if (k <= t->numLen)
+          if (k <= t->arrLen)
             return valNum(t->numArr[k - 1]);
+        } else if (t->flags & TF_INT_MODE) {
+          if (k <= t->arrLen)
+            return valNum((double)t->intArr[k - 1]);
+        } else if (t->flags & TF_BOOL_MODE) {
+          if (k <= t->arrLen) {
+            u8 b = t->boolArr[k - 1];
+            return b == 0 ? TAG_NIL : (b == 1 ? VAL_FALSE : VAL_TRUE);
+          }
         } else if (t->boxArr) {
-          if (k <= t->boxLen)
+          if (k <= t->arrLen)
             return t->boxArr[k - 1];
         }
         if (t->extra) {
@@ -997,24 +1056,35 @@ struct VM {
     if (t->flags & TF_PROTO)
       protoEpoch++;
     if (isNum(key)) {
+      if (t->flags & TF_INT_MODE)
+        tblDemoteInt(t);
       double d = asNum(key);
       if (std::isnan(d))
         raiseError("table index is NaN");
       i64 k = (i64)d;
       if ((double)k == d && k >= 1) {
-        // Fresh table: commit to numArr if k==1 and numeric
-        if (!(t->flags & TF_NUM_MODE) && !t->boxArr) {
+        // Fresh table: commit to numArr if k==1 and numeric, or boolArr if k<=16 and boolean
+        if (!(t->flags & (TF_NUM_MODE | TF_BOOL_MODE)) && !t->boxArr) {
           if (k == 1 && isNum(val)) {
             t->flags |= TF_NUM_MODE;
             tblPushNum(t, asNum(val));
             if (t->extra) {
-              for (auto it = t->extra->intMap.find(t->numLen + 1);
+              for (auto it = t->extra->intMap.find(t->arrLen + 1);
                    it != t->extra->intMap.end() && isNum(it->second);
-                   it = t->extra->intMap.find(t->numLen + 1)) {
+                   it = t->extra->intMap.find(t->arrLen + 1)) {
                 tblPushNum(t, asNum(it->second));
                 t->extra->intMap.erase(it);
               }
             }
+            return;
+          }
+          if (k <= 16 && isBool(val)) {
+            t->flags |= TF_BOOL_MODE;
+            tblGrowBool(t, k);
+            if (k > 1)
+              std::memset(t->boolArr, 0, (size_t)(k - 1));
+            t->boolArr[k - 1] = (val == VAL_TRUE) ? 2 : 1;
+            t->arrLen = k;
             return;
           }
           if (k <= 16) {
@@ -1022,24 +1092,58 @@ struct VM {
             for (i64 i = 0; i < k - 1; i++)
               t->boxArr[i] = TAG_NIL;
             t->boxArr[k - 1] = val;
-            t->boxLen = k;
+            t->arrLen = k;
             return;
           }
         }
+        if (t->flags & TF_BOOL_MODE) {
+          if (isBool(val) || isNil(val)) {
+            u8 enc = isNil(val) ? 0 : (val == VAL_TRUE ? 2 : 1);
+            if (k <= t->arrLen) {
+              t->boolArr[k - 1] = enc;
+              return;
+            }
+            if (k <= t->arrLen * 2 + 16) {
+              tblGrowBool(t, k);
+              if (k - 1 > t->arrLen)
+                std::memset(t->boolArr + t->arrLen, 0, (size_t)(k - 1 - t->arrLen));
+              t->boolArr[k - 1] = enc;
+              t->arrLen = k;
+              if (t->extra && !t->extra->intMap.empty()) {
+                for (auto it = t->extra->intMap.find(t->arrLen + 1);
+                     it != t->extra->intMap.end() && (isBool(it->second) || isNil(it->second));
+                     it = t->extra->intMap.find(t->arrLen + 1)) {
+                  tblGrowBool(t, t->arrLen + 1);
+                  t->boolArr[t->arrLen++] = isNil(it->second) ? 0 : (it->second == VAL_TRUE ? 2 : 1);
+                  t->extra->intMap.erase(it);
+                }
+              }
+              return;
+            }
+            if (!t->extra)
+              t->extra = new TableExtra();
+            if (val == TAG_NIL)
+              t->extra->intMap.erase(k);
+            else
+              t->extra->intMap[k] = val;
+            return;
+          }
+          tblDemoteBool(t);
+        }
         if (t->flags & TF_NUM_MODE) {
-          if (k <= t->numLen) {
+          if (k <= t->arrLen) {
             if (isNum(val)) {
               t->numArr[k - 1] = asNum(val);
               return;
             }
             tblDemoteNum(t);
-          } else if (k == t->numLen + 1) {
+          } else if (k == t->arrLen + 1) {
             if (isNum(val)) {
               tblPushNum(t, asNum(val));
               if (t->extra) {
-                for (auto it = t->extra->intMap.find(t->numLen + 1);
+                for (auto it = t->extra->intMap.find(t->arrLen + 1);
                      it != t->extra->intMap.end() && isNum(it->second);
-                     it = t->extra->intMap.find(t->numLen + 1)) {
+                     it = t->extra->intMap.find(t->arrLen + 1)) {
                   tblPushNum(t, asNum(it->second));
                   t->extra->intMap.erase(it);
                 }
@@ -1047,7 +1151,7 @@ struct VM {
               return;
             }
             tblDemoteNum(t);
-          } else if (k <= t->numLen * 2 + 16) {
+          } else if (k <= t->arrLen * 2 + 16) {
             tblDemoteNum(t);
           } else {
             if (!t->extra)
@@ -1060,22 +1164,22 @@ struct VM {
           }
         }
         if (t->boxArr) {
-          if (k <= t->boxLen) {
+          if (k <= t->arrLen) {
             t->boxArr[k - 1] = val;
             return;
           }
-          if (k <= t->boxLen * 2 + 16) {
+          if (k <= t->arrLen * 2 + 16) {
             tblGrowBox(t, k);
-            for (i64 i = t->boxLen; i < k - 1; i++)
+            for (i64 i = t->arrLen; i < k - 1; i++)
               t->boxArr[i] = TAG_NIL;
             t->boxArr[k - 1] = val;
-            t->boxLen = k;
+            t->arrLen = k;
             if (t->extra && !t->extra->intMap.empty()) {
-              for (auto it = t->extra->intMap.find(t->boxLen + 1);
+              for (auto it = t->extra->intMap.find(t->arrLen + 1);
                    it != t->extra->intMap.end();
-                   it = t->extra->intMap.find(t->boxLen + 1)) {
-                tblGrowBox(t, t->boxLen + 1);
-                t->boxArr[t->boxLen++] = it->second;
+                   it = t->extra->intMap.find(t->arrLen + 1)) {
+                tblGrowBox(t, t->arrLen + 1);
+                t->boxArr[t->arrLen++] = it->second;
                 t->extra->intMap.erase(it);
               }
             }
@@ -1116,23 +1220,41 @@ struct VM {
   }
 
   i64 rawTblLen(LuaTable* t) {
-    if (t->flags & TF_NUM_MODE) {
-      i64 n = t->numLen;
+    if (t->flags & (TF_NUM_MODE | TF_INT_MODE)) {
+      i64 n = t->arrLen;
       if (t->extra)
         while (t->extra->intMap.count(n + 1))
           n++;
       return n;
     }
-    if (t->boxArr && t->boxLen > 0) {
-      if (t->boxArr[t->boxLen - 1] != TAG_NIL) {
-        i64 n = t->boxLen;
+    if ((t->flags & TF_BOOL_MODE) && t->boolArr && t->arrLen > 0) {
+      if (t->boolArr[t->arrLen - 1] != 0) {
+        i64 n = t->arrLen;
+        if (t->extra)
+          while (t->extra->intMap.count(n + 1))
+            n++;
+        return n;
+      }
+      i64 lo = 0, hi = t->arrLen;
+      while (hi - lo > 1) {
+        i64 mid = (lo + hi) / 2;
+        if (t->boolArr[mid - 1] == 0)
+          hi = mid;
+        else
+          lo = mid;
+      }
+      return lo;
+    }
+    if (t->boxArr && t->arrLen > 0) {
+      if (t->boxArr[t->arrLen - 1] != TAG_NIL) {
+        i64 n = t->arrLen;
         if (t->extra)
           while (t->extra->intMap.count(n + 1))
             n++;
         return n;
       }
       // Binary search for a border i where boxArr[i-1] ~= nil and boxArr[i] == nil
-      i64 lo = 0, hi = t->boxLen;
+      i64 lo = 0, hi = t->arrLen;
       while (hi - lo > 1) {
         i64 mid = (lo + hi) / 2;
         if (t->boxArr[mid - 1] == TAG_NIL)
@@ -1568,7 +1690,8 @@ struct VM {
   u64 callCFunc(u64 id, const u64* args, u64 nargs);
   u64 call(u64 callee, u64* args, u64 nargs, u16 nwant = 1);
   u64 execInterp(LuaClosure* cl, const u64* args, u64 nargs);
-  void jitCompile(LuaProto* root);
+  JitEntryFn jitCompile(LuaProto* root, i32 osrHeadPc = -1);
+  JitEntryFn jitCompileForOsr(LuaProto* fn, LuaClosure* cl, size_t lpc, u64* R);
 };
 
 // ── Lua 5.1 Pattern Matching (for string.find / string.gsub) ────────────────
@@ -1978,10 +2101,14 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     // Ordered traversal: [numArr/boxArr 1..len] -> [shape slots] -> [intMap] -> [strMap] -> [anyMap]
     std::vector<std::pair<u64, u64>> entries;
     if (t->flags & TF_NUM_MODE) {
-      for (i64 i = 0; i < t->numLen; i++)
+      for (i64 i = 0; i < t->arrLen; i++)
         entries.push_back({valNum((double)(i + 1)), valNum(t->numArr[i])});
+    } else if (t->flags & TF_BOOL_MODE) {
+      for (i64 i = 0; i < t->arrLen; i++)
+        if (t->boolArr[i] != 0)
+          entries.push_back({valNum((double)(i + 1)), t->boolArr[i] == 1 ? VAL_FALSE : VAL_TRUE});
     } else if (t->boxArr) {
-      for (i64 i = 0; i < t->boxLen; i++)
+      for (i64 i = 0; i < t->arrLen; i++)
         if (t->boxArr[i] != TAG_NIL)
           entries.push_back({valNum((double)(i + 1)), t->boxArr[i]});
     }
@@ -2420,9 +2547,15 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     LuaTable* t = asTbl(tv);
     double mx = 0.0;
     if (t->flags & TF_NUM_MODE)
-      mx = (double)t->numLen;
-    else if (t->boxArr) {
-      for (i64 i = t->boxLen; i >= 1; i--)
+      mx = (double)t->arrLen;
+    else if (t->flags & TF_BOOL_MODE) {
+      for (i64 i = t->arrLen; i >= 1; i--)
+        if (t->boolArr[i - 1] != 0) {
+          mx = (double)i;
+          break;
+        }
+    } else if (t->boxArr) {
+      for (i64 i = t->arrLen; i >= 1; i--)
         if (t->boxArr[i - 1] != TAG_NIL) {
           mx = (double)i;
           break;
@@ -3208,6 +3341,8 @@ struct Parser {
   u32 emit(u8 op, u32 a, u32 b = 0, i32 c = 0) {
     u32 pc = (u32)cur->fn->code.size();
     cur->fn->code.push_back(BC{op, (u8)a, (u16)b, c});
+    if (op == OP_SETFIELD || op == OP_SELF)
+      cur->fn->hasFieldOpsInLoop = true;
     return pc;
   }
   void patchJmp(u32 pc, u32 tgt) { cur->fn->code[pc].c = (i32)tgt - (i32)(pc + 1); }
@@ -4206,7 +4341,13 @@ u64 VM::execInterp(LuaClosure* cl, const u64* args, u64 nargs) {
 
   const BC* code = fn->code.data();
   const u64* K = fn->consts.data();
+  bool isTopChunk = (fn->name == "<chunk>" || (!fn->name.empty() && fn->name[0] == '@'));
+  bool warmingLoop = (!isTopChunk && fn->hasLoops && fn->hasFieldOpsInLoop && !fn->jitEntry && !fn->jitTried);
+  if (warmingLoop)
+    interpWarmupDepth++;
   auto finish = [&](u64 rv) -> u64 {
+    if (warmingLoop)
+      interpWarmupDepth--;
     closeUpvals(vstack.data() + base);
     vtop = base;
     return rv;
@@ -4309,7 +4450,21 @@ u64 VM::execInterp(LuaClosure* cl, const u64* args, u64 nargs) {
     case OP_NE: R[bc.a] = valBool(!doEq(R[bc.b], R[(u32)bc.c])); break;
     case OP_LT: R[bc.a] = valBool(doLt(R[bc.b], R[(u32)bc.c])); break;
     case OP_LE: R[bc.a] = valBool(doLe(R[bc.b], R[(u32)bc.c])); break;
-    case OP_JMP: pc = (size_t)((ptrdiff_t)pc + bc.c); break;
+    case OP_JMP:
+      if (bc.c < 0 && !interpOnly && target && !fn->jitEntry && !fn->jitTried && !fn->capturesOwnLocals && !fn->isVararg) {
+        size_t jpc = pc - 1;
+        ptrdiff_t head = (ptrdiff_t)pc + bc.c;
+        if (head >= 0 && ++fn->backEdgeCount[(u32)jpc] == 256) {
+          if (JitEntryFn osr = jitCompile(fn, (i32)head)) {
+            u64 rv = osr(this, cl, R, fn->nregs);
+            if (nret == 1)
+              retBuf[0] = rv;
+            return finish(rv);
+          }
+        }
+      }
+      pc = (size_t)((ptrdiff_t)pc + bc.c);
+      break;
     case OP_JMPF:
       if (!isTruthy(R[bc.a]))
         pc = (size_t)((ptrdiff_t)pc + bc.c);
@@ -4332,8 +4487,24 @@ u64 VM::execInterp(LuaClosure* cl, const u64* args, u64 nargs) {
     case OP_FORLOOP: {
       double st = asNum(R[bc.a + 2]), i = asNum(R[bc.a]) + st, lim = asNum(R[bc.a + 1]);
       R[bc.a] = valNum(i);
-      if (st > 0 ? i <= lim : i >= lim)
+      if (st > 0 ? i <= lim : i >= lim) {
+        size_t lpc = pc - 1;
+        if (!interpOnly && target && st != 0.0) {
+          double rem = st > 0 ? (lim - i) / st : (i - lim) / (-st);
+          auto& oe = fn->forOsr[(u32)lpc];
+          if (!oe.tried && rem >= 2000.0) {
+            oe.tried = true;
+            oe.fn = jitCompileForOsr(fn, cl, lpc, R);
+          }
+          if (oe.fn) {
+            u64 ok = oe.fn(this, cl, R, fn->nregs);
+            R = vstack.data() + base;
+            if (ok)
+              break;
+          }
+        }
         pc = (size_t)((ptrdiff_t)pc + bc.c);
+      }
       break;
     }
     case OP_TFORLOOP: {
@@ -4460,8 +4631,23 @@ u64 VM::call(u64 callee, u64* args, u64 nargs, u16 nwant) {
     // - Top-level chunk (`<chunk>` / script) stays interpreted (runs once).
     bool isTopChunk = (fn->name == "<chunk>" || (!fn->name.empty() && fn->name[0] == '@'));
     if (!isTopChunk) {
-      bool ready = forceJit || (fn->hasLoops && !fn->hasFieldOpsInLoop) ||
-                   (fn->hasLoops && fn->callCount >= jitThreshold) || fn->callCount >= 2500;
+      bool callsHotLoop = false;
+      if (!fn->hasLoops && !fn->hasFieldOpsInLoop && fn->code.size() <= 32) {
+        for (const BC& bc : fn->code) {
+          u64 v = TAG_NIL;
+          if (bc.op == OP_GETUPVAL && bc.b < cl->nupvals && !fn->upvalDescs[bc.b].mutated)
+            v = *cl->upvals[bc.b]->loc;
+          else if (bc.op == OP_GETGLOBAL)
+            v = globalVals[bc.b];
+          if (isFunc(v) && asClosure(v)->proto->hasLoops && !asClosure(v)->proto->hasFieldOpsInLoop) {
+            callsHotLoop = true;
+            break;
+          }
+        }
+      }
+      bool ready = forceJit || (fn->hasLoops && !fn->hasFieldOpsInLoop) || callsHotLoop ||
+                   (interpWarmupDepth == 0 && ((fn->hasLoops && fn->callCount >= jitThreshold) || fn->callCount >= 2500)) ||
+                   (interpWarmupDepth > 0 && fn->callCount >= 20000);
       if (ready)
         jitCompile(fn);
     }
@@ -4476,17 +4662,39 @@ u64 VM::call(u64 callee, u64* args, u64 nargs, u16 nwant) {
 }
 
 // ── Host Callbacks for JIT Code ─────────────────────────────────────────────
+static GcFrame* hostPushGc(VM* vm, GcFrame* gf, u64* roots, u64 nroots) {
+  GcFrame* prev = vm->gcTop;
+  gf->prev = prev;
+  gf->roots = roots;
+  gf->nroots = nroots;
+  vm->gcTop = gf;
+  return prev;
+}
+static u8* hostEnsureBoolLen(VM* vm, u64 tv, i64 sI, i64 lI) {
+  if (!isTbl(tv) || sI < 1 || lI < sI)
+    return nullptr;
+  LuaTable* t = asTbl(tv);
+  if ((t->flags & (TF_HAS_META | TF_NUM_MODE | TF_PROTO)) || (!(t->flags & TF_BOOL_MODE) && t->boxArr) || t->extra)
+    return nullptr;
+  t->flags |= TF_BOOL_MODE;
+  if (lI > t->arrLen) {
+    vm->tblGrowBool(t, lI);
+    std::memset(t->boolArr + t->arrLen, 0, (size_t)(lI - t->arrLen));
+    t->arrLen = lI;
+  }
+  return t->boolArr;
+}
 static u64* hostEnsureBoxLen(VM* vm, u64 tv, i64 sI, i64 lI) {
   if (!isTbl(tv) || sI < 1 || lI < sI)
     return nullptr;
   LuaTable* t = asTbl(tv);
-  if ((t->flags & (TF_HAS_META | TF_NUM_MODE | TF_PROTO)) || t->extra)
+  if ((t->flags & (TF_HAS_META | TF_NUM_MODE | TF_BOOL_MODE | TF_PROTO)) || t->extra)
     return nullptr;
-  if (lI > t->boxLen) {
+  if (lI > t->arrLen) {
     vm->tblGrowBox(t, lI);
-    for (i64 i = t->boxLen; i < lI; i++)
+    for (i64 i = t->arrLen; i < lI; i++)
       t->boxArr[i] = TAG_NIL;
-    t->boxLen = lI;
+    t->arrLen = lI;
   }
   return t->boxArr;
 }
@@ -4519,6 +4727,34 @@ static double hostGetTblNum(VM* vm, u64 t, double k) {
   return vm->toNumberVal(v, d) ? d : 0.0;
 }
 static void hostSetTblNum(VM* vm, u64 t, double k, double v) { vm->setTable(t, valNum(k), valNum(v)); }
+static void hostSetTblInt(VM* vm, u64 tv, double kf, double vf) {
+  if (isTbl(tv)) {
+    LuaTable* t = asTbl(tv);
+    i64 k = (i64)kf, v = (i64)vf;
+    if ((double)k == kf && k >= 1 && (double)v == vf && v >= -(1LL << 48) && v <= (1LL << 48) &&
+        !(t->flags & (TF_NUM_MODE | TF_BOOL_MODE | TF_HAS_META | TF_PROTO)) && !t->extra) {
+      if ((t->flags & TF_INT_MODE) || !t->boxArr) {
+        if (k <= t->arrLen) {
+          t->intArr[k - 1] = v;
+          return;
+        }
+        if (k == t->arrLen + 1) {
+          t->flags |= TF_INT_MODE;
+          if (t->arrLen == t->arrCap) {
+            i64 nc = t->arrCap ? t->arrCap * 2 : 16;
+            t->intArr = (i64*)std::realloc(t->intArr, (size_t)nc * sizeof(i64));
+            t->arrCap = nc;
+          }
+          t->intArr[t->arrLen++] = v;
+          return;
+        }
+      }
+    }
+    if (t->flags & TF_INT_MODE)
+      vm->tblDemoteInt(t);
+  }
+  vm->setTable(tv, valNum(kf), valNum(vf));
+}
 static u64 hostGetTblVal(VM* vm, u64 t, double k) { return vm->getTable(t, valNum(k)); }
 static void hostSetTblVal(VM* vm, u64 t, double k, u64 v) { vm->setTable(t, valNum(k), v); }
 static double hostGetFieldNum(VM* vm, u64 t, PropIC* ic) {
@@ -4658,6 +4894,30 @@ static void hostForPrepCheck(VM* vm, u64* triple) {
 }
 
 // ── RIR SSA JIT Helpers ─────────────────────────────────────────────────────
+static constexpr u32 PROB_LIKELY = 1000;  // 99.9% tgt[0] (hot fast path)
+static constexpr u32 PROB_UNLIKELY = 2;   //  0.1% tgt[0] (cold slow path)
+static constexpr u32 PROB_LOOP = 951;     // 95.0% back-edge taken
+
+// Disjoint TBAA classes for Lua VM heap structures (sound: every memory location
+// uses one consistent class across all JIT loads and stores; C calls are barriers).
+static constexpr u8 TC_TBL_META = 40;  // TableHdr::{shapeId, flags, metatable, extra, slots}
+static constexpr u8 TC_TBL_HDR = 41;   // TableHdr::{numArr, numLen, numCap, boxArr, boxLen, boxCap}
+static constexpr u8 TC_TBL_SLOT = 42;  // TableHdr::slots[k] (both IT_W and IT_F64)
+static constexpr u8 TC_TBL_BOX = 43;   // TableHdr::boxArr[i]
+static constexpr u8 TC_TBL_BOOL = 44;  // TableHdr::boolArr[i]
+static constexpr u8 TC_TBL_NUM = 50;   // TableHdr::numArr[i] (both IT_F64 and IT_W)
+static constexpr u8 TC_VM_EPOCH = 45;  // vm.protoEpoch, vm.anyArithMeta
+static constexpr u8 TC_VM_STATE = 46;  // vm.nret, vm.gcTop, vm.globalVals[...]
+static constexpr u8 TC_CL_META = 47;   // LuaClosure::{proto, upvals}, upvals[i]
+static constexpr u8 TC_UV_LOC = 48;    // Upval::loc
+static constexpr u8 TC_UV_VAL = 49;    // *Upval::loc (both IT_W and IT_F64)
+
+static inline Inst* irEmitCondBrProb(IRFunc* f, Block* from, Inst* cond, Block* t, Block* e, const Loc& loc, u32 prob) {
+  Inst* br = irEmitCondBr(f, from, cond, t, e, loc);
+  br->aux = prob;
+  return br;
+}
+
 struct IRBuilder {
   IRFunc* f;
   static const Loc L;
@@ -4721,7 +4981,7 @@ static IRFunc* addIRFunc(IRModule& M, const std::string& name, u8 ret, std::init
 }
 
 struct HostDecls {
-  u32 pow, getTblNum, setTblNum, getTblVal, setTblVal, getFieldNum, setFieldNum, lenNum, callNum0, callNum, ensureBoxLen;
+  u32 pow, getTblNum, setTblNum, setTblInt, getTblVal, setTblVal, getFieldNum, setFieldNum, lenNum, callNum0, callNum, ensureBoxLen, ensureBoolLen, pushGc;
   u32 callInterp, newTbl, newArr1, newArr3, newArrN, getTbl, setTbl, getField, setField, setList;
   u32 len, concat, call, callMult, copyRets, storeRets, storeRetsMult, vararg, tforLoop, closure;
   u32 arith, neg, cmp, intrin, forPrepCheck;
@@ -4730,13 +4990,18 @@ struct HostDecls {
 static HostDecls declareHosts(IRModule& M, Vec<JitSym>& syms) {
   auto reg = [&](const char* n, void* p, u8 r, std::initializer_list<u8> ps) {
     syms.push(JitSym{n, p});
-    return addIRFunc(M, n, r, ps, false)->index;
+    IRFunc* f = addIRFunc(M, n, r, ps, false);
+    f->nothrow = true;
+    return f->index;
   };
   syms.push(JitSym{"__rv_floor", (void*)&hostFloor});
+  u32 powIdx = reg("lua_pow", (void*)&hostPow, IT_F64, {IT_F64, IT_F64});
+  M.funcs[powIdx]->isConst = true;
   return {
-      reg("lua_pow", (void*)&hostPow, IT_F64, {IT_F64, IT_F64}),
+      powIdx,
       reg("lua_gettable_num", (void*)&hostGetTblNum, IT_F64, {IT_W, IT_W, IT_F64}),
       reg("lua_settable_num", (void*)&hostSetTblNum, IT_VOID, {IT_W, IT_W, IT_F64, IT_F64}),
+      reg("lua_settable_int", (void*)&hostSetTblInt, IT_VOID, {IT_W, IT_W, IT_F64, IT_F64}),
       reg("lua_gettable_val", (void*)&hostGetTblVal, IT_W, {IT_W, IT_W, IT_F64}),
       reg("lua_settable_val", (void*)&hostSetTblVal, IT_VOID, {IT_W, IT_W, IT_F64, IT_W}),
       reg("lua_getfield_num", (void*)&hostGetFieldNum, IT_F64, {IT_W, IT_W, IT_W}),
@@ -4745,6 +5010,8 @@ static HostDecls declareHosts(IRModule& M, Vec<JitSym>& syms) {
       reg("lua_call_num0", (void*)&hostCallNum0, IT_F64, {IT_W, IT_W}),
       reg("lua_call_num", (void*)&hostCallNum, IT_F64, {IT_W, IT_W, IT_W, IT_W, IT_W}),
       reg("lua_ensure_boxlen", (void*)&hostEnsureBoxLen, IT_W, {IT_W, IT_W, IT_W, IT_W}),
+      reg("lua_ensure_boollen", (void*)&hostEnsureBoolLen, IT_W, {IT_W, IT_W, IT_W, IT_W}),
+      reg("lua_push_gc", (void*)&hostPushGc, IT_W, {IT_W, IT_W, IT_W, IT_W}),
       reg("lua_call_interp", (void*)&hostCallInterp, IT_W, {IT_W, IT_W, IT_W, IT_W}),
       reg("lua_newtable", (void*)&hostNewTbl, IT_W, {IT_W}),
       reg("lua_newarr1", (void*)&hostNewArr1, IT_W, {IT_W, IT_W}),
@@ -4815,6 +5082,7 @@ enum RegKind : u8 { RK_UNDEF = 0,
 struct NumCallSite {
   u32 pc;
   LuaClosure* calleeCl = nullptr;  // non-null for known numeric Lua call
+  LuaProto* specProto = nullptr;   // speculative numeric closure proto for anyCall (e.g., rand() in bench_mc)
   int intrinId = -1;               // >=0 for math intrinsic call
   bool anyCall = false;            // true for general boxed call (e.g. make_rng, rand, print, string.format)
   u8 retKind = RK_NUM;             // RK_UNDEF (discard), RK_NUM, or RK_ANY
@@ -4824,13 +5092,14 @@ struct NumInfo {
   std::vector<u8> paramKind, usedMask, reached, moveKind, getTblKind, setTblKind, getFieldKind;
   std::vector<std::pair<u32, u64>> gGuards;
   std::vector<LuaClosure*> callees;
-  bool retIsVoid = false, hasMultiRet = false, needsSingleCl = false, isPureLeaf = true, hasAnyCall = false;
+  bool retIsVoid = false, hasMultiRet = false, needsSingleCl = false, allUpvalsRuntime = false, isPureLeaf = true, hasAnyCall = false;
   u32 maxRetRegs = 1, maxAnyArgs = 1;
 };
 
 static bool analyzeNumeric(VM& vm, LuaProto* fn, LuaClosure* cl,
                            std::unordered_map<LuaProto*, NumInfo>& allInfo,
-                           std::unordered_map<LuaProto*, std::vector<NumCallSite>>& allCalls) {
+                           std::unordered_map<LuaProto*, std::vector<NumCallSite>>& allCalls,
+                           const std::vector<u8>* forcedParamKinds = nullptr) {
   if (fn->isVararg || fn->capturesOwnLocals || fn->code.empty() || vm.anyArithMeta)
     return false;
   // Don't force functions whose loops contain field ops without warmed-up numeric PropICs
@@ -4845,8 +5114,23 @@ static bool analyzeNumeric(VM& vm, LuaProto* fn, LuaClosure* cl,
   info.setTblKind.assign(nc, RK_NUM);
   info.getFieldKind.assign(nc, RK_NUM);
 
-  // Detect table params and pure-leaf property
+  // Detect table params (directly or transitively via calls to known closures) and pure-leaf property
+  auto protoUsesParamAsTbl = [](LuaProto* p, u32 idx) -> bool {
+    if (idx >= p->nparams)
+      return false;
+    for (const BC& bc : p->code) {
+      if ((bc.op == OP_GETTABLE || bc.op == OP_GETI || bc.op == OP_LEN || bc.op == OP_GETFIELD) && bc.b == idx)
+        return true;
+      if ((bc.op == OP_SETTABLE || bc.op == OP_SETI || bc.op == OP_SETFIELD) && bc.a == idx)
+        return true;
+    }
+    return false;
+  };
   std::vector<u8> usedAsTbl(n, 0);
+  std::vector<i32> paramSrc(n, -1);
+  std::vector<LuaProto*> regProto(n, nullptr);
+  for (u32 p = 0; p < fn->nparams; p++)
+    paramSrc[p] = (i32)p;
   for (size_t pc = 0; pc < nc; pc++) {
     const BC& bc = fn->code[pc];
     if (bc.op == OP_GETTABLE || bc.op == OP_GETI || bc.op == OP_LEN)
@@ -4855,12 +5139,41 @@ static bool analyzeNumeric(VM& vm, LuaProto* fn, LuaClosure* cl,
       usedAsTbl[bc.b] = 1;
     else if (bc.op == OP_SETTABLE || bc.op == OP_SETI || bc.op == OP_SETFIELD)
       usedAsTbl[bc.a] = 1;
+    else if (bc.op == OP_MOVE) {
+      paramSrc[bc.a] = paramSrc[bc.b];
+      regProto[bc.a] = regProto[bc.b];
+    } else if (bc.op == OP_GETUPVAL && cl && bc.b < cl->nupvals && !fn->upvalDescs[bc.b].mutated && fn->singleClosure == cl) {
+      u64 v = *cl->upvals[bc.b]->loc;
+      regProto[bc.a] = isFunc(v) ? asClosure(v)->proto : nullptr;
+      paramSrc[bc.a] = -1;
+    } else if (bc.op == OP_GETGLOBAL) {
+      u64 v = vm.globalVals[bc.b];
+      regProto[bc.a] = isFunc(v) ? asClosure(v)->proto : nullptr;
+      paramSrc[bc.a] = -1;
+    } else if (bc.op == OP_CALL) {
+      if (LuaProto* cp = regProto[bc.a]) {
+        for (u32 k = 0; k < bc.b && k < cp->nparams; k++)
+          if (paramSrc[bc.a + 1u + k] >= 0 && protoUsesParamAsTbl(cp, k))
+            usedAsTbl[(u32)paramSrc[bc.a + 1u + k]] = 1;
+      }
+      paramSrc[bc.a] = -1;
+      regProto[bc.a] = nullptr;
+    } else if (bc.op == OP_LOADK) {
+      u64 v = fn->consts[bc.b];
+      regProto[bc.a] = isFunc(v) ? asClosure(v)->proto : nullptr;
+      paramSrc[bc.a] = -1;
+    } else if (bc.op == OP_NEWTABLE || bc.op == OP_NEWARR || (bc.op >= OP_ADD && bc.op <= OP_LE)) {
+      paramSrc[bc.a] = -1;
+      regProto[bc.a] = nullptr;
+    }
     if (bc.op == OP_SETTABLE || bc.op == OP_SETI || bc.op == OP_SETFIELD || bc.op == OP_SETGLOBAL ||
         bc.op == OP_SETUPVAL || bc.op == OP_NEWTABLE || bc.op == OP_NEWARR || bc.op == OP_CALL)
       info.isPureLeaf = false;
   }
   for (u32 p = 0; p < fn->nparams; p++)
-    if (usedAsTbl[p])
+    if (forcedParamKinds && p < forcedParamKinds->size())
+      info.paramKind[p] = (*forcedParamKinds)[p];
+    else if (usedAsTbl[p])
       info.paramKind[p] = RK_TBL;
 
   // Helper: scan ahead to infer how register `reg` written at `pc` is used
@@ -4965,9 +5278,13 @@ static bool analyzeNumeric(VM& vm, LuaProto* fn, LuaClosure* cl,
           cur[bc.a] = RK_NUM;
         else if (isBool(v))
           cur[bc.a] = RK_BOOL;
-        else
+        else if ((isFunc(v) && !asClosure(v)->proto->capturesOwnLocals) || cfuncToIntrin(v) >= 0) {
+          cur[bc.a] = RK_FN;
+          cfn[bc.a] = v;
+        } else
           cur[bc.a] = RK_ANY;
-        cfn[bc.a] = 0;
+        if (cur[bc.a] != RK_FN)
+          cfn[bc.a] = 0;
       } else if (bc.op == OP_MOVE) {
         cur[bc.a] = cur[bc.b];
         cfn[bc.a] = cfn[bc.b];
@@ -4981,33 +5298,41 @@ static bool analyzeNumeric(VM& vm, LuaProto* fn, LuaClosure* cl,
           cfn[bc.a] = 0;
         }
       } else if (bc.op == OP_GETUPVAL) {
-        if (!cl || bc.b >= cl->nupvals)
-          return false;
-        const UpvalDesc& ud = fn->upvalDescs[bc.b];
-        u64 v = *cl->upvals[bc.b]->loc;
-        if (!ud.mutated && fn->singleClosure == cl) {
-          info.needsSingleCl = true;
-          if (isNum(v)) {
-            cur[bc.a] = RK_NUM;
-            cfn[bc.a] = 0;
-          } else if (isBool(v)) {
-            cur[bc.a] = RK_BOOL;
-            cfn[bc.a] = 0;
-          } else if (isTbl(v)) {
-            cur[bc.a] = RK_TBL;
-            cfn[bc.a] = 0;
-          } else if (cfuncToIntrin(v) >= 0 || (isFunc(v) && !asClosure(v)->proto->capturesOwnLocals)) {
-            cur[bc.a] = RK_FN;
-            cfn[bc.a] = v;
-          } else {
-            cur[bc.a] = RK_ANY;
-            cfn[bc.a] = 0;
-          }
-        } else if (isNum(v)) {
+        if (!cl) {
+          if (bc.b >= fn->upvalDescs.size())
+            return false;
+          info.allUpvalsRuntime = true;
           cur[bc.a] = RK_NUM;
           cfn[bc.a] = 0;
-        } else
-          return false;
+        } else {
+          if (bc.b >= cl->nupvals)
+            return false;
+          const UpvalDesc& ud = fn->upvalDescs[bc.b];
+          u64 v = *cl->upvals[bc.b]->loc;
+          if (!ud.mutated && fn->singleClosure == cl) {
+            info.needsSingleCl = true;
+            if (isNum(v)) {
+              cur[bc.a] = RK_NUM;
+              cfn[bc.a] = 0;
+            } else if (isBool(v)) {
+              cur[bc.a] = RK_BOOL;
+              cfn[bc.a] = 0;
+            } else if (isTbl(v)) {
+              cur[bc.a] = RK_TBL;
+              cfn[bc.a] = 0;
+            } else if (cfuncToIntrin(v) >= 0 || (isFunc(v) && !asClosure(v)->proto->capturesOwnLocals)) {
+              cur[bc.a] = RK_FN;
+              cfn[bc.a] = v;
+            } else {
+              cur[bc.a] = RK_ANY;
+              cfn[bc.a] = 0;
+            }
+          } else if (isNum(v)) {
+            cur[bc.a] = RK_NUM;
+            cfn[bc.a] = 0;
+          } else
+            return false;
+        }
       } else if (bc.op == OP_SETUPVAL) {
         // Must store numeric
       } else if (bc.op == OP_NEWTABLE) {
@@ -5071,8 +5396,12 @@ static bool analyzeNumeric(VM& vm, LuaProto* fn, LuaClosure* cl,
     auto use = [&](u32 r, u8 k) { info.usedMask[r] |= (u8)(1u << k); };
     if (bc.op == OP_LOADK) {
       u64 v = fn->consts[bc.b];
-      use(bc.a, isNum(v) ? RK_NUM : isBool(v) ? RK_BOOL
-                                              : RK_ANY);
+      if (isNum(v))
+        use(bc.a, RK_NUM);
+      else if (isBool(v))
+        use(bc.a, RK_BOOL);
+      else if (!((isFunc(v) && !asClosure(v)->proto->capturesOwnLocals) || cfuncToIntrin(v) >= 0))
+        use(bc.a, RK_ANY);
     } else if (bc.op == OP_MOVE) {
       u8 k = cur[bc.b];
       if (k < RK_NUM || k > RK_ANY)
@@ -5090,8 +5419,8 @@ static bool analyzeNumeric(VM& vm, LuaProto* fn, LuaClosure* cl,
         use(bc.a, RK_ANY);
     } else if (bc.op == OP_GETUPVAL) {
       const UpvalDesc& ud = fn->upvalDescs[bc.b];
-      u64 v = *cl->upvals[bc.b]->loc;
-      if (!ud.mutated && fn->singleClosure == cl) {
+      if (!info.allUpvalsRuntime && !ud.mutated && cl && fn->singleClosure == cl) {
+        u64 v = *cl->upvals[bc.b]->loc;
         if (isNum(v))
           use(bc.a, RK_NUM);
         else if (isBool(v))
@@ -5197,13 +5526,13 @@ static bool analyzeNumeric(VM& vm, LuaProto* fn, LuaClosure* cl,
           for (u32 k = 0; k < want; k++)
             if (cur[bc.a + 1u + k] != RK_NUM)
               return false;
-          calls.push_back({(u32)pc, nullptr, iid, false, RK_NUM, {}});
+          calls.push_back({(u32)pc, nullptr, nullptr, iid, false, RK_NUM, {}});
           use(bc.a, RK_NUM);
         } else if (isFunc(fv)) {
           LuaClosure* ccl = asClosure(fv);
           if (ccl->proto->nparams != bc.b)
             return false;
-          calls.push_back({(u32)pc, ccl, -1, false, RK_NUM, {}});
+          calls.push_back({(u32)pc, ccl, nullptr, -1, false, RK_NUM, {}});
           use(bc.a, RK_NUM);
           info.callees.push_back(ccl);
         } else
@@ -5254,21 +5583,105 @@ static bool analyzeNumeric(VM& vm, LuaProto* fn, LuaClosure* cl,
   if (seenVoidRet && !seenValRet)
     info.retIsVoid = true;
 
+  // Identify speculative numeric closure targets for `anyCall` sites (e.g., `rand = make_rng(...)` in scimark)
+  auto factoryReturnedProto = [](LuaProto* fp) -> LuaProto* {
+    if (!fp || fp->subProtos.empty())
+      return nullptr;
+    std::vector<LuaProto*> regCl(fp->nregs, nullptr);
+    LuaProto* retP = nullptr;
+    for (const BC& bc : fp->code) {
+      if (bc.op == OP_CLOSURE && bc.b < fp->subProtos.size())
+        regCl[bc.a] = fp->subProtos[bc.b];
+      else if (bc.op == OP_MOVE)
+        regCl[bc.a] = regCl[bc.b];
+      else if (bc.op == OP_RET && bc.b == 1 && regCl[bc.a]) {
+        if (retP && retP != regCl[bc.a])
+          return nullptr;
+        retP = regCl[bc.a];
+      }
+    }
+    return retP;
+  };
+  std::vector<LuaProto*> regSpec(n, nullptr), regFactory(n, nullptr), specToAnalyze;
+  std::unordered_map<u32, size_t> callIdxAt;
+  for (size_t i = 0; i < calls.size(); i++)
+    callIdxAt[calls[i].pc] = i;
+  for (size_t pc = 0; pc < nc; pc++) {
+    const BC& bc = fn->code[pc];
+    if (bc.op == OP_MOVE) {
+      regSpec[bc.a] = regSpec[bc.b];
+      regFactory[bc.a] = regFactory[bc.b];
+    } else if (bc.op == OP_GETUPVAL && cl && bc.b < cl->nupvals && !fn->upvalDescs[bc.b].mutated && fn->singleClosure == cl) {
+      u64 v = *cl->upvals[bc.b]->loc;
+      regFactory[bc.a] = isFunc(v) ? asClosure(v)->proto : nullptr;
+      regSpec[bc.a] = nullptr;
+    } else if (bc.op == OP_GETGLOBAL) {
+      u64 v = vm.globalVals[bc.b];
+      regFactory[bc.a] = isFunc(v) ? asClosure(v)->proto : nullptr;
+      regSpec[bc.a] = nullptr;
+    } else if (bc.op == OP_CALL) {
+      if (auto it = callIdxAt.find((u32)pc); it != callIdxAt.end()) {
+        NumCallSite& cs = calls[it->second];
+        if (cs.anyCall && (cs.retKind == RK_NUM || cs.retKind == RK_UNDEF)) {
+          const CallIC& cic = fn->callICs[(size_t)bc.c];
+          LuaProto* cand = nullptr;
+          if (!cic.mega && cic.count > 0 && isFunc(cic.targets[0]))
+            cand = asClosure(cic.targets[0])->proto;
+          else if (regSpec[bc.a])
+            cand = regSpec[bc.a];
+          if (cand && cand != fn && !cand->capturesOwnLocals && !cand->isVararg && cand->nparams == bc.b) {
+            cs.specProto = cand;
+            specToAnalyze.push_back(cand);
+          }
+        }
+      }
+      LuaProto* rp = regFactory[bc.a] ? factoryReturnedProto(regFactory[bc.a]) : nullptr;
+      regSpec[bc.a] = rp;
+      regFactory[bc.a] = nullptr;
+    } else if (bc.op == OP_LOADK || bc.op == OP_NEWTABLE || bc.op == OP_NEWARR || bc.op == OP_GETTABLE ||
+               bc.op == OP_GETI || bc.op == OP_GETFIELD || (bc.op >= OP_ADD && bc.op <= OP_LE)) {
+      regSpec[bc.a] = nullptr;
+      regFactory[bc.a] = nullptr;
+    }
+  }
+
   allInfo[fn] = info;
   allCalls[fn] = calls;
   for (LuaClosure* ccl : info.callees)
     if (!allInfo.count(ccl->proto) && !analyzeNumeric(vm, ccl->proto, ccl, allInfo, allCalls))
       return false;
-  for (const NumCallSite& cs : calls) {
-    if (!cs.calleeCl)
-      continue;
-    const BC& bc = fn->code[cs.pc];
-    const NumInfo& ci = allInfo[cs.calleeCl->proto];
-    if (ci.hasMultiRet)
-      return false;
-    for (u32 k = 0; k < cs.calleeCl->proto->nparams; k++)
-      if (st[cs.pc][bc.a + 1u + k] != ci.paramKind[k])
+  for (LuaProto* sp : specToAnalyze) {
+    if (!allInfo.count(sp)) {
+      auto savedInfo = allInfo;
+      auto savedCalls = allCalls;
+      if (!analyzeNumeric(vm, sp, nullptr, allInfo, allCalls)) {
+        allInfo = std::move(savedInfo);
+        allCalls = std::move(savedCalls);
+      }
+    }
+  }
+  for (NumCallSite& cs : allCalls[fn]) {
+    if (cs.calleeCl) {
+      const BC& bc = fn->code[cs.pc];
+      const NumInfo& ci = allInfo[cs.calleeCl->proto];
+      if (ci.hasMultiRet)
         return false;
+      for (u32 k = 0; k < cs.calleeCl->proto->nparams; k++)
+        if (st[cs.pc][bc.a + 1u + k] != ci.paramKind[k])
+          return false;
+    } else if (cs.specProto) {
+      auto it = allInfo.find(cs.specProto);
+      if (it == allInfo.end() || it->second.hasMultiRet || it->second.needsSingleCl) {
+        cs.specProto = nullptr;
+        continue;
+      }
+      bool okA = true;
+      for (u32 k = 0; k < cs.specProto->nparams; k++)
+        if (k >= cs.argKinds.size() || cs.argKinds[k] != it->second.paramKind[k])
+          okA = false;
+      if (!okA)
+        cs.specProto = nullptr;
+    }
   }
   return true;
 }
@@ -5311,20 +5724,363 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
     gcFrameSlot = B.slot(entry, (u32)sizeof(GcFrame));
     rootBufSlot = B.slot(entry, (u32)gcRootRegs.size() * 16);
     Inst* gcTopAddr = B.cW(entry, (i64)(uintptr_t)&vm.gcTop);
-    savedGcPrev = B.ld(entry, gcTopAddr, IT_W, TC_INT + 3);
+    savedGcPrev = B.ld(entry, gcTopAddr, IT_W, TC_VM_STATE);
     B.st(entry, f->emitEnd(entry, Op::Add, IT_W, B.L, gcFrameSlot, B.cW(entry, (i64)offsetof(GcFrame, prev))), savedGcPrev, TC_INT + 3);
     B.st(entry, f->emitEnd(entry, Op::Add, IT_W, B.L, gcFrameSlot, B.cW(entry, (i64)offsetof(GcFrame, roots))), rootBufSlot, TC_INT + 3);
     B.st(entry, f->emitEnd(entry, Op::Add, IT_W, B.L, gcFrameSlot, B.cW(entry, (i64)offsetof(GcFrame, nroots))), B.cW(entry, 0), TC_INT + 3);
-    B.st(entry, gcTopAddr, gcFrameSlot, TC_INT + 3);
+    B.st(entry, gcTopAddr, gcFrameSlot, TC_VM_STATE);
+  }
+  auto bmap = buildBlocks(f, fn->code);
+  // Detect private non-escaping local numeric tables anywhere outside loops
+  // (e.g., p/q/s in fannkuchredux; x/y/val/col/row in scimark bench_sparse).
+  size_t nc = fn->code.size();
+  std::vector<u8> inLoop(nc, 0);
+  for (size_t pc = 0; pc < nc; pc++) {
+    const BC& bc = fn->code[pc];
+    if (bc.op == OP_JMP || bc.op == OP_JMPF || bc.op == OP_JMPT || bc.op == OP_FORLOOP || bc.op == OP_TFORLOOP) {
+      ptrdiff_t tgt = (ptrdiff_t)pc + 1 + bc.c;
+      if (tgt >= 0 && (size_t)tgt <= pc)
+        for (size_t j = (size_t)tgt; j <= pc; j++)
+          inLoop[j] = 1;
+    }
+  }
+  std::vector<Inst*> privArrS(fn->nregs, nullptr), privLenS(fn->nregs, nullptr);
+  for (size_t pc = 0; pc < nc; pc++) {
+    if (!info.reached[pc] || inLoop[pc] || fn->code[pc].op != OP_NEWTABLE)
+      continue;
+    u32 tmp = fn->code[pc].a;
+    u32 r = tmp;
+    size_t defPc = pc;
+    bool viaMove = false;
+    if (pc + 1 < nc && info.reached[pc + 1] && !inLoop[pc + 1] && !bmap[pc + 1] &&
+        fn->code[pc + 1].op == OP_MOVE && info.moveKind[pc + 1] == RK_TBL && fn->code[pc + 1].b == tmp) {
+      r = fn->code[pc + 1].a;
+      defPc = pc + 1;
+      viaMove = (r != tmp);
+    }
+    if (r < fn->nparams || !tblS[r] || privArrS[r])
+      continue;
+    // Check `tmp` does not escape after `defPc` when moved to `r`
+    if (viaMove) {
+      bool tmpSafe = false, tmpEsc = false;
+      for (size_t j = defPc + 1; j < nc; j++) {
+        if (bmap[j])
+          break;
+        const BC& nb = fn->code[j];
+        if ((nb.op == OP_MOVE && nb.b == tmp) ||
+            ((nb.op == OP_GETTABLE || nb.op == OP_GETI || nb.op == OP_LEN || nb.op == OP_GETFIELD) && nb.b == tmp) ||
+            ((nb.op == OP_SETTABLE || nb.op == OP_SETI || nb.op == OP_SETFIELD) && (nb.a == tmp || (u32)nb.c == tmp)) ||
+            ((nb.op == OP_SETGLOBAL || nb.op == OP_SETUPVAL) && nb.a == tmp)) {
+          tmpEsc = true;
+          break;
+        }
+        if (nb.op == OP_CALL) {
+          for (u32 k = 0; k <= nb.b; k++)
+            if (nb.a + k == tmp)
+              tmpEsc = true;
+          if (tmpEsc)
+            break;
+        }
+        if (nb.op == OP_JMP || nb.op == OP_JMPF || nb.op == OP_JMPT || nb.op == OP_FORPREP || nb.op == OP_FORLOOP || nb.op == OP_RET)
+          break;
+        if (nb.op == OP_NEWTABLE && nb.a == tmp) {
+          tmpSafe = true;
+          break;
+        }
+        if (nb.op == OP_MOVE && nb.a == tmp && nb.b != tmp) {
+          tmpSafe = true;
+          break;
+        }
+      }
+      if (tmpEsc)
+        continue;
+      if (!tmpSafe) {
+        // Verify `tmp` is never read anywhere in the rest of the function
+        for (size_t j = defPc + 1; j < nc && !tmpEsc; j++) {
+          if (!info.reached[j])
+            continue;
+          const BC& nb = fn->code[j];
+          if ((nb.op == OP_MOVE && nb.b == tmp) ||
+              ((nb.op == OP_GETTABLE || nb.op == OP_GETI || nb.op == OP_LEN || nb.op == OP_GETFIELD) && nb.b == tmp) ||
+              ((nb.op == OP_SETTABLE || nb.op == OP_SETI || nb.op == OP_SETFIELD) && (nb.a == tmp || (u32)nb.c == tmp)) ||
+              ((nb.op == OP_SETGLOBAL || nb.op == OP_SETUPVAL) && nb.a == tmp))
+            tmpEsc = true;
+          else if (nb.op == OP_CALL)
+            for (u32 k = 0; k <= nb.b; k++)
+              if (nb.a + k == tmp)
+                tmpEsc = true;
+        }
+        if (tmpEsc)
+          continue;
+      }
+    }
+    // Verify `r` is never accessed as a table before `defPc`, and never redefined or escaped after `defPc`
+    bool ok = true, usedAfter = false;
+    for (size_t j = 0; j < defPc && ok; j++) {
+      if (!info.reached[j])
+        continue;
+      const BC& nb = fn->code[j];
+      if (((nb.op == OP_GETTABLE || nb.op == OP_GETI || nb.op == OP_LEN || nb.op == OP_GETFIELD) && nb.b == r) ||
+          ((nb.op == OP_SETTABLE || nb.op == OP_SETI || nb.op == OP_SETFIELD) && nb.a == r))
+        ok = false;
+    }
+    for (size_t j = defPc + 1; j < nc && ok; j++) {
+      if (!info.reached[j])
+        continue;
+      const BC& nb = fn->code[j];
+      if (nb.op == OP_NEWTABLE) {
+        if (nb.a == r)
+          ok = false;
+      } else if (nb.op == OP_MOVE) {
+        if (nb.a == r || (info.moveKind[j] == RK_TBL && nb.b == r))
+          ok = false;
+      } else if (nb.op == OP_GETTABLE || nb.op == OP_GETI) {
+        if (nb.b == r) {
+          usedAfter = true;
+          if (info.getTblKind[j] != RK_NUM)
+            ok = false;
+        }
+        if (info.getTblKind[j] == RK_TBL && nb.a == r)
+          ok = false;
+      } else if (nb.op == OP_SETTABLE || nb.op == OP_SETI) {
+        if (nb.a == r) {
+          usedAfter = true;
+          if (info.setTblKind[j] != RK_NUM)
+            ok = false;
+        }
+        if (info.setTblKind[j] == RK_TBL && (u32)nb.c == r)
+          ok = false;
+      } else if (nb.op == OP_LEN) {
+        if (nb.b == r)
+          usedAfter = true;
+      } else if (nb.op == OP_GETUPVAL || nb.op == OP_GETGLOBAL) {
+        if (nb.a == r)
+          ok = false;
+      } else if (nb.op == OP_GETFIELD) {
+        if (nb.b == r || nb.a == r)
+          ok = false;
+      } else if (nb.op == OP_SETFIELD) {
+        if (nb.a == r)
+          ok = false;
+      } else if (nb.op == OP_CALL) {
+        for (u32 k = 0; k <= nb.b; k++)
+          if (nb.a + k == r)
+            ok = false;
+      } else if (nb.op == OP_SETGLOBAL || nb.op == OP_SETUPVAL) {
+        if (nb.a == r)
+          ok = false;
+      }
+    }
+    if (ok && usedAfter) {
+      privArrS[r] = B.slot(entry);
+      privLenS[r] = B.slot(entry);
+      B.st(entry, privArrS[r], B.cW(entry, 0), TC_INT + 3);
+      B.st(entry, privLenS[r], B.cW(entry, 0), TC_INT + 3);
+    }
   }
   std::unordered_map<u32, NumCallSite> callAt;
   for (const NumCallSite& cs : calls)
     callAt[cs.pc] = cs;
-  auto bmap = buildBlocks(f, fn->code);
+  // Per-PC dataflow to classify private non-escaping integer tables (`privIsInt`: TF_INT_MODE i64*)
+  // and per-PC statically-proven exact integer registers (`pureSt[pc][r]`: 0=float/any, 1=int, 2=small const [-64,64]).
+  std::vector<u8> privIsInt(fn->nregs, 0), pureIntTbl(fn->nregs, 0);
+  for (u32 r = 0; r < fn->nregs; r++)
+    if (privArrS[r])
+      privIsInt[r] = 1;
+  auto pushSucc = [&](size_t pc, auto&& fnEdge) {
+    const BC& bc = fn->code[pc];
+    if (bc.op == OP_RET)
+      return;
+    if (bc.op == OP_JMP) {
+      fnEdge((size_t)((ptrdiff_t)pc + 1 + bc.c));
+      return;
+    }
+    if (bc.op == OP_JMPF || bc.op == OP_JMPT || bc.op == OP_FORPREP || bc.op == OP_FORLOOP || bc.op == OP_TFORLOOP)
+      fnEdge((size_t)((ptrdiff_t)pc + 1 + bc.c));
+    if (pc + 1 < nc)
+      fnEdge(pc + 1);
+  };
+  // 1) Per-PC `flSt[pc][r]` (0=int, 1=may-float) to determine `privIsInt[t]`
+  for (int outer = 0, tblChg = 1; tblChg && outer < 8; outer++) {
+    tblChg = 0;
+    std::vector<std::vector<u8>> flSt(nc, std::vector<u8>(fn->nregs, 0));
+    std::vector<u8> flVis(nc, 0);
+    flVis[0] = 1;
+    for (u32 p = 0; p < fn->nparams; p++)
+      flSt[0][p] = 1;
+    for (int it = 0, chg = 1; chg && it < 32; it++) {
+      chg = 0;
+      for (size_t pc = 0; pc < nc; pc++) {
+        if (!info.reached[pc] || !flVis[pc])
+          continue;
+        auto cur = flSt[pc];
+        const BC& bc = fn->code[pc];
+        if (bc.op == OP_LOADK) {
+          u64 v = fn->consts[bc.b];
+          u8 mf = 1;
+          if (isNum(v)) {
+            double d = asNum(v);
+            i64 di = (i64)d;
+            mf = ((double)di == d && di >= -(1LL << 30) && di <= (1LL << 30)) ? 0 : 1;
+          }
+          cur[bc.a] = mf;
+        } else if (bc.op == OP_MOVE) {
+          if (info.moveKind[pc] == RK_NUM)
+            cur[bc.a] = cur[bc.b];
+        } else if (bc.op == OP_ADD || bc.op == OP_SUB || bc.op == OP_MUL || bc.op == OP_MOD) {
+          cur[bc.a] = (u8)(cur[bc.b] | cur[(u32)bc.c]);
+        } else if (bc.op == OP_NEG) {
+          cur[bc.a] = cur[bc.b];
+        } else if (bc.op == OP_DIV || bc.op == OP_POW || bc.op == OP_GETFIELD || bc.op == OP_GETGLOBAL ||
+                   bc.op == OP_GETUPVAL || bc.op == OP_LEN) {
+          cur[bc.a] = 1;
+        } else if (bc.op == OP_INTRIN) {
+          cur[bc.a] = (bc.c == IN_FLOOR) ? 0 : 1;
+        } else if (bc.op == OP_CALL) {
+          auto cit = callAt.find((u32)pc);
+          cur[bc.a] = (cit != callAt.end() && cit->second.intrinId == IN_FLOOR) ? 0 : 1;
+        } else if (bc.op == OP_FORPREP || bc.op == OP_FORLOOP) {
+          cur[bc.a] = (u8)(cur[bc.a] | cur[bc.a + 2u]);
+        } else if (bc.op == OP_GETTABLE || bc.op == OP_GETI) {
+          if (info.getTblKind[pc] == RK_NUM)
+            cur[bc.a] = privIsInt[bc.b] ? 0 : 1;
+        } else if (bc.op == OP_SETTABLE || bc.op == OP_SETI) {
+          if (privIsInt[bc.a] && cur[(u32)bc.c]) {
+            privIsInt[bc.a] = 0;
+            tblChg = 1;
+          }
+        }
+        pushSucc(pc, [&](size_t s) {
+          if (s >= nc)
+            return;
+          if (!flVis[s]) {
+            flVis[s] = 1;
+            flSt[s] = cur;
+            chg = 1;
+          } else {
+            for (u32 r = 0; r < fn->nregs; r++)
+              if ((flSt[s][r] | cur[r]) != flSt[s][r]) {
+                flSt[s][r] |= cur[r];
+                chg = 1;
+              }
+          }
+        });
+      }
+    }
+  }
+  // 2) Per-PC `pureSt[pc][r]` (0=float/any, 1=exact i64 in [-2^48,2^48], 2=small const [-64,64])
+  // and `pureIntTbl[t]` (`privIsInt` tables whose every store is statically pure int).
+  for (u32 r = 0; r < fn->nregs; r++)
+    if (privIsInt[r])
+      pureIntTbl[r] = 1;
+  std::vector<std::vector<u8>> pureSt(nc, std::vector<u8>(fn->nregs, 0)), pureOut(nc, std::vector<u8>(fn->nregs, 0));
+  for (int outer = 0, tblChg = 1; tblChg && outer < 8; outer++) {
+    tblChg = 0;
+    for (size_t pc = 0; pc < nc; pc++) {
+      std::fill(pureSt[pc].begin(), pureSt[pc].end(), 0);
+      std::fill(pureOut[pc].begin(), pureOut[pc].end(), 0);
+    }
+    std::vector<u8> pVis(nc, 0);
+    pVis[0] = 1;
+    for (int it = 0, chg = 1; chg && it < 32; it++) {
+      chg = 0;
+      for (size_t pc = 0; pc < nc; pc++) {
+        if (!info.reached[pc] || !pVis[pc])
+          continue;
+        auto cur = pureSt[pc];
+        const BC& bc = fn->code[pc];
+        if (bc.op == OP_LOADK) {
+          u64 v = fn->consts[bc.b];
+          u8 pk = 0;
+          if (isNum(v)) {
+            double d = asNum(v);
+            i64 di = (i64)d;
+            if ((double)di == d) {
+              if (di >= -64 && di <= 64)
+                pk = 2;
+              else if (di >= -(1LL << 24) && di <= (1LL << 24))
+                pk = 1;
+            }
+          }
+          cur[bc.a] = pk;
+        } else if (bc.op == OP_MOVE) {
+          if (info.moveKind[pc] == RK_NUM)
+            cur[bc.a] = cur[bc.b];
+        } else if (bc.op == OP_ADD || bc.op == OP_SUB) {
+          cur[bc.a] = (cur[bc.b] > 0 && cur[(u32)bc.c] > 0 && (cur[bc.b] == 2 || cur[(u32)bc.c] == 2)) ? 1 : 0;
+        } else if (bc.op == OP_NEG) {
+          cur[bc.a] = cur[bc.b];
+        } else if (bc.op == OP_FORPREP || bc.op == OP_FORLOOP) {
+          cur[bc.a] = (cur[bc.a] > 0 && cur[bc.a + 2u] == 2) ? 1 : 0;
+        } else if (bc.op == OP_GETTABLE || bc.op == OP_GETI) {
+          if (info.getTblKind[pc] == RK_NUM)
+            cur[bc.a] = pureIntTbl[bc.b] ? 1 : 0;
+        } else if (bc.op == OP_SETTABLE || bc.op == OP_SETI) {
+          if (pureIntTbl[bc.a] && cur[(u32)bc.c] == 0) {
+            pureIntTbl[bc.a] = 0;
+            tblChg = 1;
+          }
+        } else if (bc.op != OP_CLOSE && bc.op != OP_JMP && bc.op != OP_JMPF && bc.op != OP_JMPT &&
+                   bc.op != OP_SETFIELD && bc.op != OP_SETGLOBAL && bc.op != OP_SETUPVAL && bc.op != OP_RET) {
+          cur[bc.a] = 0;
+        }
+        pureOut[pc] = cur;
+        pushSucc(pc, [&](size_t s) {
+          if (s >= nc)
+            return;
+          if (!pVis[s]) {
+            pVis[s] = 1;
+            pureSt[s] = cur;
+            chg = 1;
+          } else {
+            for (u32 r = 0; r < fn->nregs; r++) {
+              u8 nv = std::min(pureSt[s][r], cur[r]);
+              if (nv != pureSt[s][r]) {
+                pureSt[s][r] = nv;
+                chg = 1;
+              }
+            }
+          }
+        });
+      }
+    }
+  }
+  std::vector<Inst*> intS(fn->nregs, nullptr);
+  for (size_t pc = 0; pc < nc; pc++) {
+    if (!info.reached[pc])
+      continue;
+    for (u32 r = 0; r < fn->nregs; r++) {
+      if (!intS[r] && (pureSt[pc][r] > 0 || pureOut[pc][r] > 0)) {
+        intS[r] = B.slot(entry);
+        B.st(entry, intS[r], B.cW(entry, 0), TC_INT + 3);
+      }
+    }
+  }
+
+  auto syncPrivTbl = [&](Block* b, u32 tR) {
+    if (!privArrS[tR])
+      return;
+    u32 wantFlag = privIsInt[tR] ? TF_INT_MODE : TF_NUM_MODE;
+    Inst* tp = f->emitEnd(b, Op::And, IT_W, B.L, B.ld(b, tblS[tR], IT_W, TC_INT + 3), B.cW(b, (i64)PAYLOAD));
+    Inst* fl = B.ld(b, f->emitEnd(b, Op::Add, IT_W, B.L, tp, B.cW(b, (i64)offsetof(TableHdr, flags))), IT_W, TC_TBL_META, 4);
+    Inst* isM = f->emitEnd(b, Op::Ne, IT_W, B.L, f->emitEnd(b, Op::And, IT_W, B.L, fl, B.cW(b, (i64)wantFlag)), B.cW(b, 0));
+    Inst* ap = B.ld(b, f->emitEnd(b, Op::Add, IT_W, B.L, tp, B.cW(b, (i64)offsetof(TableHdr, numArr))), IT_W, TC_TBL_HDR);
+    Inst* al = B.ld(b, f->emitEnd(b, Op::Add, IT_W, B.L, tp, B.cW(b, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
+    B.st(b, privArrS[tR], f->emitEnd(b, Op::Select, IT_W, B.L, isM, ap, B.cW(b, 0)), TC_INT + 3);
+    B.st(b, privLenS[tR], f->emitEnd(b, Op::Select, IT_W, B.L, isM, al, B.cW(b, 0)), TC_INT + 3);
+  };
+
   irEmitBr(f, entry, bmap[0], B.L);
 
   auto ldN = [&](Block* b, u32 r) { return B.ld(b, numS[r], IT_F64, TC_FLOAT + 3); };
   auto stN = [&](Block* b, u32 r, Inst* v) { B.st(b, numS[r], v, TC_FLOAT + 3); };
+  auto ldI = [&](Block* b, u32 r) { return B.ld(b, intS[r], IT_W, TC_INT + 3); };
+  auto stI = [&](Block* b, u32 r, Inst* iv) {
+    B.st(b, intS[r], iv, TC_INT + 3);
+    Inst* fv = f->emitEnd(b, Op::IToF, IT_F64, B.L, iv);
+    fv->sign = true;
+    B.st(b, numS[r], fv, TC_FLOAT + 3);
+  };
   auto ldB = [&](Block* b, u32 r) { return B.ld(b, boolS[r], IT_W, TC_INT + 3); };
   auto stB = [&](Block* b, u32 r, Inst* v) { B.st(b, boolS[r], v, TC_INT + 3); };
   auto ldT = [&](Block* b, u32 r) { return B.ld(b, tblS[r], IT_W, TC_INT + 3); };
@@ -5345,7 +6101,7 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
   };
   auto emitNumRet = [&](Block* b, Inst* fv) {
     if (gcFrameSlot)
-      B.st(b, B.cW(b, (i64)(uintptr_t)&vm.gcTop), savedGcPrev, TC_INT + 3);
+      B.st(b, B.cW(b, (i64)(uintptr_t)&vm.gcTop), savedGcPrev, TC_VM_STATE);
     f->emitEnd(b, Op::Ret, IT_VOID, B.L, fv);
   };
 
@@ -5397,19 +6153,48 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
     if (lp.op != OP_FORLOOP || lp.a != prep.a || (size_t)((ptrdiff_t)lpc + 1 + lp.c) != pc + 1)
       return;
     u32 iv = prep.a;
-    // Also try hoisting write-only `for k = start, lim, step do t[k] = constBool end` (nsieve!)
-    auto tryHoistBoolWrite = [&]() -> bool {
-      if (lpc != pc + 3)
+    // Match `for k = ..., ..., ... do t[k] = constBool end` (allowing optional OP_MOVE after OP_LOADK)
+    auto matchBoolSetLoop = [&](size_t prepPc, u32& outTbl, u8& outEnc, u64& outRaw, size_t& outAfter) -> bool {
+      const BC& pr = fn->code[prepPc];
+      if (pr.op != OP_FORPREP)
         return false;
-      const BC& b1 = fn->code[pc + 1];
-      const BC& b2 = fn->code[pc + 2];
+      size_t af = (size_t)((ptrdiff_t)prepPc + 1 + pr.c);
+      if (af < prepPc + 4 || af > prepPc + 5 || af > fn->code.size())
+        return false;
+      const BC& lpB = fn->code[af - 1];
+      if (lpB.op != OP_FORLOOP || lpB.a != pr.a || (size_t)((ptrdiff_t)(af - 1) + 1 + lpB.c) != prepPc + 1)
+        return false;
+      const BC& b1 = fn->code[prepPc + 1];
       if (b1.op != OP_LOADK || !isBool(fn->consts[b1.b]))
         return false;
-      if (b2.op != OP_SETTABLE || info.setTblKind[pc + 2] != RK_BOOL || b2.b != iv || (u32)b2.c != b1.a)
+      u32 valReg = b1.a;
+      size_t stPc = prepPc + 2;
+      if (af == prepPc + 5) {
+        const BC& mv = fn->code[prepPc + 2];
+        if (mv.op != OP_MOVE || mv.b != valReg)
+          return false;
+        valReg = mv.a;
+        stPc = prepPc + 3;
+      }
+      const BC& b2 = fn->code[stPc];
+      if (b2.op != OP_SETTABLE || info.setTblKind[stPc] != RK_BOOL || b2.b != pr.a || (u32)b2.c != valReg)
         return false;
-      u32 tR = b2.a;
-      u64 bval = fn->consts[b1.b];
-      if (tR == iv || tR == iv + 1 || tR == iv + 2 || tR == b1.a)
+      if (b2.a == pr.a || b2.a == pr.a + 1 || b2.a == pr.a + 2 || b2.a == b1.a || b2.a == valReg)
+        return false;
+      outTbl = b2.a;
+      outRaw = fn->consts[b1.b];
+      outEnc = (outRaw == VAL_TRUE) ? 2 : 1;
+      outAfter = af;
+      return true;
+    };
+
+    // Also try hoisting write-only `for k = start, lim, step do t[k] = constBool end` into compact 1-byte boolArr!
+    auto tryHoistBoolWrite = [&]() -> bool {
+      u32 tR = 0;
+      u8 bEnc = 0;
+      u64 rawB = 0;
+      size_t afB = 0;
+      if (!matchBoolSetLoop(pc, tR, bEnc, rawB, afB))
         return false;
       Block *slowBB = f->newBlock(nullptr), *chkBB = f->newBlock(nullptr), *fPre = f->newBlock(nullptr), *fHead = f->newBlock(nullptr);
       Inst *sF = ldN(cur, iv), *lF = ldN(cur, iv + 1), *stF = ldN(cur, iv + 2), *c1 = B.cF(cur, 1.0);
@@ -5425,29 +6210,31 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
       ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FEq, IT_W, B.L, sB, sF));
       ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FEq, IT_W, B.L, lB, lF));
       ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FEq, IT_W, B.L, stB, stF));
-      irEmitCondBr(f, cur, ok, chkBB, slowBB, B.L);
+      irEmitCondBrProb(f, cur, ok, chkBB, slowBB, B.L, PROB_LIKELY);
       Inst* tv = ldT(chkBB, tR);
       Inst* isT = f->emitEnd(chkBB, Op::Eq, IT_W, B.L, f->emitEnd(chkBB, Op::And, IT_W, B.L, tv, B.cW(chkBB, (i64)TAG_MASK)), B.cW(chkBB, (i64)TAG_TBL));
       Block* chkT = f->newBlock(nullptr);
-      irEmitCondBr(f, chkBB, isT, chkT, slowBB, B.L);
+      irEmitCondBrProb(f, chkBB, isT, chkT, slowBB, B.L, PROB_LIKELY);
       Inst* tp = f->emitEnd(chkT, Op::And, IT_W, B.L, tv, B.cW(chkT, (i64)PAYLOAD));
-      Inst* fl = B.ld(chkT, f->emitEnd(chkT, Op::Add, IT_W, B.L, tp, B.cW(chkT, (i64)offsetof(TableHdr, flags))), IT_W, TC_INT + 2, 4);
-      Inst* ap = B.ld(chkT, f->emitEnd(chkT, Op::Add, IT_W, B.L, tp, B.cW(chkT, (i64)offsetof(TableHdr, boxArr))), IT_W, TC_INT + 3);
-      Inst* al = B.ld(chkT, f->emitEnd(chkT, Op::Add, IT_W, B.L, tp, B.cW(chkT, (i64)offsetof(TableHdr, boxLen))), IT_W, TC_INT + 3);
-      Inst* okA = f->emitEnd(chkT, Op::And, IT_W, B.L,
-                             f->emitEnd(chkT, Op::Eq, IT_W, B.L, f->emitEnd(chkT, Op::And, IT_W, B.L, fl, B.cW(chkT, (i64)(TF_HAS_META | TF_NUM_MODE | TF_PROTO))), B.cW(chkT, 0)),
+      Inst* fl = B.ld(chkT, f->emitEnd(chkT, Op::Add, IT_W, B.L, tp, B.cW(chkT, (i64)offsetof(TableHdr, flags))), IT_W, TC_TBL_META, 4);
+      Inst* ap = B.ld(chkT, f->emitEnd(chkT, Op::Add, IT_W, B.L, tp, B.cW(chkT, (i64)offsetof(TableHdr, boolArr))), IT_W, TC_TBL_HDR);
+      Inst* al = B.ld(chkT, f->emitEnd(chkT, Op::Add, IT_W, B.L, tp, B.cW(chkT, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
+      Inst* modeOk = f->emitEnd(chkT, Op::Eq, IT_W, B.L,
+                                f->emitEnd(chkT, Op::And, IT_W, B.L, fl, B.cW(chkT, (i64)(TF_HAS_META | TF_NUM_MODE | TF_PROTO | TF_BOOL_MODE))),
+                                B.cW(chkT, (i64)TF_BOOL_MODE));
+      Inst* okA = f->emitEnd(chkT, Op::And, IT_W, B.L, modeOk,
                              f->emitEnd(chkT, Op::And, IT_W, B.L, f->emitEnd(chkT, Op::Ne, IT_W, B.L, ap, B.cW(chkT, 0)), f->emitEnd(chkT, Op::LeS, IT_W, B.L, lI, al)));
       Block *growChk = f->newBlock(nullptr), *gotPtr = f->newBlock(nullptr);
       Inst* apSlot = B.slot(chkT);
-      irEmitCondBr(f, chkT, okA, gotPtr, growChk, B.L);
+      irEmitCondBrProb(f, chkT, okA, gotPtr, growChk, B.L, PROB_LIKELY);
       B.st(gotPtr, apSlot, ap, TC_INT + 3);
       irEmitBr(f, gotPtr, fPre, B.L);
-      // If step == 1 and table is plain, pre-reserve boxArr[1..lI] once (fast init loop in nsieve!)
+      // If step == 1 and table is plain, pre-reserve 1-byte boolArr[1..lI] once (fast init loop in nsieve!)
       Block* doGrow = f->newBlock(nullptr);
-      irEmitCondBr(f, growChk, f->emitEnd(growChk, Op::Eq, IT_W, B.L, stI, B.cW(growChk, 1)), doGrow, slowBB, B.L);
-      Inst* gp = B.call(doGrow, H.ensureBoxLen, IT_W, {vmArg, tv, sI, lI});
+      irEmitCondBrProb(f, growChk, f->emitEnd(growChk, Op::Eq, IT_W, B.L, stI, B.cW(growChk, 1)), doGrow, slowBB, B.L, PROB_LIKELY);
+      Inst* gp = B.call(doGrow, H.ensureBoolLen, IT_W, {vmArg, tv, sI, lI});
       Block* growOk = f->newBlock(nullptr);
-      irEmitCondBr(f, doGrow, f->emitEnd(doGrow, Op::Ne, IT_W, B.L, gp, B.cW(doGrow, 0)), growOk, slowBB, B.L);
+      irEmitCondBrProb(f, doGrow, f->emitEnd(doGrow, Op::Ne, IT_W, B.L, gp, B.cW(doGrow, 0)), growOk, slowBB, B.L, PROB_LIKELY);
       B.st(growOk, apSlot, gp, TC_INT + 3);
       irEmitBr(f, growOk, fPre, B.L);
       Inst* idxS = B.slot(fPre);
@@ -5455,19 +6242,302 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
       B.st(fPre, idxS, f->emitEnd(fPre, Op::Sub, IT_W, B.L, sI, B.cW(fPre, 1)), TC_INT + 3);
       irEmitBr(f, fPre, fHead, B.L);
       Inst* idx = B.ld(fHead, idxS, IT_W, TC_INT + 3);
-      Inst* el = f->emitEnd(fHead, Op::Add, IT_W, B.L, apFinal, f->emitEnd(fHead, Op::Shl, IT_W, B.L, idx, B.cW(fHead, 3)));
-      B.st(fHead, el, B.cW(fHead, (i64)bval), TC_INT + 3);
+      Inst* el = f->emitEnd(fHead, Op::Add, IT_W, B.L, apFinal, idx);
+      B.st(fHead, el, B.cW(fHead, bEnc), TC_TBL_BOOL, 1);
       Inst* nxtI = f->emitEnd(fHead, Op::Add, IT_W, B.L, idx, stI);
       B.st(fHead, idxS, nxtI, TC_INT + 3);
-      irEmitCondBr(f, fHead, f->emitEnd(fHead, Op::LtS, IT_W, B.L, nxtI, lI), fHead, bmap[after], B.L);
+      irEmitCondBrProb(f, fHead, f->emitEnd(fHead, Op::LtS, IT_W, B.L, nxtI, lI), fHead, bmap[after], B.L, PROB_LOOP);
       cur = slowBB;
       return true;
     };
     if (tryHoistBoolWrite())
       return;
-    std::vector<u32> tbls, indTbls;
-    std::vector<u8> wr(fn->nregs, 0);
-    bool hasStore = false;
+
+    // Try hoisting outer `for i = start, lim, 1` over a 1-byte boolArr with inner bool-write loops (sieve!)
+    auto tryHoistBoolOuter = [&]() -> bool {
+      i32 bTbl = -1;
+      bool hasInnerBool = false;
+      std::vector<u8> wr(fn->nregs, 0);
+      for (size_t k = pc + 1; k < lpc; k++) {
+        const BC& ib = fn->code[k];
+        if (ib.op == OP_GETTABLE && info.getTblKind[k] == RK_BOOL && (u32)ib.c == iv) {
+          if (bTbl < 0)
+            bTbl = (i32)ib.b;
+          else if (bTbl != (i32)ib.b)
+            return false;
+          wr[ib.a] = 1;
+        } else if (ib.op == OP_FORPREP) {
+          u32 itR = 0;
+          u8 iEnc = 0;
+          u64 iRaw = 0;
+          size_t iafter = 0;
+          if (!matchBoolSetLoop(k, itR, iEnc, iRaw, iafter) || iafter > lpc)
+            return false;
+          if (bTbl < 0)
+            bTbl = (i32)itR;
+          else if (bTbl != (i32)itR)
+            return false;
+          hasInnerBool = true;
+          k = iafter - 1;
+        } else if (ib.op == OP_JMP || ib.op == OP_JMPF || ib.op == OP_JMPT) {
+          ptrdiff_t tgt = (ptrdiff_t)k + 1 + ib.c;
+          if (tgt <= (ptrdiff_t)k || tgt > (ptrdiff_t)lpc)
+            return false;
+        } else if (ib.op == OP_LOADK || ib.op == OP_MOVE || ib.op == OP_ADD || ib.op == OP_SUB || ib.op == OP_MUL || ib.op == OP_NOT || ib.op == OP_CLOSE) {
+          if (ib.op != OP_CLOSE)
+            wr[ib.a] = 1;
+        } else {
+          return false;
+        }
+      }
+      if (bTbl < 0 || !hasInnerBool || wr[(u32)bTbl] || wr[iv] || wr[iv + 1] || wr[iv + 2])
+        return false;
+
+      Block *slowBB = f->newBlock(nullptr), *chkBB = f->newBlock(nullptr), *fPre = f->newBlock(nullptr);
+      Inst *sF = ldN(cur, iv), *lF = ldN(cur, iv + 1), *stF = ldN(cur, iv + 2), *c1 = B.cF(cur, 1.0);
+      Inst *sI = f->emitEnd(cur, Op::FToI, IT_W, B.L, sF), *lI = f->emitEnd(cur, Op::FToI, IT_W, B.L, lF);
+      sI->sign = lI->sign = true;
+      Inst *sB = f->emitEnd(cur, Op::IToF, IT_F64, B.L, sI), *lB = f->emitEnd(cur, Op::IToF, IT_F64, B.L, lI);
+      sB->sign = lB->sign = true;
+      Inst* ok = f->emitEnd(cur, Op::FEq, IT_W, B.L, stF, c1);
+      ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FLe, IT_W, B.L, c1, sF));
+      ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FLe, IT_W, B.L, sF, lF));
+      ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FEq, IT_W, B.L, sB, sF));
+      ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FEq, IT_W, B.L, lB, lF));
+      ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::LeS, IT_W, B.L, lI, B.cW(cur, 1LL << 30)));
+      irEmitCondBrProb(f, cur, ok, chkBB, slowBB, B.L, PROB_LIKELY);
+
+      Inst* tv = ldT(chkBB, (u32)bTbl);
+      Inst* isT = f->emitEnd(chkBB, Op::Eq, IT_W, B.L, f->emitEnd(chkBB, Op::And, IT_W, B.L, tv, B.cW(chkBB, (i64)TAG_MASK)), B.cW(chkBB, (i64)TAG_TBL));
+      Block* chkT = f->newBlock(nullptr);
+      irEmitCondBrProb(f, chkBB, isT, chkT, slowBB, B.L, PROB_LIKELY);
+      Inst* tp = f->emitEnd(chkT, Op::And, IT_W, B.L, tv, B.cW(chkT, (i64)PAYLOAD));
+      Inst* fl = B.ld(chkT, f->emitEnd(chkT, Op::Add, IT_W, B.L, tp, B.cW(chkT, (i64)offsetof(TableHdr, flags))), IT_W, TC_TBL_META, 4);
+      Inst* ap = B.ld(chkT, f->emitEnd(chkT, Op::Add, IT_W, B.L, tp, B.cW(chkT, (i64)offsetof(TableHdr, boolArr))), IT_W, TC_TBL_HDR);
+      Inst* al = B.ld(chkT, f->emitEnd(chkT, Op::Add, IT_W, B.L, tp, B.cW(chkT, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
+      Inst* modeOk = f->emitEnd(chkT, Op::Eq, IT_W, B.L,
+                                f->emitEnd(chkT, Op::And, IT_W, B.L, fl, B.cW(chkT, (i64)(TF_HAS_META | TF_NUM_MODE | TF_PROTO | TF_BOOL_MODE))),
+                                B.cW(chkT, (i64)TF_BOOL_MODE));
+      Inst* okA = f->emitEnd(chkT, Op::And, IT_W, B.L, modeOk,
+                             f->emitEnd(chkT, Op::And, IT_W, B.L, f->emitEnd(chkT, Op::Ne, IT_W, B.L, ap, B.cW(chkT, 0)), f->emitEnd(chkT, Op::LeS, IT_W, B.L, lI, al)));
+      irEmitCondBrProb(f, chkT, okA, fPre, slowBB, B.L, PROB_LIKELY);
+
+      // Build local block map for [pc + 1 .. lpc]
+      std::vector<Block*> lb(lpc - pc + 1, nullptr);
+      lb[0] = f->newBlock(nullptr);
+      lb[lpc - pc - 1] = f->newBlock(nullptr);
+      for (size_t k = pc + 1; k < lpc; k++) {
+        const BC& ib = fn->code[k];
+        if (ib.op == OP_JMP || ib.op == OP_JMPF || ib.op == OP_JMPT) {
+          size_t tgt = (size_t)((ptrdiff_t)k + 1 + ib.c);
+          if (!lb[tgt - (pc + 1)])
+            lb[tgt - (pc + 1)] = f->newBlock(nullptr);
+          if (k + 1 <= lpc && !lb[k + 1 - (pc + 1)])
+            lb[k + 1 - (pc + 1)] = f->newBlock(nullptr);
+        } else if (ib.op == OP_FORPREP) {
+          size_t iafter = (size_t)((ptrdiff_t)k + 1 + ib.c);
+          k = iafter - 1;
+          if (iafter <= lpc && !lb[iafter - (pc + 1)])
+            lb[iafter - (pc + 1)] = f->newBlock(nullptr);
+        }
+      }
+      Inst* baseM1 = f->emitEnd(fPre, Op::Sub, IT_W, B.L, ap, B.cW(fPre, 1));
+      Inst* iSlot = B.slot(fPre);
+      B.st(fPre, iSlot, sI, TC_INT + 3);
+      irEmitBr(f, fPre, lb[0], B.L);
+
+      Block* fCur = lb[0];
+      Inst* iI = B.ld(fCur, iSlot, IT_W, TC_INT + 3);
+      std::vector<Inst*> intV(fn->nregs, nullptr);
+      intV[iv] = iI;
+      auto getNF = [&](u32 r) -> Inst* {
+        if (r == iv) {
+          Inst* fv = f->emitEnd(fCur, Op::IToF, IT_F64, B.L, iI);
+          fv->sign = true;
+          return fv;
+        }
+        return ldN(fCur, r);
+      };
+      for (size_t k = pc + 1; k < lpc; k++) {
+        size_t rel = k - (pc + 1);
+        if (rel > 0 && lb[rel]) {
+          if (!fCur->term())
+            irEmitBr(f, fCur, lb[rel], B.L);
+          fCur = lb[rel];
+          std::fill(intV.begin(), intV.end(), nullptr);
+          intV[iv] = iI;
+        }
+        if (fCur->term())
+          continue;
+        const BC& ib = fn->code[k];
+        if (ib.op == OP_CLOSE)
+          continue;
+        if (ib.op == OP_GETTABLE && (u32)ib.c == iv && ib.b == (u32)bTbl) {
+          Inst* bv = B.ld(fCur, f->emitEnd(fCur, Op::Add, IT_W, B.L, baseM1, iI), IT_W, TC_TBL_BOOL, 1);
+          stB(fCur, ib.a, f->emitEnd(fCur, Op::Eq, IT_W, B.L, bv, B.cW(fCur, 2)));
+          intV[ib.a] = nullptr;
+        } else if (ib.op == OP_JMP) {
+          irEmitBr(f, fCur, lb[(size_t)((ptrdiff_t)k + 1 + ib.c) - (pc + 1)], B.L);
+        } else if (ib.op == OP_JMPF || ib.op == OP_JMPT) {
+          Block *t = lb[(size_t)((ptrdiff_t)k + 1 + ib.c) - (pc + 1)], *flB = lb[k + 1 - (pc + 1)];
+          irEmitCondBr(f, fCur, ldB(fCur, ib.a), ib.op == OP_JMPT ? t : flB, ib.op == OP_JMPT ? flB : t, B.L);
+        } else if (ib.op == OP_FORPREP) {
+          u32 kiv = ib.a, itR = 0;
+          u8 bEnc = 0;
+          u64 rawB = 0;
+          size_t iafter = 0;
+          matchBoolSetLoop(k, itR, bEnc, rawB, iafter);
+          Block* kAfter = lb[iafter - (pc + 1)];
+          auto toInt = [&](u32 r, Inst*& exactOut) -> Inst* {
+            if (intV[r]) {
+              exactOut = B.cW(fCur, 1);
+              return intV[r];
+            }
+            Inst* fv = getNF(r);
+            Inst* ivw = f->emitEnd(fCur, Op::FToI, IT_W, B.L, fv);
+            ivw->sign = true;
+            Inst* fb = f->emitEnd(fCur, Op::IToF, IT_F64, B.L, ivw);
+            fb->sign = true;
+            exactOut = f->emitEnd(fCur, Op::FEq, IT_W, B.L, fb, fv);
+            return ivw;
+          };
+          Inst *exS = nullptr, *exL = nullptr, *exSt = nullptr;
+          Inst* ks = toInt(kiv, exS);
+          Inst* kl = toInt(kiv + 1, exL);
+          Inst* kst = toInt(kiv + 2, exSt);
+          Inst* okK = f->emitEnd(fCur, Op::And, IT_W, B.L, exS, f->emitEnd(fCur, Op::And, IT_W, B.L, exL, exSt));
+          okK = f->emitEnd(fCur, Op::And, IT_W, B.L, okK,
+                           f->emitEnd(fCur, Op::And, IT_W, B.L, f->emitEnd(fCur, Op::LeS, IT_W, B.L, B.cW(fCur, 1), ks),
+                                      f->emitEnd(fCur, Op::And, IT_W, B.L, f->emitEnd(fCur, Op::LeS, IT_W, B.L, B.cW(fCur, 1), kst),
+                                                 f->emitEnd(fCur, Op::LeS, IT_W, B.L, kl, al))));
+          Block *kChkRun = f->newBlock(nullptr), *kPre = f->newBlock(nullptr), *kHead = f->newBlock(nullptr), *kSlow = f->newBlock(nullptr);
+          irEmitCondBrProb(f, fCur, okK, kChkRun, kSlow, B.L, PROB_LIKELY);
+          irEmitCondBr(f, kChkRun, f->emitEnd(kChkRun, Op::LeS, IT_W, B.L, ks, kl), kPre, kAfter, B.L);
+          Inst* kSlot = B.slot(kPre);
+          B.st(kPre, kSlot, ks, TC_INT + 3);
+          irEmitBr(f, kPre, kHead, B.L);
+          Inst* kv = B.ld(kHead, kSlot, IT_W, TC_INT + 3);
+          B.st(kHead, f->emitEnd(kHead, Op::Add, IT_W, B.L, baseM1, kv), B.cW(kHead, bEnc), TC_TBL_BOOL, 1);
+          Inst* knxt = f->emitEnd(kHead, Op::Add, IT_W, B.L, kv, kst);
+          B.st(kHead, kSlot, knxt, TC_INT + 3);
+          irEmitCondBrProb(f, kHead, f->emitEnd(kHead, Op::LeS, IT_W, B.L, knxt, kl), kHead, kAfter, B.L, PROB_LOOP);
+          // Cold fallback for non-integer / OOB inner loop
+          Block *ksHead = f->newBlock(nullptr), *ksBody = f->newBlock(nullptr);
+          auto getKNF = [&](u32 r) -> Inst* {
+            if (r == iv) {
+              Inst* fv = f->emitEnd(kSlow, Op::IToF, IT_F64, B.L, iI);
+              fv->sign = true;
+              return fv;
+            }
+            return ldN(kSlow, r);
+          };
+          Inst *ksF = getKNF(kiv), *klF = getKNF(kiv + 1), *kstF = getKNF(kiv + 2);
+          stN(kSlow, kiv, ksF);
+          irEmitCondBr(f, kSlow, B.forCond(kSlow, ksF, klF, kstF), ksHead, kAfter, B.L);
+          irEmitBr(f, ksHead, ksBody, B.L);
+          B.call(ksBody, H.setTblVal, IT_VOID, {vmArg, tv, ldN(ksBody, kiv), B.cW(ksBody, (i64)rawB)});
+          Inst* ksfN = f->emitEnd(ksBody, Op::FAdd, IT_F64, B.L, ldN(ksBody, kiv), kstF);
+          stN(ksBody, kiv, ksfN);
+          irEmitCondBrProb(f, ksBody, B.forCond(ksBody, ksfN, klF, kstF), ksHead, kAfter, B.L, PROB_LOOP);
+          fCur = kAfter;
+          k = iafter - 1;
+        } else if (ib.op == OP_LOADK) {
+          u64 v = fn->consts[ib.b];
+          if (isNum(v)) {
+            double d = asNum(v);
+            i64 di = (i64)d;
+            if (pureOut[k][ib.a])
+              stI(fCur, ib.a, B.cW(fCur, di));
+            else
+              stN(fCur, ib.a, B.cF(fCur, d));
+            intV[ib.a] = ((double)di == d && di >= -(1LL << 30) && di <= (1LL << 30)) ? B.cW(fCur, di) : nullptr;
+          } else if (isBool(v)) {
+            stB(fCur, ib.a, B.cW(fCur, (v & 1) ? 1 : 0));
+            intV[ib.a] = nullptr;
+          }
+        } else if (ib.op == OP_MOVE) {
+          if (info.moveKind[k] == RK_NUM) {
+            if (pureOut[k][ib.a] && pureSt[k][ib.b])
+              stI(fCur, ib.a, ldI(fCur, ib.b));
+            else
+              stN(fCur, ib.a, getNF(ib.b));
+            intV[ib.a] = intV[ib.b];
+          } else if (info.moveKind[k] == RK_BOOL) {
+            stB(fCur, ib.a, ldB(fCur, ib.b));
+            intV[ib.a] = nullptr;
+          } else if (info.moveKind[k] == RK_TBL) {
+            stT(fCur, ib.a, ldT(fCur, ib.b));
+            intV[ib.a] = nullptr;
+          }
+        } else if (ib.op == OP_NOT) {
+          stB(fCur, ib.a, f->emitEnd(fCur, Op::Eq, IT_W, B.L, ldB(fCur, ib.b), B.cW(fCur, 0)));
+          intV[ib.a] = nullptr;
+        } else {
+          // Track exact integer results for Add/Sub on integer-known operands (e.g. `i + i` in nsieve!)
+          if ((ib.op == OP_ADD || ib.op == OP_SUB) && intV[ib.b] && intV[(u32)ib.c]) {
+            Inst* ivRes = f->emitEnd(fCur, ib.op == OP_ADD ? Op::Add : Op::Sub, IT_W, B.L, intV[ib.b], intV[(u32)ib.c]);
+            intV[ib.a] = ivRes;
+            if (pureOut[k][ib.a]) {
+              stI(fCur, ib.a, ivRes);
+            } else {
+              Inst* fvRes = f->emitEnd(fCur, Op::IToF, IT_F64, B.L, ivRes);
+              fvRes->sign = true;
+              stN(fCur, ib.a, fvRes);
+            }
+          } else if ((ib.op == OP_ADD || ib.op == OP_SUB) && pureOut[k][ib.a] && pureSt[k][ib.b] && pureSt[k][(u32)ib.c]) {
+            Inst* ivRes = f->emitEnd(fCur, ib.op == OP_ADD ? Op::Add : Op::Sub, IT_W, B.L, ldI(fCur, ib.b), ldI(fCur, (u32)ib.c));
+            stI(fCur, ib.a, ivRes);
+            intV[ib.a] = ivRes;
+          } else {
+            emitMath(fCur, ib, getNF);
+            if (pureOut[k][ib.a]) {
+              Inst* ivRes = f->emitEnd(fCur, Op::FToI, IT_W, B.L, ldN(fCur, ib.a));
+              ivRes->sign = true;
+              B.st(fCur, intS[ib.a], ivRes, TC_INT + 3);
+            }
+            intV[ib.a] = nullptr;
+          }
+        }
+      }
+      Block* latch = lb[lpc - pc - 1];
+      if (fCur != latch && !fCur->term())
+        irEmitBr(f, fCur, latch, B.L);
+      Inst* nxtI = f->emitEnd(latch, Op::Add, IT_W, B.L, iI, B.cW(latch, 1));
+      B.st(latch, iSlot, nxtI, TC_INT + 3);
+      irEmitCondBrProb(f, latch, f->emitEnd(latch, Op::LeS, IT_W, B.L, nxtI, lI), lb[0], bmap[after], B.L, PROB_LOOP);
+      for (Block* b : lb)
+        if (b && !b->term())
+          irEmitBr(f, b, latch, B.L);
+      cur = slowBB;
+      return true;
+    };
+    if (tryHoistBoolOuter())
+      return;
+    struct TblHoist {
+      u32 reg;
+      i32 minOff = 0, maxOff = 0;
+      bool hasWrite = false;
+    };
+    std::vector<TblHoist> tbls;
+    std::vector<u32> indTbls;
+    std::vector<u8> wr(fn->nregs, 0), hasC(fn->nregs, 0), hasOff(fn->nregs, 0);
+    std::vector<i32> cVal(fn->nregs, 0), offVal(fn->nregs, 0);
+    std::unordered_map<size_t, i32> accOff;
+    hasOff[iv] = 1;
+    offVal[iv] = 0;
+    auto addHoistTbl = [&](u32 t, i32 off, bool isW) {
+      for (TblHoist& th : tbls) {
+        if (th.reg == t) {
+          if (off < th.minOff)
+            th.minOff = off;
+          if (off > th.maxOff)
+            th.maxOff = off;
+          th.hasWrite |= isW;
+          return;
+        }
+      }
+      tbls.push_back({t, off, off, isW});
+    };
     for (size_t k = pc + 1; k < lpc; k++) {
       const BC& ib = fn->code[k];
       if ((ib.op >= OP_JMP && ib.op <= OP_TFORLOOP) || ib.op == OP_RET || ib.op == OP_SETI ||
@@ -5475,14 +6545,15 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
           ib.op == OP_NEWTABLE || ib.op == OP_NEWARR)
         return;
       if (ib.op == OP_SETTABLE) {
-        if (info.setTblKind[k] != RK_NUM || ib.b != iv)
+        if (info.setTblKind[k] != RK_NUM || !hasOff[ib.b])
           return;
-        hasStore = true;
-        bool seen = false;
-        for (u32 t : tbls)
-          seen |= (t == ib.a);
-        if (!seen)
-          tbls.push_back(ib.a);
+        if (privIsInt[ib.a] && !pureSt[k][(u32)ib.c] && (u32)ib.c != iv)
+          return;
+        i32 off = offVal[ib.b];
+        if (off < -64 || off > 64)
+          return;
+        accOff[k] = off;
+        addHoistTbl(ib.a, off, true);
         continue;
       }
       if (ib.op == OP_CALL) {
@@ -5496,14 +6567,11 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
         return;
       if (ib.op == OP_GETI)
         return;
-      wr[ib.a] = 1;
       if (ib.op == OP_GETTABLE) {
-        if ((u32)ib.c == iv) {
-          bool seen = false;
-          for (u32 t : tbls)
-            seen |= (t == ib.b);
-          if (!seen)
-            tbls.push_back(ib.b);
+        u32 kr = (u32)ib.c;
+        if (hasOff[kr] && offVal[kr] >= -64 && offVal[kr] <= 64) {
+          accOff[k] = offVal[kr];
+          addHoistTbl(ib.b, offVal[kr], false);
         } else {
           bool seen = false;
           for (u32 t : indTbls)
@@ -5512,61 +6580,126 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
             indTbls.push_back(ib.b);
         }
       }
+      if (ib.op != OP_CLOSE) {
+        wr[ib.a] = 1;
+        if (ib.op == OP_LOADK && isNum(fn->consts[ib.b])) {
+          double d = asNum(fn->consts[ib.b]);
+          i32 di = (i32)d;
+          hasC[ib.a] = ((double)di == d && di >= -64 && di <= 64) ? 1 : 0;
+          cVal[ib.a] = di;
+          hasOff[ib.a] = 0;
+        } else if (ib.op == OP_MOVE) {
+          hasC[ib.a] = hasC[ib.b];
+          cVal[ib.a] = cVal[ib.b];
+          hasOff[ib.a] = hasOff[ib.b];
+          offVal[ib.a] = offVal[ib.b];
+        } else if (ib.op == OP_ADD && hasOff[ib.b] && hasC[(u32)ib.c]) {
+          hasOff[ib.a] = 1;
+          offVal[ib.a] = offVal[ib.b] + cVal[(u32)ib.c];
+          hasC[ib.a] = 0;
+        } else if (ib.op == OP_ADD && hasC[ib.b] && hasOff[(u32)ib.c]) {
+          hasOff[ib.a] = 1;
+          offVal[ib.a] = cVal[ib.b] + offVal[(u32)ib.c];
+          hasC[ib.a] = 0;
+        } else if (ib.op == OP_SUB && hasOff[ib.b] && hasC[(u32)ib.c]) {
+          hasOff[ib.a] = 1;
+          offVal[ib.a] = offVal[ib.b] - cVal[(u32)ib.c];
+          hasC[ib.a] = 0;
+        } else {
+          hasC[ib.a] = 0;
+          hasOff[ib.a] = 0;
+        }
+      }
     }
     if (tbls.empty() || wr[iv] || wr[iv + 1] || wr[iv + 2])
       return;
-    for (u32 t : tbls)
-      if (wr[t])
+    for (const TblHoist& th : tbls)
+      if (wr[th.reg])
         return;
     for (u32 t : indTbls)
-      if (wr[t])
+      if (wr[t] || privIsInt[t])
         return;
 
     Block *slowBB = f->newBlock(nullptr), *chkBB = f->newBlock(nullptr), *fPre = f->newBlock(nullptr), *fHead = f->newBlock(nullptr);
-    Inst *sF = ldN(cur, iv), *lF = ldN(cur, iv + 1), *stF = ldN(cur, iv + 2), *c1 = B.cF(cur, 1.0);
-    Inst *sI = f->emitEnd(cur, Op::FToI, IT_W, B.L, sF), *lI = f->emitEnd(cur, Op::FToI, IT_W, B.L, lF);
-    sI->sign = lI->sign = true;
-    Inst *sB = f->emitEnd(cur, Op::IToF, IT_F64, B.L, sI), *lB = f->emitEnd(cur, Op::IToF, IT_F64, B.L, lI);
-    sB->sign = lB->sign = true;
-    Inst* ok = f->emitEnd(cur, Op::FEq, IT_W, B.L, stF, c1);
-    ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FLe, IT_W, B.L, c1, sF));
-    ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FLe, IT_W, B.L, sF, lF));
-    ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FEq, IT_W, B.L, sB, sF));
-    ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FEq, IT_W, B.L, lB, lF));
-    irEmitCondBr(f, cur, ok, chkBB, slowBB, B.L);
+    Inst *sI = nullptr, *lI = nullptr, *ok = nullptr;
+    if (pureSt[pc][iv] && pureSt[pc][iv + 1] && pureSt[pc][iv + 2]) {
+      sI = ldI(cur, iv);
+      lI = ldI(cur, iv + 1);
+      ok = f->emitEnd(cur, Op::And, IT_W, B.L, f->emitEnd(cur, Op::Eq, IT_W, B.L, ldI(cur, iv + 2), B.cW(cur, 1)),
+                      f->emitEnd(cur, Op::And, IT_W, B.L, f->emitEnd(cur, Op::LeS, IT_W, B.L, B.cW(cur, 1), sI),
+                                 f->emitEnd(cur, Op::LeS, IT_W, B.L, sI, lI)));
+    } else {
+      Inst *sF = ldN(cur, iv), *lF = ldN(cur, iv + 1), *stF = ldN(cur, iv + 2), *c1 = B.cF(cur, 1.0);
+      sI = f->emitEnd(cur, Op::FToI, IT_W, B.L, sF);
+      lI = f->emitEnd(cur, Op::FToI, IT_W, B.L, lF);
+      sI->sign = lI->sign = true;
+      Inst *sB = f->emitEnd(cur, Op::IToF, IT_F64, B.L, sI), *lB = f->emitEnd(cur, Op::IToF, IT_F64, B.L, lI);
+      sB->sign = lB->sign = true;
+      ok = f->emitEnd(cur, Op::FEq, IT_W, B.L, stF, c1);
+      ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FLe, IT_W, B.L, c1, sF));
+      ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FLe, IT_W, B.L, sF, lF));
+      ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FEq, IT_W, B.L, sB, sF));
+      ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::FEq, IT_W, B.L, lB, lF));
+    }
+    irEmitCondBrProb(f, cur, ok, chkBB, slowBB, B.L, PROB_LIKELY);
 
     cur = chkBB;
     std::unordered_map<u32, Inst*> ptrs, indPtrs, indLens;
-    for (u32 t : tbls) {
-      Inst* tv = ldT(cur, t);
-      Inst* isT = f->emitEnd(cur, Op::Eq, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)TAG_MASK)), B.cW(cur, (i64)TAG_TBL));
-      Block* okT = f->newBlock(nullptr);
-      irEmitCondBr(f, cur, isT, okT, slowBB, B.L);
-      cur = okT;
-      Inst* tp = f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)PAYLOAD));
-      Inst* ap = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, numArr))), IT_W, TC_INT + 3);
-      Inst* al = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, numLen))), IT_W, TC_INT + 3);
-      Inst* okA = f->emitEnd(cur, Op::And, IT_W, B.L, f->emitEnd(cur, Op::Ne, IT_W, B.L, ap, B.cW(cur, 0)), f->emitEnd(cur, Op::LeS, IT_W, B.L, lI, al));
-      if (hasStore) {
-        Inst* fl = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, flags))), IT_W, TC_INT + 2, 4);
-        okA = f->emitEnd(cur, Op::And, IT_W, B.L, okA, f->emitEnd(cur, Op::Eq, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, fl, B.cW(cur, (i64)(TF_HAS_META | TF_PROTO))), B.cW(cur, 0)));
+    for (const TblHoist& th : tbls) {
+      u32 t = th.reg;
+      Inst *ap = nullptr, *al = nullptr, *okA = nullptr;
+      if (privArrS[t]) {
+        ap = B.ld(cur, privArrS[t], IT_W, TC_INT + 3);
+        al = B.ld(cur, privLenS[t], IT_W, TC_INT + 3);
+        Inst* limHi = th.maxOff == 0 ? lI : f->emitEnd(cur, Op::Add, IT_W, B.L, lI, B.cW(cur, th.maxOff));
+        okA = f->emitEnd(cur, Op::LeS, IT_W, B.L, limHi, al);
+      } else {
+        Inst* tv = ldT(cur, t);
+        Inst* isT = f->emitEnd(cur, Op::Eq, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)TAG_MASK)), B.cW(cur, (i64)TAG_TBL));
+        Block* okT = f->newBlock(nullptr);
+        irEmitCondBrProb(f, cur, isT, okT, slowBB, B.L, PROB_LIKELY);
+        cur = okT;
+        Inst* tp = f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)PAYLOAD));
+        Inst* fl = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, flags))), IT_W, TC_TBL_META, 4);
+        ap = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, numArr))), IT_W, TC_TBL_HDR);
+        al = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
+        Inst* limHi = th.maxOff == 0 ? lI : f->emitEnd(cur, Op::Add, IT_W, B.L, lI, B.cW(cur, th.maxOff));
+        u32 flMask = th.hasWrite ? (TF_NUM_MODE | TF_HAS_META | TF_PROTO) : TF_NUM_MODE;
+        okA = f->emitEnd(cur, Op::And, IT_W, B.L,
+                         f->emitEnd(cur, Op::Eq, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, fl, B.cW(cur, (i64)flMask)), B.cW(cur, (i64)TF_NUM_MODE)),
+                         f->emitEnd(cur, Op::And, IT_W, B.L, f->emitEnd(cur, Op::Ne, IT_W, B.L, ap, B.cW(cur, 0)), f->emitEnd(cur, Op::LeS, IT_W, B.L, limHi, al)));
+      }
+      if (th.minOff < 0) {
+        Inst* loChk = f->emitEnd(cur, Op::LeS, IT_W, B.L, B.cW(cur, 1 - th.minOff), sI);
+        okA = f->emitEnd(cur, Op::And, IT_W, B.L, okA, loChk);
       }
       Block* nxt = f->newBlock(nullptr);
-      irEmitCondBr(f, cur, okA, nxt, slowBB, B.L);
+      irEmitCondBrProb(f, cur, okA, nxt, slowBB, B.L, PROB_LIKELY);
       cur = nxt;
       ptrs[t] = ap;
     }
     for (u32 t : indTbls) {
-      Inst* tv = ldT(cur, t);
-      Inst* isT = f->emitEnd(cur, Op::Eq, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)TAG_MASK)), B.cW(cur, (i64)TAG_TBL));
-      Block* okT = f->newBlock(nullptr);
-      irEmitCondBr(f, cur, isT, okT, slowBB, B.L);
-      cur = okT;
-      Inst* tp = f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)PAYLOAD));
-      Inst* ap = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, numArr))), IT_W, TC_INT + 3);
-      Inst* al = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, numLen))), IT_W, TC_INT + 3);
+      Inst *ap = nullptr, *al = nullptr, *okInd = nullptr;
+      if (privArrS[t]) {
+        ap = B.ld(cur, privArrS[t], IT_W, TC_INT + 3);
+        al = B.ld(cur, privLenS[t], IT_W, TC_INT + 3);
+        okInd = f->emitEnd(cur, Op::Ne, IT_W, B.L, ap, B.cW(cur, 0));
+      } else {
+        Inst* tv = ldT(cur, t);
+        Inst* isT = f->emitEnd(cur, Op::Eq, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)TAG_MASK)), B.cW(cur, (i64)TAG_TBL));
+        Block* okT = f->newBlock(nullptr);
+        irEmitCondBrProb(f, cur, isT, okT, slowBB, B.L, PROB_LIKELY);
+        cur = okT;
+        Inst* tp = f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)PAYLOAD));
+        Inst* fl = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, flags))), IT_W, TC_TBL_META, 4);
+        ap = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, numArr))), IT_W, TC_TBL_HDR);
+        al = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
+        okInd = f->emitEnd(cur, Op::And, IT_W, B.L,
+                           f->emitEnd(cur, Op::Ne, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, fl, B.cW(cur, (i64)TF_NUM_MODE)), B.cW(cur, 0)),
+                           f->emitEnd(cur, Op::Ne, IT_W, B.L, ap, B.cW(cur, 0)));
+      }
       Block* nxt = f->newBlock(nullptr);
-      irEmitCondBr(f, cur, f->emitEnd(cur, Op::Ne, IT_W, B.L, ap, B.cW(cur, 0)), nxt, slowBB, B.L);
+      irEmitCondBrProb(f, cur, okInd, nxt, slowBB, B.L, PROB_LIKELY);
       cur = nxt;
       indPtrs[t] = ap;
       indLens[t] = al;
@@ -5579,6 +6712,7 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
 
     Block* fCur = fHead;
     Inst* idx = B.ld(fCur, idxS, IT_W, TC_INT + 3);
+    std::vector<Inst*> curInt(fn->nregs, nullptr);
     auto getF = [&](u32 r) -> Inst* {
       if (r != iv)
         return ldN(fCur, r);
@@ -5591,40 +6725,110 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
       if (ib.op == OP_GETGLOBAL || ib.op == OP_GETUPVAL || ib.op == OP_CLOSE)
         continue;
       if (ib.op == OP_LOADK) {
-        if (isNum(fn->consts[ib.b]))
-          stN(fCur, ib.a, B.cF(fCur, asNum(fn->consts[ib.b])));
+        if (isNum(fn->consts[ib.b])) {
+          double d = asNum(fn->consts[ib.b]);
+          if (pureOut[k][ib.a]) {
+            Inst* ci = B.cW(fCur, (i64)d);
+            stI(fCur, ib.a, ci);
+            curInt[ib.a] = ci;
+          } else {
+            stN(fCur, ib.a, B.cF(fCur, d));
+            curInt[ib.a] = nullptr;
+          }
+        }
       } else if (ib.op == OP_MOVE) {
-        if (info.moveKind[k] == RK_NUM)
-          stN(fCur, ib.a, getF(ib.b));
-        else if (info.moveKind[k] == RK_TBL)
+        if (info.moveKind[k] == RK_NUM) {
+          if (ib.b == iv) {
+            Inst* iv1 = f->emitEnd(fCur, Op::Add, IT_W, B.L, idx, B.cW(fCur, 1));
+            curInt[ib.a] = iv1;
+            if (pureOut[k][ib.a])
+              stI(fCur, ib.a, iv1);
+            else {
+              Inst* fv = f->emitEnd(fCur, Op::IToF, IT_F64, B.L, iv1);
+              fv->sign = true;
+              stN(fCur, ib.a, fv);
+            }
+          } else if (curInt[ib.b]) {
+            curInt[ib.a] = curInt[ib.b];
+            if (pureOut[k][ib.a])
+              stI(fCur, ib.a, curInt[ib.b]);
+            else
+              stN(fCur, ib.a, ldN(fCur, ib.b));
+          } else if (pureOut[k][ib.a] && pureSt[k][ib.b]) {
+            Inst* ivB = ldI(fCur, ib.b);
+            stI(fCur, ib.a, ivB);
+            curInt[ib.a] = ivB;
+          } else {
+            stN(fCur, ib.a, getF(ib.b));
+            curInt[ib.a] = nullptr;
+          }
+        } else if (info.moveKind[k] == RK_TBL) {
           stT(fCur, ib.a, ldT(fCur, ib.b));
-      } else if (ib.op == OP_SETTABLE && ib.b == iv && ptrs.count(ib.a)) {
-        Inst* el = f->emitEnd(fCur, Op::Add, IT_W, B.L, ptrs[ib.a], f->emitEnd(fCur, Op::Shl, IT_W, B.L, idx, B.cW(fCur, 3)));
-        B.st(fCur, el, getF((u32)ib.c), TC_FLOAT + 3);
-      } else if (ib.op == OP_GETTABLE && (u32)ib.c == iv && ptrs.count(ib.b)) {
-        Inst* el = f->emitEnd(fCur, Op::Add, IT_W, B.L, ptrs[ib.b], f->emitEnd(fCur, Op::Shl, IT_W, B.L, idx, B.cW(fCur, 3)));
-        stN(fCur, ib.a, B.ld(fCur, el, IT_F64, TC_FLOAT + 3));
+        }
+      } else if (ib.op == OP_SETTABLE && accOff.count(k) && ptrs.count(ib.a)) {
+        i32 off = accOff[k];
+        Inst* elIdx = off == 0 ? idx : f->emitEnd(fCur, Op::Add, IT_W, B.L, idx, B.cW(fCur, off));
+        Inst* el = f->emitEnd(fCur, Op::Add, IT_W, B.L, ptrs[ib.a], f->emitEnd(fCur, Op::Shl, IT_W, B.L, elIdx, B.cW(fCur, 3)));
+        if (privIsInt[ib.a]) {
+          Inst* ivV = ((u32)ib.c == iv) ? f->emitEnd(fCur, Op::Add, IT_W, B.L, idx, B.cW(fCur, 1))
+                                        : (curInt[(u32)ib.c] ? curInt[(u32)ib.c] : ldI(fCur, (u32)ib.c));
+          B.st(fCur, el, ivV, TC_TBL_NUM);
+        } else {
+          B.st(fCur, el, getF((u32)ib.c), TC_TBL_NUM);
+        }
+      } else if (ib.op == OP_GETTABLE && accOff.count(k) && ptrs.count(ib.b)) {
+        i32 off = accOff[k];
+        Inst* elIdx = off == 0 ? idx : f->emitEnd(fCur, Op::Add, IT_W, B.L, idx, B.cW(fCur, off));
+        Inst* el = f->emitEnd(fCur, Op::Add, IT_W, B.L, ptrs[ib.b], f->emitEnd(fCur, Op::Shl, IT_W, B.L, elIdx, B.cW(fCur, 3)));
+        if (privIsInt[ib.b]) {
+          Inst* ivV = B.ld(fCur, el, IT_W, TC_TBL_NUM);
+          curInt[ib.a] = ivV;
+          if (pureOut[k][ib.a]) {
+            stI(fCur, ib.a, ivV);
+          } else {
+            Inst* fv = f->emitEnd(fCur, Op::IToF, IT_F64, B.L, ivV);
+            fv->sign = true;
+            stN(fCur, ib.a, fv);
+          }
+        } else {
+          stN(fCur, ib.a, B.ld(fCur, el, IT_F64, TC_TBL_NUM));
+          curInt[ib.a] = nullptr;
+        }
       } else if (ib.op == OP_GETTABLE && indPtrs.count(ib.b)) {
         // Indirect table read with hoisted numArr/numLen (e.g. `x[col[i]]` in scimark sparse!)
-        Inst* kf = getF((u32)ib.c);
-        Inst* ki = f->emitEnd(fCur, Op::FToI, IT_W, B.L, kf);
-        ki->sign = true;
-        Inst* kb = f->emitEnd(fCur, Op::IToF, IT_F64, B.L, ki);
-        kb->sign = true;
-        Inst* i0 = f->emitEnd(fCur, Op::Sub, IT_W, B.L, ki, B.cW(fCur, 1));
-        Inst* okI = f->emitEnd(fCur, Op::And, IT_W, B.L, f->emitEnd(fCur, Op::FEq, IT_W, B.L, kb, kf), f->emitEnd(fCur, Op::LtU, IT_W, B.L, i0, indLens[ib.b]));
+        Inst* knownI = curInt[(u32)ib.c] ? curInt[(u32)ib.c] : (pureSt[k][(u32)ib.c] ? ldI(fCur, (u32)ib.c) : nullptr);
+        Inst *i0 = nullptr, *okI = nullptr, *kf = nullptr;
+        if (knownI) {
+          i0 = f->emitEnd(fCur, Op::Sub, IT_W, B.L, knownI, B.cW(fCur, 1));
+          okI = f->emitEnd(fCur, Op::LtU, IT_W, B.L, i0, indLens[ib.b]);
+        } else {
+          kf = getF((u32)ib.c);
+          Inst* ki = f->emitEnd(fCur, Op::FToI, IT_W, B.L, kf);
+          ki->sign = true;
+          Inst* kb = f->emitEnd(fCur, Op::IToF, IT_F64, B.L, ki);
+          kb->sign = true;
+          i0 = f->emitEnd(fCur, Op::Sub, IT_W, B.L, ki, B.cW(fCur, 1));
+          okI = f->emitEnd(fCur, Op::And, IT_W, B.L, f->emitEnd(fCur, Op::FEq, IT_W, B.L, kb, kf), f->emitEnd(fCur, Op::LtU, IT_W, B.L, i0, indLens[ib.b]));
+        }
         Block *iHit = f->newBlock(nullptr), *iSlow = f->newBlock(nullptr), *iMrg = f->newBlock(nullptr);
-        irEmitCondBr(f, fCur, okI, iHit, iSlow, B.L);
+        irEmitCondBrProb(f, fCur, okI, iHit, iSlow, B.L, PROB_LIKELY);
         Inst* el = f->emitEnd(iHit, Op::Add, IT_W, B.L, indPtrs[ib.b], f->emitEnd(iHit, Op::Shl, IT_W, B.L, i0, B.cW(iHit, 3)));
-        stN(iHit, ib.a, B.ld(iHit, el, IT_F64, TC_FLOAT + 3));
+        stN(iHit, ib.a, B.ld(iHit, el, IT_F64, TC_TBL_NUM));
         irEmitBr(f, iHit, iMrg, B.L);
+        if (!kf) {
+          kf = f->emitEnd(iSlow, Op::IToF, IT_F64, B.L, knownI);
+          kf->sign = true;
+        }
         stN(iSlow, ib.a, B.call(iSlow, H.getTblNum, IT_F64, {vmArg, ldT(iSlow, ib.b), kf}));
         irEmitBr(f, iSlow, iMrg, B.L);
         fCur = iMrg;
+        curInt[ib.a] = nullptr;
       } else if (ib.op == OP_GETTABLE) {
         stN(fCur, ib.a, B.call(fCur, H.getTblNum, IT_F64, {vmArg, ldT(fCur, ib.b), getF((u32)ib.c)}));
+        curInt[ib.a] = nullptr;
       } else if (ib.op == OP_LEN) {
         stN(fCur, ib.a, B.call(fCur, H.lenNum, IT_F64, {vmArg, ldT(fCur, ib.b)}));
+        curInt[ib.a] = nullptr;
       } else if (ib.op == OP_CALL) {
         const NumCallSite& cs = callAt.at((u32)k);
         if (cs.intrinId >= 0) {
@@ -5640,25 +6844,116 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
             addArg(call, a);
           stN(fCur, ib.a, call);
         }
+        curInt[ib.a] = nullptr;
       } else {
         emitMath(fCur, ib, getF);
+        if (pureOut[k][ib.a]) {
+          Inst* ivRes = f->emitEnd(fCur, Op::FToI, IT_W, B.L, ldN(fCur, ib.a));
+          ivRes->sign = true;
+          B.st(fCur, intS[ib.a], ivRes, TC_INT + 3);
+          curInt[ib.a] = ivRes;
+        } else {
+          curInt[ib.a] = nullptr;
+        }
       }
     }
     Inst* nxtI = f->emitEnd(fCur, Op::Add, IT_W, B.L, idx, B.cW(fCur, 1));
     B.st(fCur, idxS, nxtI, TC_INT + 3);
-    irEmitCondBr(f, fCur, f->emitEnd(fCur, Op::LtS, IT_W, B.L, nxtI, lI), fHead, bmap[after], B.L);
+    irEmitCondBrProb(f, fCur, f->emitEnd(fCur, Op::LtS, IT_W, B.L, nxtI, lI), fHead, bmap[after], B.L, PROB_LOOP);
     cur = slowBB;
   };
 
-  auto emitTblAcc = [&](Block*& cur, bool isSt, u8 valKind, u32 tR, bool constIdx, i32 cKey, u32 kR, u32 vR) {
+  auto emitTblAcc = [&](Block*& cur, size_t pc, bool isSt, u8 valKind, u32 tR, bool constIdx, i32 cKey, u32 kR, u32 vR) {
+    u8 ekHint = (pc < fn->elemICs.size()) ? fn->elemICs[pc].kind : (u8)EK_NONE;
     Inst* tv = ldT(cur, tR);
     Inst* kf = constIdx ? B.cF(cur, (double)cKey) : ldN(cur, kR);
+    // Ultra-fast path for private non-escaping local numeric/integer arrays
+    if (valKind == RK_NUM && privArrS[tR]) {
+      Block *fast = f->newBlock(nullptr), *slow = f->newBlock(nullptr), *mrg = f->newBlock(nullptr);
+      Inst* ap = B.ld(cur, privArrS[tR], IT_W, TC_INT + 3);
+      Inst* al = B.ld(cur, privLenS[tR], IT_W, TC_INT + 3);
+      Inst* i0 = nullptr;
+      Inst* ok = nullptr;
+      if (constIdx) {
+        i0 = B.cW(cur, (i64)(cKey - 1));
+        ok = f->emitEnd(cur, Op::LtU, IT_W, B.L, i0, al);
+      } else if (pureSt[pc][kR]) {
+        i0 = f->emitEnd(cur, Op::Sub, IT_W, B.L, ldI(cur, kR), B.cW(cur, 1));
+        ok = f->emitEnd(cur, Op::LtU, IT_W, B.L, i0, al);
+      } else {
+        Inst* ki = f->emitEnd(cur, Op::FToI, IT_W, B.L, kf);
+        ki->sign = true;
+        Inst* kb = f->emitEnd(cur, Op::IToF, IT_F64, B.L, ki);
+        kb->sign = true;
+        i0 = f->emitEnd(cur, Op::Sub, IT_W, B.L, ki, B.cW(cur, 1));
+        ok = f->emitEnd(cur, Op::And, IT_W, B.L, f->emitEnd(cur, Op::FEq, IT_W, B.L, kb, kf), f->emitEnd(cur, Op::LtU, IT_W, B.L, i0, al));
+      }
+      if (isSt && privIsInt[tR]) {
+        Inst* valI = nullptr;
+        if (pureSt[pc][vR]) {
+          valI = ldI(cur, vR);
+        } else {
+          Inst* vf = ldN(cur, vR);
+          valI = f->emitEnd(cur, Op::FToI, IT_W, B.L, vf);
+          valI->sign = true;
+          Inst* vb = f->emitEnd(cur, Op::IToF, IT_F64, B.L, valI);
+          vb->sign = true;
+          Inst* inRng = f->emitEnd(cur, Op::LtU, IT_W, B.L, f->emitEnd(cur, Op::Add, IT_W, B.L, valI, B.cW(cur, 1LL << 48)), B.cW(cur, 1LL << 49));
+          ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::And, IT_W, B.L, f->emitEnd(cur, Op::FEq, IT_W, B.L, vb, vf), inRng));
+        }
+        irEmitCondBrProb(f, cur, ok, fast, slow, B.L, PROB_LIKELY);
+        Inst* el = f->emitEnd(fast, Op::Add, IT_W, B.L, ap, f->emitEnd(fast, Op::Shl, IT_W, B.L, i0, B.cW(fast, 3)));
+        B.st(fast, el, valI, TC_TBL_NUM);
+        irEmitBr(f, fast, mrg, B.L);
+        B.call(slow, H.setTblInt, IT_VOID, {vmArg, tv, kf, ldN(slow, vR)});
+        syncPrivTbl(slow, tR);
+        irEmitBr(f, slow, mrg, B.L);
+      } else {
+        irEmitCondBrProb(f, cur, ok, fast, slow, B.L, PROB_LIKELY);
+        Inst* el = f->emitEnd(fast, Op::Add, IT_W, B.L, ap, f->emitEnd(fast, Op::Shl, IT_W, B.L, i0, B.cW(fast, 3)));
+        if (isSt) {
+          B.st(fast, el, ldN(fast, vR), TC_TBL_NUM);
+        } else if (privIsInt[tR]) {
+          Inst* ivV = B.ld(fast, el, IT_W, TC_TBL_NUM);
+          if (pureOut[pc][vR]) {
+            stI(fast, vR, ivV);
+          } else {
+            Inst* fv = f->emitEnd(fast, Op::IToF, IT_F64, B.L, ivV);
+            fv->sign = true;
+            stN(fast, vR, fv);
+          }
+        } else {
+          stN(fast, vR, B.ld(fast, el, IT_F64, TC_TBL_NUM));
+        }
+        irEmitBr(f, fast, mrg, B.L);
+        if (isSt) {
+          B.call(slow, H.setTblNum, IT_VOID, {vmArg, tv, kf, ldN(slow, vR)});
+          syncPrivTbl(slow, tR);
+        } else {
+          Inst* rv = B.call(slow, H.getTblNum, IT_F64, {vmArg, tv, kf});
+          if (pureOut[pc][vR]) {
+            Inst* rvi = f->emitEnd(slow, Op::FToI, IT_W, B.L, rv);
+            rvi->sign = true;
+            stI(slow, vR, rvi);
+          } else {
+            stN(slow, vR, rv);
+          }
+        }
+        irEmitBr(f, slow, mrg, B.L);
+      }
+      cur = mrg;
+      return;
+    }
     Inst* i0 = nullptr;
     Block *chk = f->newBlock(nullptr), *fast = f->newBlock(nullptr), *slow = f->newBlock(nullptr), *mrg = f->newBlock(nullptr);
     if (constIdx) {
       Inst* isT = f->emitEnd(cur, Op::Eq, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)TAG_MASK)), B.cW(cur, (i64)TAG_TBL));
-      irEmitCondBr(f, cur, isT, chk, slow, B.L);
+      irEmitCondBrProb(f, cur, isT, chk, slow, B.L, PROB_LIKELY);
       i0 = B.cW(chk, (i64)(cKey - 1));
+    } else if (pureSt[pc][kR]) {
+      Inst* isT = f->emitEnd(cur, Op::Eq, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)TAG_MASK)), B.cW(cur, (i64)TAG_TBL));
+      irEmitCondBrProb(f, cur, isT, chk, slow, B.L, PROB_LIKELY);
+      i0 = f->emitEnd(chk, Op::Sub, IT_W, B.L, ldI(chk, kR), B.cW(chk, 1));
     } else {
       Inst* ki = f->emitEnd(cur, Op::FToI, IT_W, B.L, kf);
       ki->sign = true;
@@ -5666,68 +6961,133 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
       kb->sign = true;
       Inst* ok1 = f->emitEnd(cur, Op::And, IT_W, B.L, f->emitEnd(cur, Op::FEq, IT_W, B.L, kb, kf),
                              f->emitEnd(cur, Op::Eq, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)TAG_MASK)), B.cW(cur, (i64)TAG_TBL)));
-      irEmitCondBr(f, cur, ok1, chk, slow, B.L);
+      irEmitCondBrProb(f, cur, ok1, chk, slow, B.L, PROB_LIKELY);
       i0 = f->emitEnd(chk, Op::Sub, IT_W, B.L, ki, B.cW(chk, 1));
     }
     Inst* tp = f->emitEnd(chk, Op::And, IT_W, B.L, tv, B.cW(chk, (i64)PAYLOAD));
     if (valKind == RK_NUM) {
-      Inst* ap = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, numArr))), IT_W, TC_INT + 3);
-      Inst* al = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, numLen))), IT_W, TC_INT + 3);
-      Inst* okA = f->emitEnd(chk, Op::And, IT_W, B.L, f->emitEnd(chk, Op::Ne, IT_W, B.L, ap, B.cW(chk, 0)), f->emitEnd(chk, Op::LtU, IT_W, B.L, i0, al));
-      irEmitCondBr(f, chk, okA, fast, slow, B.L);
-      Inst* el = f->emitEnd(fast, Op::Add, IT_W, B.L, ap, f->emitEnd(fast, Op::Shl, IT_W, B.L, i0, B.cW(fast, 3)));
-      if (isSt)
-        B.st(fast, el, ldN(fast, vR), TC_FLOAT + 3);
-      else
-        stN(fast, vR, B.ld(fast, el, IT_F64, TC_FLOAT + 3));
-      irEmitBr(f, fast, mrg, B.L);
-      if (isSt)
+      Inst* fl = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, flags))), IT_W, TC_TBL_META, 4);
+      Inst* ap = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, numArr))), IT_W, TC_TBL_HDR);
+      Inst* al = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
+      u32 flMask = isSt ? (TF_NUM_MODE | TF_HAS_META | TF_PROTO) : TF_NUM_MODE;
+      Inst* inBnd = f->emitEnd(chk, Op::LtU, IT_W, B.L, i0, al);
+      Inst* okN = f->emitEnd(chk, Op::And, IT_W, B.L,
+                             f->emitEnd(chk, Op::Eq, IT_W, B.L, f->emitEnd(chk, Op::And, IT_W, B.L, fl, B.cW(chk, (i64)flMask)), B.cW(chk, (i64)TF_NUM_MODE)),
+                             inBnd);
+      if (isSt) {
+        irEmitCondBrProb(f, chk, okN, fast, slow, B.L, PROB_LIKELY);
+        Inst* el = f->emitEnd(fast, Op::Add, IT_W, B.L, ap, f->emitEnd(fast, Op::Shl, IT_W, B.L, i0, B.cW(fast, 3)));
+        B.st(fast, el, ldN(fast, vR), TC_TBL_NUM);
+        irEmitBr(f, fast, mrg, B.L);
         B.call(slow, H.setTblNum, IT_VOID, {vmArg, tv, kf, ldN(slow, vR)});
-      else
+        irEmitBr(f, slow, mrg, B.L);
+      } else {
+        // Also handle numeric element stored in boxArr (e.g., `tree[1]` in binarytrees ItemCheck!)
+        Block *boxChk = f->newBlock(nullptr), *boxHit = f->newBlock(nullptr), *boxNum = f->newBlock(nullptr);
+        irEmitCondBrProb(f, chk, okN, fast, boxChk, B.L, ekHint == EK_BOX ? PROB_UNLIKELY : PROB_LIKELY);
+        Inst* el = f->emitEnd(fast, Op::Add, IT_W, B.L, ap, f->emitEnd(fast, Op::Shl, IT_W, B.L, i0, B.cW(fast, 3)));
+        stN(fast, vR, B.ld(fast, el, IT_F64, TC_TBL_NUM));
+        irEmitBr(f, fast, mrg, B.L);
+        Inst* okB = f->emitEnd(boxChk, Op::And, IT_W, B.L,
+                               f->emitEnd(boxChk, Op::Eq, IT_W, B.L, f->emitEnd(boxChk, Op::And, IT_W, B.L, fl, B.cW(boxChk, (i64)(TF_NUM_MODE | TF_BOOL_MODE))), B.cW(boxChk, 0)),
+                               inBnd);
+        irEmitCondBrProb(f, boxChk, okB, boxHit, slow, B.L, PROB_LIKELY);
+        Inst* raw = B.ld(boxHit, f->emitEnd(boxHit, Op::Add, IT_W, B.L, ap, f->emitEnd(boxHit, Op::Shl, IT_W, B.L, i0, B.cW(boxHit, 3))), IT_W, TC_TBL_BOX);
+        irEmitCondBrProb(f, boxHit, f->emitEnd(boxHit, Op::LtU, IT_W, B.L, raw, B.cW(boxHit, (i64)TAG_NIL)), boxNum, slow, B.L, PROB_LIKELY);
+        stN(boxNum, vR, f->emitEnd(boxNum, Op::Bitcast, IT_F64, B.L, raw));
+        irEmitBr(f, boxNum, mrg, B.L);
         stN(slow, vR, B.call(slow, H.getTblNum, IT_F64, {vmArg, tv, kf}));
-      irEmitBr(f, slow, mrg, B.L);
+        irEmitBr(f, slow, mrg, B.L);
+      }
+    } else if (valKind == RK_BOOL) {
+      // RK_BOOL: compact 1-byte boolArr OR boxArr truthiness (e.g., `if tree[2]` in binarytrees ItemCheck!)
+      Inst* fl = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, flags))), IT_W, TC_TBL_META, 4);
+      Inst* ap = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, boolArr))), IT_W, TC_TBL_HDR);
+      Inst* al = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
+      Inst* inBnd = f->emitEnd(chk, Op::LtU, IT_W, B.L, i0, al);
+      Inst* isBoolM = f->emitEnd(chk, Op::Ne, IT_W, B.L, f->emitEnd(chk, Op::And, IT_W, B.L, fl, B.cW(chk, (i64)TF_BOOL_MODE)), B.cW(chk, 0));
+      if (isSt) {
+        Inst* okA = f->emitEnd(chk, Op::And, IT_W, B.L, isBoolM,
+                               f->emitEnd(chk, Op::And, IT_W, B.L, inBnd,
+                                          f->emitEnd(chk, Op::Eq, IT_W, B.L, f->emitEnd(chk, Op::And, IT_W, B.L, fl, B.cW(chk, (i64)(TF_HAS_META | TF_PROTO))), B.cW(chk, 0))));
+        irEmitCondBrProb(f, chk, okA, fast, slow, B.L, PROB_LIKELY);
+        Inst* el = f->emitEnd(fast, Op::Add, IT_W, B.L, ap, i0);
+        Inst* enc = f->emitEnd(fast, Op::Add, IT_W, B.L, ldB(fast, vR), B.cW(fast, 1));
+        B.st(fast, el, enc, TC_TBL_BOOL, 1);
+        irEmitBr(f, fast, mrg, B.L);
+        Inst* sv = f->emitEnd(slow, Op::Or, IT_W, B.L, B.cW(slow, (i64)TAG_BOOL), ldB(slow, vR));
+        B.call(slow, H.setTblVal, IT_VOID, {vmArg, tv, kf, sv});
+        irEmitBr(f, slow, mrg, B.L);
+      } else {
+        Block *boxChk = f->newBlock(nullptr), *boxHit = f->newBlock(nullptr), *boxOob = f->newBlock(nullptr), *boxNil = f->newBlock(nullptr);
+        irEmitCondBrProb(f, chk, f->emitEnd(chk, Op::And, IT_W, B.L, isBoolM, inBnd), fast, boxChk, B.L, ekHint == EK_BOX ? PROB_UNLIKELY : PROB_LIKELY);
+        Inst* bv = B.ld(fast, f->emitEnd(fast, Op::Add, IT_W, B.L, ap, i0), IT_W, TC_TBL_BOOL, 1);
+        stB(fast, vR, f->emitEnd(fast, Op::Eq, IT_W, B.L, bv, B.cW(fast, 2)));
+        irEmitBr(f, fast, mrg, B.L);
+        Inst* isPlainBox = f->emitEnd(boxChk, Op::Eq, IT_W, B.L, f->emitEnd(boxChk, Op::And, IT_W, B.L, fl, B.cW(boxChk, (i64)(TF_NUM_MODE | TF_BOOL_MODE | TF_HAS_META))), B.cW(boxChk, 0));
+        Block* boxGo = f->newBlock(nullptr);
+        irEmitCondBrProb(f, boxChk, isPlainBox, boxGo, slow, B.L, PROB_LIKELY);
+        irEmitCondBr(f, boxGo, inBnd, boxHit, boxOob, B.L);
+        Inst* rv = B.ld(boxHit, f->emitEnd(boxHit, Op::Add, IT_W, B.L, ap, f->emitEnd(boxHit, Op::Shl, IT_W, B.L, i0, B.cW(boxHit, 3))), IT_W, TC_TBL_BOX);
+        Inst* tr = f->emitEnd(boxHit, Op::And, IT_W, B.L, f->emitEnd(boxHit, Op::Ne, IT_W, B.L, rv, B.cW(boxHit, (i64)TAG_NIL)),
+                              f->emitEnd(boxHit, Op::Ne, IT_W, B.L, rv, B.cW(boxHit, (i64)VAL_FALSE)));
+        stB(boxHit, vR, tr);
+        irEmitBr(f, boxHit, mrg, B.L);
+        Inst* ex = B.ld(boxOob, f->emitEnd(boxOob, Op::Add, IT_W, B.L, tp, B.cW(boxOob, (i64)offsetof(TableHdr, extra))), IT_W, TC_TBL_META);
+        irEmitCondBrProb(f, boxOob, f->emitEnd(boxOob, Op::Eq, IT_W, B.L, ex, B.cW(boxOob, 0)), boxNil, slow, B.L, PROB_LIKELY);
+        stB(boxNil, vR, B.cW(boxNil, 0));
+        irEmitBr(f, boxNil, mrg, B.L);
+        Inst* sv = B.call(slow, H.getTblVal, IT_W, {vmArg, tv, kf});
+        Inst* str = f->emitEnd(slow, Op::And, IT_W, B.L, f->emitEnd(slow, Op::Ne, IT_W, B.L, sv, B.cW(slow, (i64)TAG_NIL)),
+                               f->emitEnd(slow, Op::Ne, IT_W, B.L, sv, B.cW(slow, (i64)VAL_FALSE)));
+        stB(slow, vR, str);
+        irEmitBr(f, slow, mrg, B.L);
+      }
     } else {
-      // RK_TBL or RK_BOOL in boxArr
-      Inst* ap = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, boxArr))), IT_W, TC_INT + 3);
-      Inst* al = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, boxLen))), IT_W, TC_INT + 3);
-      Inst* okA = f->emitEnd(chk, Op::And, IT_W, B.L, f->emitEnd(chk, Op::Ne, IT_W, B.L, ap, B.cW(chk, 0)), f->emitEnd(chk, Op::LtU, IT_W, B.L, i0, al));
-      irEmitCondBr(f, chk, okA, fast, slow, B.L);
+      // RK_TBL in boxArr
+      Inst* fl = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, flags))), IT_W, TC_TBL_META, 4);
+      Inst* ap = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, boxArr))), IT_W, TC_TBL_HDR);
+      Inst* al = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
+      u32 flMask = isSt ? (TF_NUM_MODE | TF_BOOL_MODE | TF_HAS_META | TF_PROTO) : (TF_NUM_MODE | TF_BOOL_MODE);
+      Inst* okA = f->emitEnd(chk, Op::And, IT_W, B.L,
+                             f->emitEnd(chk, Op::Eq, IT_W, B.L, f->emitEnd(chk, Op::And, IT_W, B.L, fl, B.cW(chk, (i64)flMask)), B.cW(chk, 0)),
+                             f->emitEnd(chk, Op::LtU, IT_W, B.L, i0, al));
+      irEmitCondBrProb(f, chk, okA, fast, slow, B.L, PROB_LIKELY);
       Inst* el = f->emitEnd(fast, Op::Add, IT_W, B.L, ap, f->emitEnd(fast, Op::Shl, IT_W, B.L, i0, B.cW(fast, 3)));
       if (isSt) {
         Inst* bv = (valKind == RK_TBL) ? ldT(fast, vR) : f->emitEnd(fast, Op::Or, IT_W, B.L, B.cW(fast, (i64)TAG_BOOL), ldB(fast, vR));
-        B.st(fast, el, bv, TC_INT + 3);
+        B.st(fast, el, bv, TC_TBL_BOX);
         irEmitBr(f, fast, mrg, B.L);
-        // Fast 1-element append to boxArr when i0 == boxLen && boxLen < boxCap && no meta/extra!
+        // Fast 1-element append to boxArr when i0 == arrLen && arrLen < arrCap && no meta/extra!
         Block *appChk = f->newBlock(nullptr), *appFast = f->newBlock(nullptr);
-        // Redirect chk's false edge from slow to appChk? Easier: re-check inside slow before C call!
         Inst* tp2 = f->emitEnd(slow, Op::And, IT_W, B.L, tv, B.cW(slow, (i64)PAYLOAD));
         Inst* isT2 = f->emitEnd(slow, Op::Eq, IT_W, B.L, f->emitEnd(slow, Op::And, IT_W, B.L, tv, B.cW(slow, (i64)TAG_MASK)), B.cW(slow, (i64)TAG_TBL));
         Block* slowCall = f->newBlock(nullptr);
-        irEmitCondBr(f, slow, isT2, appChk, slowCall, B.L);
+        irEmitCondBrProb(f, slow, isT2, appChk, slowCall, B.L, PROB_LIKELY);
         Inst* ki2 = f->emitEnd(appChk, Op::FToI, IT_W, B.L, kf);
         ki2->sign = true;
         Inst* i02 = f->emitEnd(appChk, Op::Sub, IT_W, B.L, ki2, B.cW(appChk, 1));
-        Inst* ap2 = B.ld(appChk, f->emitEnd(appChk, Op::Add, IT_W, B.L, tp2, B.cW(appChk, (i64)offsetof(TableHdr, boxArr))), IT_W, TC_INT + 3);
-        Inst* al2 = B.ld(appChk, f->emitEnd(appChk, Op::Add, IT_W, B.L, tp2, B.cW(appChk, (i64)offsetof(TableHdr, boxLen))), IT_W, TC_INT + 3);
-        Inst* ac2 = B.ld(appChk, f->emitEnd(appChk, Op::Add, IT_W, B.L, tp2, B.cW(appChk, (i64)offsetof(TableHdr, boxCap))), IT_W, TC_INT + 3);
-        Inst* fl2 = B.ld(appChk, f->emitEnd(appChk, Op::Add, IT_W, B.L, tp2, B.cW(appChk, (i64)offsetof(TableHdr, flags))), IT_W, TC_INT + 2, 4);
-        Inst* ex2 = B.ld(appChk, f->emitEnd(appChk, Op::Add, IT_W, B.L, tp2, B.cW(appChk, (i64)offsetof(TableHdr, extra))), IT_W, TC_INT + 3);
+        Inst* ap2 = B.ld(appChk, f->emitEnd(appChk, Op::Add, IT_W, B.L, tp2, B.cW(appChk, (i64)offsetof(TableHdr, boxArr))), IT_W, TC_TBL_HDR);
+        Inst* al2 = B.ld(appChk, f->emitEnd(appChk, Op::Add, IT_W, B.L, tp2, B.cW(appChk, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
+        Inst* ac2 = B.ld(appChk, f->emitEnd(appChk, Op::Add, IT_W, B.L, tp2, B.cW(appChk, (i64)offsetof(TableHdr, arrCap))), IT_W, TC_TBL_HDR);
+        Inst* fl2 = B.ld(appChk, f->emitEnd(appChk, Op::Add, IT_W, B.L, tp2, B.cW(appChk, (i64)offsetof(TableHdr, flags))), IT_W, TC_TBL_META, 4);
+        Inst* ex2 = B.ld(appChk, f->emitEnd(appChk, Op::Add, IT_W, B.L, tp2, B.cW(appChk, (i64)offsetof(TableHdr, extra))), IT_W, TC_TBL_META);
         Inst* okApp = f->emitEnd(appChk, Op::And, IT_W, B.L,
                                  f->emitEnd(appChk, Op::And, IT_W, B.L, f->emitEnd(appChk, Op::Ne, IT_W, B.L, ap2, B.cW(appChk, 0)), f->emitEnd(appChk, Op::Eq, IT_W, B.L, i02, al2)),
                                  f->emitEnd(appChk, Op::And, IT_W, B.L, f->emitEnd(appChk, Op::LtS, IT_W, B.L, al2, ac2),
                                             f->emitEnd(appChk, Op::And, IT_W, B.L,
-                                                       f->emitEnd(appChk, Op::Eq, IT_W, B.L, f->emitEnd(appChk, Op::And, IT_W, B.L, fl2, B.cW(appChk, (i64)(TF_HAS_META | TF_NUM_MODE | TF_PROTO))), B.cW(appChk, 0)),
+                                                       f->emitEnd(appChk, Op::Eq, IT_W, B.L, f->emitEnd(appChk, Op::And, IT_W, B.L, fl2, B.cW(appChk, (i64)(TF_HAS_META | TF_NUM_MODE | TF_BOOL_MODE | TF_PROTO))), B.cW(appChk, 0)),
                                                        f->emitEnd(appChk, Op::Eq, IT_W, B.L, ex2, B.cW(appChk, 0)))));
-        irEmitCondBr(f, appChk, okApp, appFast, slowCall, B.L);
+        irEmitCondBrProb(f, appChk, okApp, appFast, slowCall, B.L, PROB_LIKELY);
         Inst* bv2 = (valKind == RK_TBL) ? ldT(appFast, vR) : f->emitEnd(appFast, Op::Or, IT_W, B.L, B.cW(appFast, (i64)TAG_BOOL), ldB(appFast, vR));
-        B.st(appFast, f->emitEnd(appFast, Op::Add, IT_W, B.L, ap2, f->emitEnd(appFast, Op::Shl, IT_W, B.L, i02, B.cW(appFast, 3))), bv2, TC_INT + 3);
-        B.st(appFast, f->emitEnd(appFast, Op::Add, IT_W, B.L, tp2, B.cW(appFast, (i64)offsetof(TableHdr, boxLen))), f->emitEnd(appFast, Op::Add, IT_W, B.L, al2, B.cW(appFast, 1)), TC_INT + 3);
+        B.st(appFast, f->emitEnd(appFast, Op::Add, IT_W, B.L, ap2, f->emitEnd(appFast, Op::Shl, IT_W, B.L, i02, B.cW(appFast, 3))), bv2, TC_TBL_BOX);
+        B.st(appFast, f->emitEnd(appFast, Op::Add, IT_W, B.L, tp2, B.cW(appFast, (i64)offsetof(TableHdr, arrLen))), f->emitEnd(appFast, Op::Add, IT_W, B.L, al2, B.cW(appFast, 1)), TC_TBL_HDR);
         irEmitBr(f, appFast, mrg, B.L);
         Inst* sv = (valKind == RK_TBL) ? ldT(slowCall, vR) : f->emitEnd(slowCall, Op::Or, IT_W, B.L, B.cW(slowCall, (i64)TAG_BOOL), ldB(slowCall, vR));
         B.call(slowCall, H.setTblVal, IT_VOID, {vmArg, tv, kf, sv});
         irEmitBr(f, slowCall, mrg, B.L);
       } else {
-        Inst* rv = B.ld(fast, el, IT_W, TC_INT + 3);
+        Inst* rv = B.ld(fast, el, IT_W, TC_TBL_BOX);
         if (valKind == RK_TBL) {
           stT(fast, vR, rv);
           irEmitBr(f, fast, mrg, B.L);
@@ -5808,7 +7168,7 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
         bool clobTbl = false;
         for (const TblReq& tr : reqs)
           clobTbl |= (ib.a == tr.tR);
-        if (clobTbl)
+        if (clobTbl || pureOut[k][ib.a])
           break;
         if (ib.op == OP_GETUPVAL && (fn->upvalDescs[ib.b].mutated || fn->singleClosure != cl))
           break;
@@ -5820,7 +7180,7 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
         bool clobTbl = false;
         for (const TblReq& tr : reqs)
           clobTbl |= (ib.a == tr.tR);
-        if (clobTbl)
+        if (clobTbl || pureOut[k][ib.a])
           break;
         endPc = k + 1;
       } else {
@@ -5837,31 +7197,31 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
       Inst* tv = ldT(cur, tr.tR);
       Block* chk1 = f->newBlock(nullptr);
       Inst* isT = f->emitEnd(cur, Op::Eq, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)TAG_MASK)), B.cW(cur, (i64)TAG_TBL));
-      irEmitCondBr(f, cur, isT, chk1, slowB, B.L);
+      irEmitCondBrProb(f, cur, isT, chk1, slowB, B.L, PROB_LIKELY);
       cur = chk1;
       Inst* tp = f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)PAYLOAD));
-      Inst* sid = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, shapeId))), IT_W, TC_INT + 2, 4);
+      Inst* sid = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, shapeId))), IT_W, TC_TBL_META, 4);
       Inst* ok = f->emitEnd(cur, Op::Eq, IT_W, B.L, sid, B.cW(cur, (i64)tr.shapeId));
       if (tr.hasWrite || tr.proto) {
-        Inst* mt = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, metatable))), IT_W, TC_INT + 3);
+        Inst* mt = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, metatable))), IT_W, TC_TBL_META);
         ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::Eq, IT_W, B.L, mt, B.cW(cur, (i64)(uintptr_t)tr.proto)));
       }
       if (tr.proto) {
-        Inst* ep = B.ld(cur, B.cW(cur, (i64)(uintptr_t)&vm.protoEpoch), IT_W, TC_INT + 3);
+        Inst* ep = B.ld(cur, B.cW(cur, (i64)(uintptr_t)&vm.protoEpoch), IT_W, TC_VM_EPOCH);
         ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::Eq, IT_W, B.L, ep, B.cW(cur, (i64)tr.epoch)));
       }
       Block* okS = f->newBlock(nullptr);
-      irEmitCondBr(f, cur, ok, okS, slowB, B.L);
+      irEmitCondBrProb(f, cur, ok, okS, slowB, B.L, PROB_LIKELY);
       cur = okS;
-      slotPtrs[i] = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, slots))), IT_W, TC_INT + 3);
+      slotPtrs[i] = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, tp, B.cW(cur, (i64)offsetof(TableHdr, slots))), IT_W, TC_TBL_META);
     }
     // Guard every read field is numeric (< TAG_NIL) once before any store
     Inst* allNum = B.cW(cur, 1);
     for (auto& rs : readSlots) {
-      Inst* raw = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, slotPtrs[rs.first], B.cW(cur, (i64)rs.second * 8)), IT_W, TC_INT + 3);
+      Inst* raw = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, slotPtrs[rs.first], B.cW(cur, (i64)rs.second * 8)), IT_W, TC_TBL_SLOT);
       allNum = f->emitEnd(cur, Op::And, IT_W, B.L, allNum, f->emitEnd(cur, Op::LtU, IT_W, B.L, raw, B.cW(cur, (i64)TAG_NIL)));
     }
-    irEmitCondBr(f, cur, allNum, fastB, slowB, B.L);
+    irEmitCondBrProb(f, cur, allNum, fastB, slowB, B.L, PROB_LIKELY);
 
     // Emit branchless fastB!
     auto getFN = [&](u32 r) { return ldN(fastB, r); };
@@ -5897,14 +7257,14 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
         while (reqs[ri].tR != ib.b)
           ri++;
         Inst* addr = f->emitEnd(fastB, Op::Add, IT_W, B.L, slotPtrs[ri], B.cW(fastB, (i64)e.slot * 8));
-        stN(fastB, ib.a, B.ld(fastB, addr, IT_F64, TC_FLOAT + 3));
+        stN(fastB, ib.a, B.ld(fastB, addr, IT_F64, TC_TBL_SLOT));
       } else if (ib.op == OP_SETFIELD) {
         const PropICEntry& e = fn->propICs[ib.b].entries[0];
         size_t ri = 0;
         while (reqs[ri].tR != ib.a)
           ri++;
         Inst* addr = f->emitEnd(fastB, Op::Add, IT_W, B.L, slotPtrs[ri], B.cW(fastB, (i64)e.slot * 8));
-        B.st(fastB, addr, ldN(fastB, (u32)ib.c), TC_FLOAT + 3);
+        B.st(fastB, addr, ldN(fastB, (u32)ib.c), TC_TBL_SLOT);
       } else if (ib.op == OP_CALL) {
         const NumCallSite& cs = callAt.at((u32)k);
         emitIntrinOp(fastB, ib.a, cs.intrinId, ldN(fastB, ib.a + 1u),
@@ -5984,11 +7344,14 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
     auto getN = [&](u32 r) { return ldN(cur, r); };
     if (bc.op == OP_GETGLOBAL) {
       if (anyS[bc.a])
-        stA(cur, bc.a, B.ld(cur, B.cW(cur, (i64)(uintptr_t)&vm.globalVals[bc.b]), IT_W, TC_INT + 3));
+        stA(cur, bc.a, B.ld(cur, B.cW(cur, (i64)(uintptr_t)&vm.globalVals[bc.b]), IT_W, TC_VM_STATE));
     } else if (bc.op == OP_LOADK) {
       u64 v = fn->consts[bc.b];
       if (isNum(v))
-        stN(cur, bc.a, B.cF(cur, asNum(v)));
+        if (pureOut[pc][bc.a])
+          stI(cur, bc.a, B.cW(cur, (i64)asNum(v)));
+        else
+          stN(cur, bc.a, B.cF(cur, asNum(v)));
       else if (isBool(v))
         stB(cur, bc.a, B.cW(cur, (v & 1) ? 1 : 0));
       else if (anyS[bc.a])
@@ -5996,16 +7359,23 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
     } else if (bc.op == OP_MOVE) {
       u8 k = info.moveKind[pc];
       if (k == RK_NUM)
-        stN(cur, bc.a, ldN(cur, bc.b));
+        if (pureOut[pc][bc.a] && pureSt[pc][bc.b])
+          stI(cur, bc.a, ldI(cur, bc.b));
+        else
+          stN(cur, bc.a, ldN(cur, bc.b));
       else if (k == RK_BOOL)
         stB(cur, bc.a, ldB(cur, bc.b));
-      else if (k == RK_TBL)
+      else if (k == RK_TBL) {
         stT(cur, bc.a, ldT(cur, bc.b));
-      else if (k == RK_ANY)
+        if (privArrS[bc.a]) {
+          B.st(cur, privArrS[bc.a], B.cW(cur, 0), TC_INT + 3);
+          B.st(cur, privLenS[bc.a], B.cW(cur, 0), TC_INT + 3);
+        }
+      } else if (k == RK_ANY)
         stA(cur, bc.a, ldA(cur, bc.b));
     } else if (bc.op == OP_GETUPVAL) {
       const UpvalDesc& ud = fn->upvalDescs[bc.b];
-      if (!ud.mutated && fn->singleClosure == cl) {
+      if (!info.allUpvalsRuntime && !ud.mutated && cl && fn->singleClosure == cl) {
         u64 v = *cl->upvals[bc.b]->loc;
         if (isNum(v))
           stN(cur, bc.a, B.cF(cur, asNum(v)));
@@ -6016,27 +7386,31 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
         else if (anyS[bc.a])
           stA(cur, bc.a, B.cW(cur, (i64)v));
       } else {
-        Inst* uvs = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, clArg, B.cW(cur, (i64)offsetof(LuaClosure, upvals))), IT_W, TC_INT + 3);
-        Inst* uv = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uvs, B.cW(cur, (i64)bc.b * 8)), IT_W, TC_INT + 3);
-        Inst* loc = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uv, B.cW(cur, (i64)offsetof(Upval, loc))), IT_W, TC_INT + 3);
-        stN(cur, bc.a, B.ld(cur, loc, IT_F64, TC_FLOAT + 3));
+        Inst* uvs = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, clArg, B.cW(cur, (i64)offsetof(LuaClosure, upvals))), IT_W, TC_CL_META);
+        Inst* uv = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uvs, B.cW(cur, (i64)bc.b * 8)), IT_W, TC_CL_META);
+        Inst* loc = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uv, B.cW(cur, (i64)offsetof(Upval, loc))), IT_W, TC_UV_LOC);
+        stN(cur, bc.a, B.ld(cur, loc, IT_F64, TC_UV_VAL));
       }
     } else if (bc.op == OP_SETUPVAL) {
-      Inst* uvs = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, clArg, B.cW(cur, (i64)offsetof(LuaClosure, upvals))), IT_W, TC_INT + 3);
-      Inst* uv = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uvs, B.cW(cur, (i64)bc.b * 8)), IT_W, TC_INT + 3);
-      Inst* loc = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uv, B.cW(cur, (i64)offsetof(Upval, loc))), IT_W, TC_INT + 3);
-      B.st(cur, loc, ldN(cur, bc.a), TC_FLOAT + 3);
+      Inst* uvs = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, clArg, B.cW(cur, (i64)offsetof(LuaClosure, upvals))), IT_W, TC_CL_META);
+      Inst* uv = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uvs, B.cW(cur, (i64)bc.b * 8)), IT_W, TC_CL_META);
+      Inst* loc = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uv, B.cW(cur, (i64)offsetof(Upval, loc))), IT_W, TC_UV_LOC);
+      B.st(cur, loc, ldN(cur, bc.a), TC_UV_VAL);
     } else if (bc.op == OP_NEWTABLE) {
       flushNumRoots(cur);
       stT(cur, bc.a, B.call(cur, H.newTbl, IT_W, {vmArg}));
+      if (privArrS[bc.a]) {
+        B.st(cur, privArrS[bc.a], B.cW(cur, 0), TC_INT + 3);
+        B.st(cur, privLenS[bc.a], B.cW(cur, 0), TC_INT + 3);
+      }
     } else if (bc.op == OP_GETTABLE) {
-      emitTblAcc(cur, false, info.getTblKind[pc], bc.b, false, 0, (u32)bc.c, bc.a);
+      emitTblAcc(cur, pc, false, info.getTblKind[pc], bc.b, false, 0, (u32)bc.c, bc.a);
     } else if (bc.op == OP_GETI) {
-      emitTblAcc(cur, false, info.getTblKind[pc], bc.b, true, bc.c, 0, bc.a);
+      emitTblAcc(cur, pc, false, info.getTblKind[pc], bc.b, true, bc.c, 0, bc.a);
     } else if (bc.op == OP_SETTABLE) {
-      emitTblAcc(cur, true, info.setTblKind[pc], bc.a, false, 0, bc.b, (u32)bc.c);
+      emitTblAcc(cur, pc, true, info.setTblKind[pc], bc.a, false, 0, bc.b, (u32)bc.c);
     } else if (bc.op == OP_SETI) {
-      emitTblAcc(cur, true, info.setTblKind[pc], bc.a, true, (i32)bc.b, 0, (u32)bc.c);
+      emitTblAcc(cur, pc, true, info.setTblKind[pc], bc.a, true, (i32)bc.b, 0, (u32)bc.c);
     } else if (bc.op == OP_GETFIELD) {
       PropIC* ic = &fn->propICs[(size_t)bc.c];
       if (info.getFieldKind[pc] == RK_ANY) {
@@ -6046,15 +7420,15 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
         Inst* tv = ldT(cur, bc.b);
         Block *chk = f->newBlock(nullptr), *fast = f->newBlock(nullptr), *slow = f->newBlock(nullptr), *mrg = f->newBlock(nullptr);
         Inst* isT = f->emitEnd(cur, Op::Eq, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)TAG_MASK)), B.cW(cur, (i64)TAG_TBL));
-        irEmitCondBr(f, cur, isT, chk, slow, B.L);
+        irEmitCondBrProb(f, cur, isT, chk, slow, B.L, PROB_LIKELY);
         Inst* tp = f->emitEnd(chk, Op::And, IT_W, B.L, tv, B.cW(chk, (i64)PAYLOAD));
-        Inst* sid = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, shapeId))), IT_W, TC_INT + 2, 4);
+        Inst* sid = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, shapeId))), IT_W, TC_TBL_META, 4);
         Inst* okS = f->emitEnd(chk, Op::Eq, IT_W, B.L, sid, B.cW(chk, (i64)e.shapeId));
-        irEmitCondBr(f, chk, okS, fast, slow, B.L);
-        Inst* sl = B.ld(fast, f->emitEnd(fast, Op::Add, IT_W, B.L, tp, B.cW(fast, (i64)offsetof(TableHdr, slots))), IT_W, TC_INT + 3);
-        Inst* raw = B.ld(fast, f->emitEnd(fast, Op::Add, IT_W, B.L, sl, B.cW(fast, (i64)e.slot * 8)), IT_W, TC_INT + 3);
+        irEmitCondBrProb(f, chk, okS, fast, slow, B.L, PROB_LIKELY);
+        Inst* sl = B.ld(fast, f->emitEnd(fast, Op::Add, IT_W, B.L, tp, B.cW(fast, (i64)offsetof(TableHdr, slots))), IT_W, TC_TBL_META);
+        Inst* raw = B.ld(fast, f->emitEnd(fast, Op::Add, IT_W, B.L, sl, B.cW(fast, (i64)e.slot * 8)), IT_W, TC_TBL_SLOT);
         Block* okNum = f->newBlock(nullptr);
-        irEmitCondBr(f, fast, f->emitEnd(fast, Op::LtU, IT_W, B.L, raw, B.cW(fast, (i64)TAG_NIL)), okNum, slow, B.L);
+        irEmitCondBrProb(f, fast, f->emitEnd(fast, Op::LtU, IT_W, B.L, raw, B.cW(fast, (i64)TAG_NIL)), okNum, slow, B.L, PROB_LIKELY);
         stN(okNum, bc.a, f->emitEnd(okNum, Op::Bitcast, IT_F64, B.L, raw));
         irEmitBr(f, okNum, mrg, B.L);
         stN(slow, bc.a, B.call(slow, H.getFieldNum, IT_F64, {vmArg, tv, B.cW(slow, (i64)(uintptr_t)ic)}));
@@ -6068,19 +7442,19 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
       Inst* fv = ldN(cur, (u32)bc.c);
       Block *chk = f->newBlock(nullptr), *fast = f->newBlock(nullptr), *slow = f->newBlock(nullptr), *mrg = f->newBlock(nullptr);
       Inst* isT = f->emitEnd(cur, Op::Eq, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)TAG_MASK)), B.cW(cur, (i64)TAG_TBL));
-      irEmitCondBr(f, cur, isT, chk, slow, B.L);
+      irEmitCondBrProb(f, cur, isT, chk, slow, B.L, PROB_LIKELY);
       Inst* tp = f->emitEnd(chk, Op::And, IT_W, B.L, tv, B.cW(chk, (i64)PAYLOAD));
-      Inst* sid = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, shapeId))), IT_W, TC_INT + 2, 4);
-      Inst* mt = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, metatable))), IT_W, TC_INT + 3);
+      Inst* sid = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, shapeId))), IT_W, TC_TBL_META, 4);
+      Inst* mt = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, metatable))), IT_W, TC_TBL_META);
       Inst* okS = f->emitEnd(chk, Op::And, IT_W, B.L, f->emitEnd(chk, Op::Eq, IT_W, B.L, sid, B.cW(chk, (i64)e.shapeId)),
                              f->emitEnd(chk, Op::Eq, IT_W, B.L, mt, B.cW(chk, (i64)(uintptr_t)e.proto)));
       if (e.proto) {
-        Inst* ep = B.ld(chk, B.cW(chk, (i64)(uintptr_t)&vm.protoEpoch), IT_W, TC_INT + 3);
+        Inst* ep = B.ld(chk, B.cW(chk, (i64)(uintptr_t)&vm.protoEpoch), IT_W, TC_VM_EPOCH);
         okS = f->emitEnd(chk, Op::And, IT_W, B.L, okS, f->emitEnd(chk, Op::Eq, IT_W, B.L, ep, B.cW(chk, (i64)e.epoch)));
       }
-      irEmitCondBr(f, chk, okS, fast, slow, B.L);
-      Inst* sl = B.ld(fast, f->emitEnd(fast, Op::Add, IT_W, B.L, tp, B.cW(fast, (i64)offsetof(TableHdr, slots))), IT_W, TC_INT + 3);
-      B.st(fast, f->emitEnd(fast, Op::Add, IT_W, B.L, sl, B.cW(fast, (i64)e.slot * 8)), f->emitEnd(fast, Op::Bitcast, IT_W, B.L, fv), TC_INT + 3);
+      irEmitCondBrProb(f, chk, okS, fast, slow, B.L, PROB_LIKELY);
+      Inst* sl = B.ld(fast, f->emitEnd(fast, Op::Add, IT_W, B.L, tp, B.cW(fast, (i64)offsetof(TableHdr, slots))), IT_W, TC_TBL_META);
+      B.st(fast, f->emitEnd(fast, Op::Add, IT_W, B.L, sl, B.cW(fast, (i64)e.slot * 8)), f->emitEnd(fast, Op::Bitcast, IT_W, B.L, fv), TC_TBL_SLOT);
       irEmitBr(f, fast, mrg, B.L);
       B.call(slow, H.setFieldNum, IT_VOID, {vmArg, tv, B.cW(slow, (i64)(uintptr_t)ic), fv});
       irEmitBr(f, slow, mrg, B.L);
@@ -6091,27 +7465,27 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
       Block *chk = f->newBlock(nullptr), *numB = f->newBlock(nullptr), *boxB = f->newBlock(nullptr),
             *boxOk = f->newBlock(nullptr), *slow = f->newBlock(nullptr), *mrg = f->newBlock(nullptr);
       Inst* isT = f->emitEnd(cur, Op::Eq, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, tv, B.cW(cur, (i64)TAG_MASK)), B.cW(cur, (i64)TAG_TBL));
-      irEmitCondBr(f, cur, isT, chk, slow, B.L);
+      irEmitCondBrProb(f, cur, isT, chk, slow, B.L, PROB_LIKELY);
       Inst* tp = f->emitEnd(chk, Op::And, IT_W, B.L, tv, B.cW(chk, (i64)PAYLOAD));
-      Inst* fl = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, flags))), IT_W, TC_INT + 2, 4);
-      Inst* ex = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, extra))), IT_W, TC_INT + 3);
+      Inst* fl = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, flags))), IT_W, TC_TBL_META, 4);
+      Inst* ex = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, extra))), IT_W, TC_TBL_META);
       Inst* okF = f->emitEnd(chk, Op::And, IT_W, B.L,
-                             f->emitEnd(chk, Op::Eq, IT_W, B.L, f->emitEnd(chk, Op::And, IT_W, B.L, fl, B.cW(chk, (i64)TF_HAS_META)), B.cW(chk, 0)),
+                             f->emitEnd(chk, Op::Eq, IT_W, B.L, f->emitEnd(chk, Op::And, IT_W, B.L, fl, B.cW(chk, (i64)(TF_HAS_META | TF_BOOL_MODE))), B.cW(chk, 0)),
                              f->emitEnd(chk, Op::Eq, IT_W, B.L, ex, B.cW(chk, 0)));
       Block* pick = f->newBlock(nullptr);
-      irEmitCondBr(f, chk, okF, pick, slow, B.L);
+      irEmitCondBrProb(f, chk, okF, pick, slow, B.L, PROB_LIKELY);
       irEmitCondBr(f, pick, f->emitEnd(pick, Op::Ne, IT_W, B.L, f->emitEnd(pick, Op::And, IT_W, B.L, fl, B.cW(pick, (i64)TF_NUM_MODE)), B.cW(pick, 0)), numB, boxB, B.L);
-      Inst* nl = B.ld(numB, f->emitEnd(numB, Op::Add, IT_W, B.L, tp, B.cW(numB, (i64)offsetof(TableHdr, numLen))), IT_W, TC_INT + 3);
+      Inst* nl = B.ld(numB, f->emitEnd(numB, Op::Add, IT_W, B.L, tp, B.cW(numB, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
       Inst* nlf = f->emitEnd(numB, Op::IToF, IT_F64, B.L, nl);
       nlf->sign = true;
       stN(numB, bc.a, nlf);
       irEmitBr(f, numB, mrg, B.L);
-      Inst* bl = B.ld(boxB, f->emitEnd(boxB, Op::Add, IT_W, B.L, tp, B.cW(boxB, (i64)offsetof(TableHdr, boxLen))), IT_W, TC_INT + 3);
-      Inst* bp = B.ld(boxB, f->emitEnd(boxB, Op::Add, IT_W, B.L, tp, B.cW(boxB, (i64)offsetof(TableHdr, boxArr))), IT_W, TC_INT + 3);
-      irEmitCondBr(f, boxB, f->emitEnd(boxB, Op::LtS, IT_W, B.L, B.cW(boxB, 0), bl), boxOk, slow, B.L);
-      Inst* last = B.ld(boxOk, f->emitEnd(boxOk, Op::Add, IT_W, B.L, bp, f->emitEnd(boxOk, Op::Shl, IT_W, B.L, f->emitEnd(boxOk, Op::Sub, IT_W, B.L, bl, B.cW(boxOk, 1)), B.cW(boxOk, 3))), IT_W, TC_INT + 3);
+      Inst* bl = B.ld(boxB, f->emitEnd(boxB, Op::Add, IT_W, B.L, tp, B.cW(boxB, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
+      Inst* bp = B.ld(boxB, f->emitEnd(boxB, Op::Add, IT_W, B.L, tp, B.cW(boxB, (i64)offsetof(TableHdr, boxArr))), IT_W, TC_TBL_HDR);
+      irEmitCondBrProb(f, boxB, f->emitEnd(boxB, Op::LtS, IT_W, B.L, B.cW(boxB, 0), bl), boxOk, slow, B.L, PROB_LIKELY);
+      Inst* last = B.ld(boxOk, f->emitEnd(boxOk, Op::Add, IT_W, B.L, bp, f->emitEnd(boxOk, Op::Shl, IT_W, B.L, f->emitEnd(boxOk, Op::Sub, IT_W, B.L, bl, B.cW(boxOk, 1)), B.cW(boxOk, 3))), IT_W, TC_TBL_BOX);
       Block* boxRet = f->newBlock(nullptr);
-      irEmitCondBr(f, boxOk, f->emitEnd(boxOk, Op::Ne, IT_W, B.L, last, B.cW(boxOk, (i64)TAG_NIL)), boxRet, slow, B.L);
+      irEmitCondBrProb(f, boxOk, f->emitEnd(boxOk, Op::Ne, IT_W, B.L, last, B.cW(boxOk, (i64)TAG_NIL)), boxRet, slow, B.L, PROB_LIKELY);
       Inst* blf = f->emitEnd(boxRet, Op::IToF, IT_F64, B.L, bl);
       blf->sign = true;
       stN(boxRet, bc.a, blf);
@@ -6119,15 +7493,26 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
       stN(slow, bc.a, B.call(slow, H.lenNum, IT_F64, {vmArg, tv}));
       irEmitBr(f, slow, mrg, B.L);
       cur = mrg;
+    } else if ((bc.op == OP_ADD || bc.op == OP_SUB) && pureOut[pc][bc.a] && pureSt[pc][bc.b] && pureSt[pc][(u32)bc.c]) {
+      stI(cur, bc.a, f->emitEnd(cur, bc.op == OP_ADD ? Op::Add : Op::Sub, IT_W, B.L, ldI(cur, bc.b), ldI(cur, (u32)bc.c)));
+    } else if (bc.op == OP_NEG && pureOut[pc][bc.a] && pureSt[pc][bc.b]) {
+      stI(cur, bc.a, f->emitEnd(cur, Op::Sub, IT_W, B.L, B.cW(cur, 0), ldI(cur, bc.b)));
     } else if ((bc.op >= OP_ADD && bc.op <= OP_POW) || bc.op == OP_NEG || bc.op == OP_INTRIN) {
       emitMath(cur, bc, getN);
     } else if (bc.op == OP_NOT) {
       stB(cur, bc.a, f->emitEnd(cur, Op::Eq, IT_W, B.L, ldB(cur, bc.b), B.cW(cur, 0)));
     } else if (bc.op >= OP_EQ && bc.op <= OP_LE) {
-      Op op = bc.op == OP_EQ ? Op::FEq : bc.op == OP_NE ? Op::FNe
-                                     : bc.op == OP_LT   ? Op::FLt
-                                                        : Op::FLe;
-      stB(cur, bc.a, f->emitEnd(cur, op, IT_W, B.L, ldN(cur, bc.b), ldN(cur, (u32)bc.c)));
+      if (pureSt[pc][bc.b] && pureSt[pc][(u32)bc.c]) {
+        Op op = bc.op == OP_EQ ? Op::Eq : bc.op == OP_NE ? Op::Ne
+                                      : bc.op == OP_LT   ? Op::LtS
+                                                         : Op::LeS;
+        stB(cur, bc.a, f->emitEnd(cur, op, IT_W, B.L, ldI(cur, bc.b), ldI(cur, (u32)bc.c)));
+      } else {
+        Op op = bc.op == OP_EQ ? Op::FEq : bc.op == OP_NE ? Op::FNe
+                                       : bc.op == OP_LT   ? Op::FLt
+                                                          : Op::FLe;
+        stB(cur, bc.a, f->emitEnd(cur, op, IT_W, B.L, ldN(cur, bc.b), ldN(cur, (u32)bc.c)));
+      }
     } else if (bc.op == OP_JMP) {
       irEmitBr(f, cur, bmap[(size_t)((ptrdiff_t)pc + 1 + bc.c)], B.L);
     } else if (bc.op == OP_JMPF || bc.op == OP_JMPT) {
@@ -6135,16 +7520,100 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
       irEmitCondBr(f, cur, ldB(cur, bc.a), bc.op == OP_JMPT ? t : fl, bc.op == OP_JMPT ? fl : t, B.L);
     } else if (bc.op == OP_FORPREP) {
       tryHoistFor(cur, pc);
-      irEmitCondBr(f, cur, B.forCond(cur, ldN(cur, bc.a), ldN(cur, bc.a + 1), ldN(cur, bc.a + 2)),
-                   bmap[pc + 1], bmap[(size_t)((ptrdiff_t)pc + 1 + bc.c)], B.L);
+      if (pureSt[pc][bc.a] && pureSt[pc][bc.a + 1] && pureSt[pc][bc.a + 2]) {
+        Inst *ivI = ldI(cur, bc.a), *limI = ldI(cur, bc.a + 1), *stIv = ldI(cur, bc.a + 2);
+        Inst* pos = f->emitEnd(cur, Op::LtS, IT_W, B.L, B.cW(cur, 0), stIv);
+        Inst* le = f->emitEnd(cur, Op::LeS, IT_W, B.L, ivI, limI);
+        Inst* ge = f->emitEnd(cur, Op::LeS, IT_W, B.L, limI, ivI);
+        irEmitCondBr(f, cur, f->emitEnd(cur, Op::Select, IT_W, B.L, pos, le, ge),
+                     bmap[pc + 1], bmap[(size_t)((ptrdiff_t)pc + 1 + bc.c)], B.L);
+      } else {
+        irEmitCondBr(f, cur, B.forCond(cur, ldN(cur, bc.a), ldN(cur, bc.a + 1), ldN(cur, bc.a + 2)),
+                     bmap[pc + 1], bmap[(size_t)((ptrdiff_t)pc + 1 + bc.c)], B.L);
+      }
     } else if (bc.op == OP_FORLOOP) {
-      Inst *st = ldN(cur, bc.a + 2), *iv = f->emitEnd(cur, Op::FAdd, IT_F64, B.L, ldN(cur, bc.a), st);
-      stN(cur, bc.a, iv);
-      irEmitCondBr(f, cur, B.forCond(cur, iv, ldN(cur, bc.a + 1), st),
-                   bmap[(size_t)((ptrdiff_t)pc + 1 + bc.c)], bmap[pc + 1], B.L);
+      if (pureOut[pc][bc.a] && pureSt[pc][bc.a] && pureSt[pc][bc.a + 2]) {
+        Inst* stIv = ldI(cur, bc.a + 2);
+        Inst* ivI = f->emitEnd(cur, Op::Add, IT_W, B.L, ldI(cur, bc.a), stIv);
+        stI(cur, bc.a, ivI);
+        if (pureSt[pc][bc.a + 1]) {
+          Inst* limI = ldI(cur, bc.a + 1);
+          Inst* pos = f->emitEnd(cur, Op::LtS, IT_W, B.L, B.cW(cur, 0), stIv);
+          Inst* le = f->emitEnd(cur, Op::LeS, IT_W, B.L, ivI, limI);
+          Inst* ge = f->emitEnd(cur, Op::LeS, IT_W, B.L, limI, ivI);
+          irEmitCondBrProb(f, cur, f->emitEnd(cur, Op::Select, IT_W, B.L, pos, le, ge),
+                           bmap[(size_t)((ptrdiff_t)pc + 1 + bc.c)], bmap[pc + 1], B.L, PROB_LOOP);
+        } else {
+          irEmitCondBrProb(f, cur, B.forCond(cur, ldN(cur, bc.a), ldN(cur, bc.a + 1), ldN(cur, bc.a + 2)),
+                           bmap[(size_t)((ptrdiff_t)pc + 1 + bc.c)], bmap[pc + 1], B.L, PROB_LOOP);
+        }
+      } else {
+        Inst *st = ldN(cur, bc.a + 2), *iv = f->emitEnd(cur, Op::FAdd, IT_F64, B.L, ldN(cur, bc.a), st);
+        stN(cur, bc.a, iv);
+        irEmitCondBrProb(f, cur, B.forCond(cur, iv, ldN(cur, bc.a + 1), st),
+                         bmap[(size_t)((ptrdiff_t)pc + 1 + bc.c)], bmap[pc + 1], B.L, PROB_LOOP);
+      }
     } else if (bc.op == OP_CALL) {
       const NumCallSite& cs = callAt.at((u32)pc);
-      if (cs.anyCall) {
+      if (cs.anyCall && cs.specProto && numIdx.count(cs.specProto)) {
+        // Speculative direct call to a numeric closure (e.g., inlining `rand()` into `bench_mc`!)
+        LuaProto* sp = cs.specProto;
+        const NumInfo& si = allInfo.at(sp);
+        Inst* callee = ldA(cur, bc.a);
+        Block *chkP = f->newBlock(nullptr), *chkUv = f->newBlock(nullptr), *fast = f->newBlock(nullptr),
+              *slow = f->newBlock(nullptr), *mrg = f->newBlock(nullptr);
+        Inst* isF = f->emitEnd(cur, Op::Eq, IT_W, B.L, f->emitEnd(cur, Op::And, IT_W, B.L, callee, B.cW(cur, (i64)TAG_MASK)), B.cW(cur, (i64)TAG_FUNC));
+        irEmitCondBrProb(f, cur, isF, chkP, slow, B.L, PROB_LIKELY);
+        Inst* clp = f->emitEnd(chkP, Op::And, IT_W, B.L, callee, B.cW(chkP, (i64)PAYLOAD));
+        Inst* pr = B.ld(chkP, f->emitEnd(chkP, Op::Add, IT_W, B.L, clp, B.cW(chkP, (i64)offsetof(LuaClosure, proto))), IT_W, TC_CL_META);
+        irEmitCondBrProb(f, chkP, f->emitEnd(chkP, Op::Eq, IT_W, B.L, pr, B.cW(chkP, (i64)(uintptr_t)sp)), chkUv, slow, B.L, PROB_LIKELY);
+        if (!sp->upvalDescs.empty()) {
+          Inst* uvs = B.ld(chkUv, f->emitEnd(chkUv, Op::Add, IT_W, B.L, clp, B.cW(chkUv, (i64)offsetof(LuaClosure, upvals))), IT_W, TC_CL_META);
+          Inst* allOk = B.cW(chkUv, 1);
+          for (size_t u = 0; u < sp->upvalDescs.size(); u++) {
+            Inst* uv = B.ld(chkUv, f->emitEnd(chkUv, Op::Add, IT_W, B.L, uvs, B.cW(chkUv, (i64)u * 8)), IT_W, TC_CL_META);
+            Inst* loc = B.ld(chkUv, f->emitEnd(chkUv, Op::Add, IT_W, B.L, uv, B.cW(chkUv, (i64)offsetof(Upval, loc))), IT_W, TC_UV_LOC);
+            Inst* val = B.ld(chkUv, loc, IT_W, TC_UV_VAL);
+            allOk = f->emitEnd(chkUv, Op::And, IT_W, B.L, allOk, f->emitEnd(chkUv, Op::LtU, IT_W, B.L, val, B.cW(chkUv, (i64)TAG_NIL)));
+          }
+          irEmitCondBrProb(f, chkUv, allOk, fast, slow, B.L, PROB_LIKELY);
+        } else {
+          irEmitBr(f, chkUv, fast, B.L);
+        }
+        if (si.hasAnyCall)
+          flushNumRoots(fast);
+        std::vector<Inst*> ca = {vmArg, clp};
+        for (u32 k = 0; k < sp->nparams; k++)
+          ca.push_back(si.paramKind[k] == RK_NUM ? ldN(fast, bc.a + 1u + k) : ldT(fast, bc.a + 1u + k));
+        Inst* call = f->emitEnd(fast, Op::Call, IT_F64);
+        call->imm = numIdx.at(sp);
+        for (Inst* a : ca)
+          addArg(call, a);
+        if (cs.retKind == RK_NUM)
+          stN(fast, bc.a, call);
+        irEmitBr(f, fast, mrg, B.L);
+        // Cold fallback
+        flushNumRoots(slow);
+        if (bc.b == 0 && cs.retKind == RK_NUM) {
+          stN(slow, bc.a, B.call(slow, H.callNum0, IT_F64, {vmArg, callee}));
+        } else {
+          for (u32 k = 0; k < bc.b; k++) {
+            u8 ak = cs.argKinds[k];
+            Inst* av = ak == RK_NUM    ? f->emitEnd(slow, Op::Bitcast, IT_W, B.L, ldN(slow, bc.a + 1u + k))
+                       : ak == RK_TBL  ? ldT(slow, bc.a + 1u + k)
+                       : ak == RK_BOOL ? f->emitEnd(slow, Op::Or, IT_W, B.L, B.cW(slow, (i64)TAG_BOOL), ldB(slow, bc.a + 1u + k))
+                                       : ldA(slow, bc.a + 1u + k);
+            B.st(slow, f->emitEnd(slow, Op::Add, IT_W, B.L, retBufSlot, B.cW(slow, (i64)k * 8)), av, TC_INT + 3);
+          }
+          CallIC* ic = &fn->callICs[(size_t)bc.c];
+          if (cs.retKind == RK_NUM && !ic->hasMultArg)
+            stN(slow, bc.a, B.call(slow, H.callNum, IT_F64, {vmArg, callee, retBufSlot, B.cW(slow, bc.b), B.cW(slow, (i64)(uintptr_t)ic)}));
+          else
+            B.call(slow, ic->hasMultArg ? H.callMult : H.call, IT_W, {vmArg, callee, retBufSlot, B.cW(slow, bc.b), B.cW(slow, (i64)(uintptr_t)ic)});
+        }
+        irEmitBr(f, slow, mrg, B.L);
+        cur = mrg;
+      } else if (cs.anyCall) {
         flushNumRoots(cur);
         Inst* callee = ldA(cur, bc.a);
         if (bc.b == 0 && cs.retKind == RK_NUM) {
@@ -6211,10 +7680,10 @@ static void emitNumericWrapper(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, 
   Block *cur = f->newBlock(nullptr), *fb = f->newBlock(nullptr);
   Inst *vmA = B.arg(cur, 0, IT_W), *clA = B.arg(cur, 1, IT_W), *argsP = B.arg(cur, 2, IT_W), *nargs = B.arg(cur, 3, IT_W);
   f->emitEnd(fb, Op::Ret, IT_VOID, B.L, B.call(fb, H.callInterp, IT_W, {vmA, clA, argsP, nargs}));
-  auto guard = [&](Inst* cond) { Block* nxt = f->newBlock(nullptr); irEmitCondBr(f, cur, cond, nxt, fb, B.L); cur = nxt; };
+  auto guard = [&](Inst* cond) { Block* nxt = f->newBlock(nullptr); irEmitCondBrProb(f, cur, cond, nxt, fb, B.L, PROB_LIKELY); cur = nxt; };
 
   // Guard no arithmetic metatables installed
-  guard(f->emitEnd(cur, Op::Eq, IT_W, B.L, B.ld(cur, B.cW(cur, (i64)(uintptr_t)&vm.anyArithMeta), IT_W, TC_ANY, 1), B.cW(cur, 0)));
+  guard(f->emitEnd(cur, Op::Eq, IT_W, B.L, B.ld(cur, B.cW(cur, (i64)(uintptr_t)&vm.anyArithMeta), IT_W, TC_VM_EPOCH, 1), B.cW(cur, 0)));
   if (info.needsSingleCl)
     guard(f->emitEnd(cur, Op::Eq, IT_W, B.L, clA, B.cW(cur, (i64)(uintptr_t)cl)));
   if (fn->nparams)
@@ -6224,14 +7693,14 @@ static void emitNumericWrapper(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, 
     for (auto& g : kv.second.gGuards)
       gg[g.first] = g.second;
   for (auto& g : gg)
-    guard(f->emitEnd(cur, Op::Eq, IT_W, B.L, B.ld(cur, B.cW(cur, (i64)(uintptr_t)&vm.globalVals[g.first]), IT_W, TC_INT + 3), B.cW(cur, (i64)g.second)));
+    guard(f->emitEnd(cur, Op::Eq, IT_W, B.L, B.ld(cur, B.cW(cur, (i64)(uintptr_t)&vm.globalVals[g.first]), IT_W, TC_VM_STATE), B.cW(cur, (i64)g.second)));
   // Guard mutable numeric upvalues are currently numbers
   for (size_t u = 0; u < fn->upvalDescs.size(); u++) {
-    if (fn->upvalDescs[u].mutated || fn->singleClosure != cl) {
-      Inst* uvs = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, clA, B.cW(cur, (i64)offsetof(LuaClosure, upvals))), IT_W, TC_INT + 3);
-      Inst* uv = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uvs, B.cW(cur, (i64)u * 8)), IT_W, TC_INT + 3);
-      Inst* loc = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uv, B.cW(cur, (i64)offsetof(Upval, loc))), IT_W, TC_INT + 3);
-      Inst* val = B.ld(cur, loc, IT_W, TC_INT + 3);
+    if (info.allUpvalsRuntime || fn->upvalDescs[u].mutated || !cl || fn->singleClosure != cl) {
+      Inst* uvs = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, clA, B.cW(cur, (i64)offsetof(LuaClosure, upvals))), IT_W, TC_CL_META);
+      Inst* uv = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uvs, B.cW(cur, (i64)u * 8)), IT_W, TC_CL_META);
+      Inst* loc = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uv, B.cW(cur, (i64)offsetof(Upval, loc))), IT_W, TC_UV_LOC);
+      Inst* val = B.ld(cur, loc, IT_W, TC_UV_VAL);
       guard(f->emitEnd(cur, Op::LtU, IT_W, B.L, val, B.cW(cur, (i64)TAG_NIL)));
     }
   }
@@ -6251,12 +7720,12 @@ static void emitNumericWrapper(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, 
   for (Inst* a : ca)
     addArg(call, a);
   if (info.retIsVoid) {
-    B.st(cur, B.cW(cur, (i64)(uintptr_t)&vm.nret), B.cW(cur, 0), TC_INT + 2, 4);
+    B.st(cur, B.cW(cur, (i64)(uintptr_t)&vm.nret), B.cW(cur, 0), TC_VM_STATE, 4);
     f->emitEnd(cur, Op::Ret, IT_VOID, B.L, B.cW(cur, (i64)TAG_NIL));
   } else if (info.hasMultiRet) {
     f->emitEnd(cur, Op::Ret, IT_VOID, B.L, f->emitEnd(cur, Op::Bitcast, IT_W, B.L, call));
   } else {
-    B.st(cur, B.cW(cur, (i64)(uintptr_t)&vm.nret), B.cW(cur, 1), TC_INT + 2, 4);
+    B.st(cur, B.cW(cur, (i64)(uintptr_t)&vm.nret), B.cW(cur, 1), TC_VM_STATE, 4);
     f->emitEnd(cur, Op::Ret, IT_VOID, B.L, f->emitEnd(cur, Op::Bitcast, IT_W, B.L, call));
   }
 }
@@ -6266,6 +7735,9 @@ struct BatchEntry {
   LuaProto* proto = nullptr;
   u32 fastIdx = 0;  // internal fast IRFunc index
   bool fixedArity = false;
+  bool fastCanGC = true;
+  bool needsNret = true;
+  bool hasOsrParam = false;
 };
 
 // Compute live registers right before each PC for minimal GC shadow-root flushing.
@@ -6422,8 +7894,8 @@ static std::vector<std::vector<u32>> computeLiveRegs(const LuaProto* fn) {
   return res;
 }
 
-static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
-                            const std::unordered_map<LuaProto*, BatchEntry>& batchMap,
+static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity, bool fastCanGC, bool needsNret,
+                            i32 osrHeadPc, const std::unordered_map<LuaProto*, BatchEntry>& batchMap,
                             const std::unordered_map<LuaProto*, u32>& extJitSyms,
                             const HostDecls& H) {
   IRBuilder B{f};
@@ -6432,6 +7904,11 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
   Inst* clA = B.arg(entry, 1, IT_W);
   Inst* argsP = fixedArity ? nullptr : B.arg(entry, 2, IT_W);
   Inst* nargs = fixedArity ? nullptr : B.arg(entry, 3, IT_W);
+  std::vector<Inst*> pArgs(fixedArity ? fn->nparams : 0, nullptr);
+  if (fixedArity)
+    for (u32 p = 0; p < fn->nparams; p++)
+      pArgs[p] = B.arg(entry, 2 + p, IT_W);
+  Inst* osrR = (fixedArity && osrHeadPc >= 0) ? B.arg(entry, 2 + fn->nparams, IT_W) : nullptr;
 
   u32 maxBuf = 4;
   bool hasSafepoint = false;
@@ -6459,19 +7936,26 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
   Inst* callBuf = B.slot(entry, maxBuf * 8);
   Inst* cNil = B.cW(entry, (i64)TAG_NIL);
 
-  // GC shadow frame (only if function can allocate or call)
+  // GC shadow frame: pushed on entry ONLY when the fast path can trigger GC;
+  // for non-allocating fast paths (`!fastCanGC`), zero GC work on the hot path
+  // and a local GcFrame is pushed/popped only inside cold slow-path fallbacks!
   Inst *gcFrameSlot = nullptr, *rootBufSlot = nullptr, *savedGcPrev = nullptr;
+  Inst *coldGcFrame = nullptr, *coldRootBuf = nullptr;
   std::vector<std::vector<u32>> liveAt;
-  if (hasSafepoint && fn->nregs > 0) {
+  if (fn->nregs > 0)
     liveAt = computeLiveRegs(fn);
+  if (fastCanGC && hasSafepoint && fn->nregs > 0) {
     gcFrameSlot = B.slot(entry, (u32)sizeof(GcFrame));
     rootBufSlot = B.slot(entry, fn->nregs * 8);
     Inst* gcTopAddr = B.cW(entry, (i64)(uintptr_t)&vm.gcTop);
-    savedGcPrev = B.ld(entry, gcTopAddr, IT_W, TC_INT + 3);
+    savedGcPrev = B.ld(entry, gcTopAddr, IT_W, TC_VM_STATE);
     B.st(entry, f->emitEnd(entry, Op::Add, IT_W, B.L, gcFrameSlot, B.cW(entry, (i64)offsetof(GcFrame, prev))), savedGcPrev, TC_INT + 3);
     B.st(entry, f->emitEnd(entry, Op::Add, IT_W, B.L, gcFrameSlot, B.cW(entry, (i64)offsetof(GcFrame, roots))), rootBufSlot, TC_INT + 3);
     B.st(entry, f->emitEnd(entry, Op::Add, IT_W, B.L, gcFrameSlot, B.cW(entry, (i64)offsetof(GcFrame, nroots))), B.cW(entry, 0), TC_INT + 3);
-    B.st(entry, gcTopAddr, gcFrameSlot, TC_INT + 3);
+    B.st(entry, gcTopAddr, gcFrameSlot, TC_VM_STATE);
+  } else if (!fastCanGC && fn->nregs > 0) {
+    coldGcFrame = B.slot(entry, (u32)sizeof(GcFrame));
+    coldRootBuf = B.slot(entry, fn->nregs * 8);
   }
 
   std::vector<Inst*> slots(fn->nregs);
@@ -6479,21 +7963,28 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
     slots[r] = B.slot(entry);
     B.st(entry, slots[r], cNil, TC_INT + 3);
   }
+  auto bmap = buildBlocks(f, fn->code);
   Block* cur = entry;
+  if (osrR) {
+    Block *osrB = f->newBlock(nullptr), *normB = f->newBlock(nullptr);
+    irEmitCondBrProb(f, cur, f->emitEnd(cur, Op::Ne, IT_W, B.L, osrR, B.cW(cur, 0)), osrB, normB, B.L, PROB_UNLIKELY);
+    for (u32 r = 0; r < fn->nregs; r++)
+      B.st(osrB, slots[r], B.ld(osrB, f->emitEnd(osrB, Op::Add, IT_W, B.L, osrR, B.cW(osrB, (i64)r * 8)), IT_W, TC_INT + 3), TC_INT + 3);
+    irEmitBr(f, osrB, bmap[(size_t)osrHeadPc], B.L);
+    cur = normB;
+  }
   if (fixedArity) {
     for (u32 p = 0; p < fn->nparams; p++)
-      B.st(cur, slots[p], B.arg(entry, 2 + p, IT_W), TC_INT + 3);
+      B.st(cur, slots[p], pArgs[p], TC_INT + 3);
   } else {
     for (u32 p = 0; p < fn->nparams; p++) {
       Block *lb = f->newBlock(nullptr), *nb = f->newBlock(nullptr);
-      irEmitCondBr(f, cur, f->emitEnd(cur, Op::LtU, IT_W, B.L, B.cW(cur, p), nargs), lb, nb, B.L);
+      irEmitCondBrProb(f, cur, f->emitEnd(cur, Op::LtU, IT_W, B.L, B.cW(cur, p), nargs), lb, nb, B.L, PROB_LIKELY);
       B.st(lb, slots[p], B.ld(lb, f->emitEnd(lb, Op::Add, IT_W, B.L, argsP, B.cW(lb, (i64)p * 8)), IT_W, TC_INT + 3), TC_INT + 3);
       irEmitBr(f, lb, nb, B.L);
       cur = nb;
     }
   }
-
-  auto bmap = buildBlocks(f, fn->code);
   irEmitBr(f, cur, bmap[0], B.L);
 
   auto ld = [&](Block* b, u32 r) { return B.ld(b, slots[r], IT_W, TC_INT + 3); };
@@ -6510,26 +8001,43 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
       B.st(b, f->emitEnd(b, Op::Add, IT_W, B.L, rootBufSlot, B.cW(b, (i64)i * 8)), ld(b, lr[i]), TC_INT + 3);
     B.st(b, f->emitEnd(b, Op::Add, IT_W, B.L, gcFrameSlot, B.cW(b, (i64)offsetof(GcFrame, nroots))), B.cW(b, (i64)lr.size()), TC_INT + 3);
   };
+  auto coldPushRoots = [&](Block* b, size_t pc) -> Inst* {
+    if (!coldGcFrame)
+      return nullptr;
+    const auto& lr = liveAt[pc];
+    if (lr.empty())
+      return nullptr;
+    for (size_t i = 0; i < lr.size(); i++)
+      B.st(b, f->emitEnd(b, Op::Add, IT_W, B.L, coldRootBuf, B.cW(b, (i64)i * 8)), ld(b, lr[i]), TC_INT + 3);
+    return B.call(b, H.pushGc, IT_W, {vmA, coldGcFrame, coldRootBuf, B.cW(b, (i64)lr.size())});
+  };
+  auto coldPopRoots = [&](Block* b, Inst* prev) {
+    if (prev)
+      B.st(b, B.cW(b, (i64)(uintptr_t)&vm.gcTop), prev, TC_VM_STATE);
+  };
   auto emitRetVal = [&](Block* b, Inst* val) {
     if (gcFrameSlot) {
       Inst* gcTopAddr = B.cW(b, (i64)(uintptr_t)&vm.gcTop);
-      B.st(b, gcTopAddr, savedGcPrev, TC_INT + 3);
+      B.st(b, gcTopAddr, savedGcPrev, TC_VM_STATE);
     }
     f->emitEnd(b, Op::Ret, IT_VOID, B.L, val);
   };
 
-  auto emitGetFieldIC = [&](Block*& b, u32 objReg, PropIC* ic, u32 dstReg) {
+  auto emitGetFieldIC = [&](Block*& b, size_t pc, u32 objReg, PropIC* ic, u32 dstReg) {
     Inst* obj = ld(b, objReg);
     if (ic->mega || ic->count == 0) {
+      flushRoots(b, pc);
+      Inst* prevG = coldPushRoots(b, pc);
       st(b, dstReg, B.call(b, H.getField, IT_W, {vmA, obj, B.cW(b, (i64)(uintptr_t)ic)}));
+      coldPopRoots(b, prevG);
       return;
     }
     Block *chk = f->newBlock(nullptr), *slow = f->newBlock(nullptr), *mrg = f->newBlock(nullptr);
     Inst* isT = f->emitEnd(b, Op::Eq, IT_W, B.L, f->emitEnd(b, Op::And, IT_W, B.L, obj, B.cW(b, (i64)TAG_MASK)), B.cW(b, (i64)TAG_TBL));
-    irEmitCondBr(f, b, isT, chk, slow, B.L);
+    irEmitCondBrProb(f, b, isT, chk, slow, B.L, PROB_LIKELY);
     Inst* tp = f->emitEnd(chk, Op::And, IT_W, B.L, obj, B.cW(chk, (i64)PAYLOAD));
-    Inst* sid = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, shapeId))), IT_W, TC_INT + 2, 4);
-    Inst* mt = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, metatable))), IT_W, TC_INT + 3);
+    Inst* sid = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, shapeId))), IT_W, TC_TBL_META, 4);
+    Inst* mt = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, metatable))), IT_W, TC_TBL_META);
     Block* curC = chk;
     for (u8 i = 0; i < ic->count; i++) {
       const PropICEntry& e = ic->entries[i];
@@ -6539,63 +8047,75 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
                             f->emitEnd(curC, Op::Eq, IT_W, B.L, sid, B.cW(curC, (i64)e.shapeId)),
                             f->emitEnd(curC, Op::Eq, IT_W, B.L, mt, B.cW(curC, (i64)(uintptr_t)e.proto)));
       if (e.proto) {
-        Inst* ep = B.ld(curC, B.cW(curC, (i64)(uintptr_t)&vm.protoEpoch), IT_W, TC_INT + 3);
+        Inst* ep = B.ld(curC, B.cW(curC, (i64)(uintptr_t)&vm.protoEpoch), IT_W, TC_VM_EPOCH);
         ok = f->emitEnd(curC, Op::And, IT_W, B.L, ok, f->emitEnd(curC, Op::Eq, IT_W, B.L, ep, B.cW(curC, (i64)e.epoch)));
       }
-      irEmitCondBr(f, curC, ok, hit, miss, B.L);
+      irEmitCondBrProb(f, curC, ok, hit, miss, B.L, miss == slow ? PROB_LIKELY : 0);
       if (e.kind == PK_OWN) {
-        Inst* sl = B.ld(hit, f->emitEnd(hit, Op::Add, IT_W, B.L, tp, B.cW(hit, (i64)offsetof(TableHdr, slots))), IT_W, TC_INT + 3);
-        st(hit, dstReg, B.ld(hit, f->emitEnd(hit, Op::Add, IT_W, B.L, sl, B.cW(hit, (i64)e.slot * 8)), IT_W, TC_INT + 3));
+        Inst* sl = B.ld(hit, f->emitEnd(hit, Op::Add, IT_W, B.L, tp, B.cW(hit, (i64)offsetof(TableHdr, slots))), IT_W, TC_TBL_META);
+        st(hit, dstReg, B.ld(hit, f->emitEnd(hit, Op::Add, IT_W, B.L, sl, B.cW(hit, (i64)e.slot * 8)), IT_W, TC_TBL_SLOT));
       } else {
         st(hit, dstReg, B.cW(hit, (i64)e.cachedVal));
       }
       irEmitBr(f, hit, mrg, B.L);
       curC = miss;
     }
+    flushRoots(slow, pc);
+    Inst* prevG = coldPushRoots(slow, pc);
     st(slow, dstReg, B.call(slow, H.getField, IT_W, {vmA, obj, B.cW(slow, (i64)(uintptr_t)ic)}));
+    coldPopRoots(slow, prevG);
     irEmitBr(f, slow, mrg, B.L);
     b = mrg;
   };
 
-  auto emitSetFieldIC = [&](Block*& b, u32 objReg, PropIC* ic, u32 valReg) {
+  auto emitSetFieldIC = [&](Block*& b, size_t pc, u32 objReg, PropIC* ic, u32 valReg) {
     Inst *obj = ld(b, objReg), *val = ld(b, valReg);
     if (ic->mega || ic->count == 0) {
+      flushRoots(b, pc);
+      Inst* prevG = coldPushRoots(b, pc);
       B.call(b, H.setField, IT_VOID, {vmA, obj, B.cW(b, (i64)(uintptr_t)ic), val});
+      coldPopRoots(b, prevG);
       return;
     }
     Block *chk = f->newBlock(nullptr), *slow = f->newBlock(nullptr), *mrg = f->newBlock(nullptr);
     Inst* isT = f->emitEnd(b, Op::Eq, IT_W, B.L, f->emitEnd(b, Op::And, IT_W, B.L, obj, B.cW(b, (i64)TAG_MASK)), B.cW(b, (i64)TAG_TBL));
-    irEmitCondBr(f, b, isT, chk, slow, B.L);
+    irEmitCondBrProb(f, b, isT, chk, slow, B.L, PROB_LIKELY);
     Inst* tp = f->emitEnd(chk, Op::And, IT_W, B.L, obj, B.cW(chk, (i64)PAYLOAD));
-    Inst* sid = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, shapeId))), IT_W, TC_INT + 2, 4);
-    Inst* mt = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, metatable))), IT_W, TC_INT + 3);
-    Inst* fl = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, flags))), IT_W, TC_INT + 2, 4);
+    Inst* sid = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, shapeId))), IT_W, TC_TBL_META, 4);
+    Inst* mt = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, metatable))), IT_W, TC_TBL_META);
+    Inst* fl = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, flags))), IT_W, TC_TBL_META, 4);
     Inst* notProto = f->emitEnd(chk, Op::Eq, IT_W, B.L, f->emitEnd(chk, Op::And, IT_W, B.L, fl, B.cW(chk, (i64)TF_PROTO)), B.cW(chk, 0));
-    Block* chk2 = f->newBlock(nullptr);
-    irEmitCondBr(f, chk, notProto, chk2, slow, B.L);
-    Block* curC = chk2;
+    Block* curC = chk;
+    u8 lastOwn = 255;
+    for (u8 i = 0; i < ic->count; i++)
+      if (ic->entries[i].kind == PK_OWN)
+        lastOwn = i;
     for (u8 i = 0; i < ic->count; i++) {
       const PropICEntry& e = ic->entries[i];
       if (e.kind != PK_OWN)
         continue;
       Block* hit = f->newBlock(nullptr);
-      Block* miss = (i + 1 < ic->count) ? f->newBlock(nullptr) : slow;
-      Inst* ok = f->emitEnd(curC, Op::And, IT_W, B.L,
-                            f->emitEnd(curC, Op::Eq, IT_W, B.L, sid, B.cW(curC, (i64)e.shapeId)),
-                            f->emitEnd(curC, Op::Eq, IT_W, B.L, mt, B.cW(curC, (i64)(uintptr_t)e.proto)));
+      Block* miss = (i < lastOwn) ? f->newBlock(nullptr) : slow;
+      Inst* ok = f->emitEnd(curC, Op::And, IT_W, B.L, notProto,
+                            f->emitEnd(curC, Op::And, IT_W, B.L,
+                                       f->emitEnd(curC, Op::Eq, IT_W, B.L, sid, B.cW(curC, (i64)e.shapeId)),
+                                       f->emitEnd(curC, Op::Eq, IT_W, B.L, mt, B.cW(curC, (i64)(uintptr_t)e.proto))));
       if (e.proto) {
-        Inst* ep = B.ld(curC, B.cW(curC, (i64)(uintptr_t)&vm.protoEpoch), IT_W, TC_INT + 3);
+        Inst* ep = B.ld(curC, B.cW(curC, (i64)(uintptr_t)&vm.protoEpoch), IT_W, TC_VM_EPOCH);
         ok = f->emitEnd(curC, Op::And, IT_W, B.L, ok, f->emitEnd(curC, Op::Eq, IT_W, B.L, ep, B.cW(curC, (i64)e.epoch)));
       }
-      irEmitCondBr(f, curC, ok, hit, miss, B.L);
-      Inst* sl = B.ld(hit, f->emitEnd(hit, Op::Add, IT_W, B.L, tp, B.cW(hit, (i64)offsetof(TableHdr, slots))), IT_W, TC_INT + 3);
-      B.st(hit, f->emitEnd(hit, Op::Add, IT_W, B.L, sl, B.cW(hit, (i64)e.slot * 8)), val, TC_INT + 3);
+      irEmitCondBrProb(f, curC, ok, hit, miss, B.L, miss == slow ? PROB_LIKELY : 0);
+      Inst* sl = B.ld(hit, f->emitEnd(hit, Op::Add, IT_W, B.L, tp, B.cW(hit, (i64)offsetof(TableHdr, slots))), IT_W, TC_TBL_META);
+      B.st(hit, f->emitEnd(hit, Op::Add, IT_W, B.L, sl, B.cW(hit, (i64)e.slot * 8)), val, TC_TBL_SLOT);
       irEmitBr(f, hit, mrg, B.L);
       curC = miss;
     }
     if (curC != slow)
       irEmitBr(f, curC, slow, B.L);
+    flushRoots(slow, pc);
+    Inst* prevG = coldPushRoots(slow, pc);
     B.call(slow, H.setField, IT_VOID, {vmA, obj, B.cW(slow, (i64)(uintptr_t)ic), val});
+    coldPopRoots(slow, prevG);
     irEmitBr(f, slow, mrg, B.L);
     b = mrg;
   };
@@ -6608,50 +8128,55 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
     Inst* i0 = nullptr;
     if (constIdx) {
       Inst* isT = f->emitEnd(b, Op::Eq, IT_W, B.L, f->emitEnd(b, Op::And, IT_W, B.L, tv, B.cW(b, (i64)TAG_MASK)), B.cW(b, (i64)TAG_TBL));
-      irEmitCondBr(f, b, isT, chk, slow, B.L);
+      irEmitCondBrProb(f, b, isT, chk, slow, B.L, PROB_LIKELY);
       i0 = B.cW(chk, (i64)(cKey - 1));
     } else {
       Inst* ok1 = f->emitEnd(b, Op::And, IT_W, B.L,
                              f->emitEnd(b, Op::Eq, IT_W, B.L, f->emitEnd(b, Op::And, IT_W, B.L, tv, B.cW(b, (i64)TAG_MASK)), B.cW(b, (i64)TAG_TBL)),
                              f->emitEnd(b, Op::LtU, IT_W, B.L, kv, B.cW(b, (i64)TAG_NIL)));
       Block* kchk = f->newBlock(nullptr);
-      irEmitCondBr(f, b, ok1, kchk, slow, B.L);
+      irEmitCondBrProb(f, b, ok1, kchk, slow, B.L, PROB_LIKELY);
       Inst* kf = f->emitEnd(kchk, Op::Bitcast, IT_F64, B.L, kv);
       Inst* ki = f->emitEnd(kchk, Op::FToI, IT_W, B.L, kf);
       ki->sign = true;
       Inst* kb = f->emitEnd(kchk, Op::IToF, IT_F64, B.L, ki);
       kb->sign = true;
-      irEmitCondBr(f, kchk, f->emitEnd(kchk, Op::FEq, IT_W, B.L, kb, kf), chk, slow, B.L);
+      irEmitCondBrProb(f, kchk, f->emitEnd(kchk, Op::FEq, IT_W, B.L, kb, kf), chk, slow, B.L, PROB_LIKELY);
       i0 = f->emitEnd(chk, Op::Sub, IT_W, B.L, ki, B.cW(chk, 1));
     }
     Inst* tp = f->emitEnd(chk, Op::And, IT_W, B.L, tv, B.cW(chk, (i64)PAYLOAD));
-    Inst* fl = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, flags))), IT_W, TC_INT + 2, 4);
-    Inst* noMeta = f->emitEnd(chk, Op::Eq, IT_W, B.L, f->emitEnd(chk, Op::And, IT_W, B.L, fl, B.cW(chk, (i64)TF_HAS_META)), B.cW(chk, 0));
+    Inst* fl = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, flags))), IT_W, TC_TBL_META, 4);
+    Inst* noMeta = f->emitEnd(chk, Op::Eq, IT_W, B.L, f->emitEnd(chk, Op::And, IT_W, B.L, fl, B.cW(chk, (i64)(TF_HAS_META | TF_BOOL_MODE))), B.cW(chk, 0));
     Block* chkArr = f->newBlock(nullptr);
-    irEmitCondBr(f, chk, noMeta, chkArr, slow, B.L);
+    irEmitCondBrProb(f, chk, noMeta, chkArr, slow, B.L, PROB_LIKELY);
     Inst* isNumMode = f->emitEnd(chkArr, Op::Ne, IT_W, B.L, f->emitEnd(chkArr, Op::And, IT_W, B.L, fl, B.cW(chkArr, (i64)TF_NUM_MODE)), B.cW(chkArr, 0));
     Block *numBB = f->newBlock(nullptr), *boxBB = f->newBlock(nullptr);
-    irEmitCondBr(f, chkArr, isNumMode, numBB, boxBB, B.L);
+    u32 numModeProb = (eic && eic->kind == EK_NUM) ? PROB_LIKELY : (eic && eic->kind == EK_BOX) ? PROB_UNLIKELY
+                                                                                                : 0;
+    irEmitCondBrProb(f, chkArr, isNumMode, numBB, boxBB, B.L, numModeProb);
     // numArr path
-    Inst* np = B.ld(numBB, f->emitEnd(numBB, Op::Add, IT_W, B.L, tp, B.cW(numBB, (i64)offsetof(TableHdr, numArr))), IT_W, TC_INT + 3);
-    Inst* nl = B.ld(numBB, f->emitEnd(numBB, Op::Add, IT_W, B.L, tp, B.cW(numBB, (i64)offsetof(TableHdr, numLen))), IT_W, TC_INT + 3);
+    Inst* np = B.ld(numBB, f->emitEnd(numBB, Op::Add, IT_W, B.L, tp, B.cW(numBB, (i64)offsetof(TableHdr, numArr))), IT_W, TC_TBL_HDR);
+    Inst* nl = B.ld(numBB, f->emitEnd(numBB, Op::Add, IT_W, B.L, tp, B.cW(numBB, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
     Block* numHit = f->newBlock(nullptr);
-    irEmitCondBr(f, numBB, f->emitEnd(numBB, Op::LtU, IT_W, B.L, i0, nl), numHit, slow, B.L);
-    st(numHit, dstReg, B.ld(numHit, f->emitEnd(numHit, Op::Add, IT_W, B.L, np, f->emitEnd(numHit, Op::Shl, IT_W, B.L, i0, B.cW(numHit, 3))), IT_W, TC_INT + 3));
+    irEmitCondBrProb(f, numBB, f->emitEnd(numBB, Op::LtU, IT_W, B.L, i0, nl), numHit, slow, B.L, PROB_LIKELY);
+    st(numHit, dstReg, B.ld(numHit, f->emitEnd(numHit, Op::Add, IT_W, B.L, np, f->emitEnd(numHit, Op::Shl, IT_W, B.L, i0, B.cW(numHit, 3))), IT_W, TC_TBL_NUM));
     irEmitBr(f, numHit, mrg, B.L);
     // boxArr path (with inline nil-on-OOB when extra == nullptr — crucial for ItemCheck leaf nodes!)
-    Inst* bp = B.ld(boxBB, f->emitEnd(boxBB, Op::Add, IT_W, B.L, tp, B.cW(boxBB, (i64)offsetof(TableHdr, boxArr))), IT_W, TC_INT + 3);
-    Inst* bl = B.ld(boxBB, f->emitEnd(boxBB, Op::Add, IT_W, B.L, tp, B.cW(boxBB, (i64)offsetof(TableHdr, boxLen))), IT_W, TC_INT + 3);
+    Inst* bp = B.ld(boxBB, f->emitEnd(boxBB, Op::Add, IT_W, B.L, tp, B.cW(boxBB, (i64)offsetof(TableHdr, boxArr))), IT_W, TC_TBL_HDR);
+    Inst* bl = B.ld(boxBB, f->emitEnd(boxBB, Op::Add, IT_W, B.L, tp, B.cW(boxBB, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
     Block *boxHit = f->newBlock(nullptr), *boxOob = f->newBlock(nullptr), *boxNil = f->newBlock(nullptr);
     irEmitCondBr(f, boxBB, f->emitEnd(boxBB, Op::And, IT_W, B.L, f->emitEnd(boxBB, Op::Ne, IT_W, B.L, bp, B.cW(boxBB, 0)), f->emitEnd(boxBB, Op::LtU, IT_W, B.L, i0, bl)), boxHit, boxOob, B.L);
-    st(boxHit, dstReg, B.ld(boxHit, f->emitEnd(boxHit, Op::Add, IT_W, B.L, bp, f->emitEnd(boxHit, Op::Shl, IT_W, B.L, i0, B.cW(boxHit, 3))), IT_W, TC_INT + 3));
+    st(boxHit, dstReg, B.ld(boxHit, f->emitEnd(boxHit, Op::Add, IT_W, B.L, bp, f->emitEnd(boxHit, Op::Shl, IT_W, B.L, i0, B.cW(boxHit, 3))), IT_W, TC_TBL_BOX));
     irEmitBr(f, boxHit, mrg, B.L);
-    Inst* ex = B.ld(boxOob, f->emitEnd(boxOob, Op::Add, IT_W, B.L, tp, B.cW(boxOob, (i64)offsetof(TableHdr, extra))), IT_W, TC_INT + 3);
-    irEmitCondBr(f, boxOob, f->emitEnd(boxOob, Op::Eq, IT_W, B.L, ex, B.cW(boxOob, 0)), boxNil, slow, B.L);
+    Inst* ex = B.ld(boxOob, f->emitEnd(boxOob, Op::Add, IT_W, B.L, tp, B.cW(boxOob, (i64)offsetof(TableHdr, extra))), IT_W, TC_TBL_META);
+    irEmitCondBrProb(f, boxOob, f->emitEnd(boxOob, Op::Eq, IT_W, B.L, ex, B.cW(boxOob, 0)), boxNil, slow, B.L, PROB_LIKELY);
     st(boxNil, dstReg, B.cW(boxNil, (i64)TAG_NIL));
     irEmitBr(f, boxNil, mrg, B.L);
     // Slow path
+    flushRoots(slow, pc);
+    Inst* prevG = coldPushRoots(slow, pc);
     st(slow, dstReg, B.call(slow, H.getTbl, IT_W, {vmA, tv, kv, B.cW(slow, (i64)(uintptr_t)eic)}));
+    coldPopRoots(slow, prevG);
     irEmitBr(f, slow, mrg, B.L);
     b = mrg;
   };
@@ -6664,58 +8189,337 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
     Inst* i0 = nullptr;
     if (constIdx) {
       Inst* isT = f->emitEnd(b, Op::Eq, IT_W, B.L, f->emitEnd(b, Op::And, IT_W, B.L, tv, B.cW(b, (i64)TAG_MASK)), B.cW(b, (i64)TAG_TBL));
-      irEmitCondBr(f, b, isT, chk, slow, B.L);
+      irEmitCondBrProb(f, b, isT, chk, slow, B.L, PROB_LIKELY);
       i0 = B.cW(chk, (i64)(cKey - 1));
     } else {
       Inst* ok1 = f->emitEnd(b, Op::And, IT_W, B.L,
                              f->emitEnd(b, Op::Eq, IT_W, B.L, f->emitEnd(b, Op::And, IT_W, B.L, tv, B.cW(b, (i64)TAG_MASK)), B.cW(b, (i64)TAG_TBL)),
                              f->emitEnd(b, Op::LtU, IT_W, B.L, kv, B.cW(b, (i64)TAG_NIL)));
       Block* kchk = f->newBlock(nullptr);
-      irEmitCondBr(f, b, ok1, kchk, slow, B.L);
+      irEmitCondBrProb(f, b, ok1, kchk, slow, B.L, PROB_LIKELY);
       Inst* kf = f->emitEnd(kchk, Op::Bitcast, IT_F64, B.L, kv);
       Inst* ki = f->emitEnd(kchk, Op::FToI, IT_W, B.L, kf);
       ki->sign = true;
       Inst* kb = f->emitEnd(kchk, Op::IToF, IT_F64, B.L, ki);
       kb->sign = true;
-      irEmitCondBr(f, kchk, f->emitEnd(kchk, Op::FEq, IT_W, B.L, kb, kf), chk, slow, B.L);
+      irEmitCondBrProb(f, kchk, f->emitEnd(kchk, Op::FEq, IT_W, B.L, kb, kf), chk, slow, B.L, PROB_LIKELY);
       i0 = f->emitEnd(chk, Op::Sub, IT_W, B.L, ki, B.cW(chk, 1));
     }
     Inst* tp = f->emitEnd(chk, Op::And, IT_W, B.L, tv, B.cW(chk, (i64)PAYLOAD));
-    Inst* fl = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, flags))), IT_W, TC_INT + 2, 4);
-    Inst* noMetaProto = f->emitEnd(chk, Op::Eq, IT_W, B.L, f->emitEnd(chk, Op::And, IT_W, B.L, fl, B.cW(chk, (i64)(TF_HAS_META | TF_PROTO))), B.cW(chk, 0));
+    Inst* fl = B.ld(chk, f->emitEnd(chk, Op::Add, IT_W, B.L, tp, B.cW(chk, (i64)offsetof(TableHdr, flags))), IT_W, TC_TBL_META, 4);
+    Inst* noMetaProto = f->emitEnd(chk, Op::Eq, IT_W, B.L, f->emitEnd(chk, Op::And, IT_W, B.L, fl, B.cW(chk, (i64)(TF_HAS_META | TF_PROTO | TF_BOOL_MODE))), B.cW(chk, 0));
     Block* chkArr = f->newBlock(nullptr);
-    irEmitCondBr(f, chk, noMetaProto, chkArr, slow, B.L);
+    irEmitCondBrProb(f, chk, noMetaProto, chkArr, slow, B.L, PROB_LIKELY);
     Inst* isNumMode = f->emitEnd(chkArr, Op::Ne, IT_W, B.L, f->emitEnd(chkArr, Op::And, IT_W, B.L, fl, B.cW(chkArr, (i64)TF_NUM_MODE)), B.cW(chkArr, 0));
     Block *numBB = f->newBlock(nullptr), *boxBB = f->newBlock(nullptr);
-    irEmitCondBr(f, chkArr, isNumMode, numBB, boxBB, B.L);
+    u32 numModeProb = (eic && eic->kind == EK_NUM) ? PROB_LIKELY : (eic && eic->kind == EK_BOX) ? PROB_UNLIKELY
+                                                                                                : 0;
+    irEmitCondBrProb(f, chkArr, isNumMode, numBB, boxBB, B.L, numModeProb);
     // numArr store (in-bounds and value is numeric)
-    Inst* np = B.ld(numBB, f->emitEnd(numBB, Op::Add, IT_W, B.L, tp, B.cW(numBB, (i64)offsetof(TableHdr, numArr))), IT_W, TC_INT + 3);
-    Inst* nl = B.ld(numBB, f->emitEnd(numBB, Op::Add, IT_W, B.L, tp, B.cW(numBB, (i64)offsetof(TableHdr, numLen))), IT_W, TC_INT + 3);
+    Inst* np = B.ld(numBB, f->emitEnd(numBB, Op::Add, IT_W, B.L, tp, B.cW(numBB, (i64)offsetof(TableHdr, numArr))), IT_W, TC_TBL_HDR);
+    Inst* nl = B.ld(numBB, f->emitEnd(numBB, Op::Add, IT_W, B.L, tp, B.cW(numBB, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
     Inst* okN = f->emitEnd(numBB, Op::And, IT_W, B.L, f->emitEnd(numBB, Op::LtU, IT_W, B.L, i0, nl), f->emitEnd(numBB, Op::LtU, IT_W, B.L, vv, B.cW(numBB, (i64)TAG_NIL)));
     Block* numHit = f->newBlock(nullptr);
-    irEmitCondBr(f, numBB, okN, numHit, slow, B.L);
-    B.st(numHit, f->emitEnd(numHit, Op::Add, IT_W, B.L, np, f->emitEnd(numHit, Op::Shl, IT_W, B.L, i0, B.cW(numHit, 3))), vv, TC_INT + 3);
+    irEmitCondBrProb(f, numBB, okN, numHit, slow, B.L, PROB_LIKELY);
+    B.st(numHit, f->emitEnd(numHit, Op::Add, IT_W, B.L, np, f->emitEnd(numHit, Op::Shl, IT_W, B.L, i0, B.cW(numHit, 3))), vv, TC_TBL_NUM);
     irEmitBr(f, numHit, mrg, B.L);
     // boxArr store (in-bounds OR 1-element append within cap!)
-    Inst* bp = B.ld(boxBB, f->emitEnd(boxBB, Op::Add, IT_W, B.L, tp, B.cW(boxBB, (i64)offsetof(TableHdr, boxArr))), IT_W, TC_INT + 3);
-    Inst* bl = B.ld(boxBB, f->emitEnd(boxBB, Op::Add, IT_W, B.L, tp, B.cW(boxBB, (i64)offsetof(TableHdr, boxLen))), IT_W, TC_INT + 3);
+    Inst* bp = B.ld(boxBB, f->emitEnd(boxBB, Op::Add, IT_W, B.L, tp, B.cW(boxBB, (i64)offsetof(TableHdr, boxArr))), IT_W, TC_TBL_HDR);
+    Inst* bl = B.ld(boxBB, f->emitEnd(boxBB, Op::Add, IT_W, B.L, tp, B.cW(boxBB, (i64)offsetof(TableHdr, arrLen))), IT_W, TC_TBL_HDR);
     Block *boxHit = f->newBlock(nullptr), *boxAppChk = f->newBlock(nullptr), *boxApp = f->newBlock(nullptr);
-    irEmitCondBr(f, boxBB, f->emitEnd(boxBB, Op::And, IT_W, B.L, f->emitEnd(boxBB, Op::Ne, IT_W, B.L, bp, B.cW(boxBB, 0)), f->emitEnd(boxBB, Op::LtU, IT_W, B.L, i0, bl)), boxHit, boxAppChk, B.L);
-    B.st(boxHit, f->emitEnd(boxHit, Op::Add, IT_W, B.L, bp, f->emitEnd(boxHit, Op::Shl, IT_W, B.L, i0, B.cW(boxHit, 3))), vv, TC_INT + 3);
+    irEmitCondBrProb(f, boxBB, f->emitEnd(boxBB, Op::And, IT_W, B.L, f->emitEnd(boxBB, Op::Ne, IT_W, B.L, bp, B.cW(boxBB, 0)), f->emitEnd(boxBB, Op::LtU, IT_W, B.L, i0, bl)), boxHit, boxAppChk, B.L, PROB_LIKELY);
+    B.st(boxHit, f->emitEnd(boxHit, Op::Add, IT_W, B.L, bp, f->emitEnd(boxHit, Op::Shl, IT_W, B.L, i0, B.cW(boxHit, 3))), vv, TC_TBL_BOX);
     irEmitBr(f, boxHit, mrg, B.L);
-    Inst* bcCap = B.ld(boxAppChk, f->emitEnd(boxAppChk, Op::Add, IT_W, B.L, tp, B.cW(boxAppChk, (i64)offsetof(TableHdr, boxCap))), IT_W, TC_INT + 3);
-    Inst* ex = B.ld(boxAppChk, f->emitEnd(boxAppChk, Op::Add, IT_W, B.L, tp, B.cW(boxAppChk, (i64)offsetof(TableHdr, extra))), IT_W, TC_INT + 3);
+    Inst* bcCap = B.ld(boxAppChk, f->emitEnd(boxAppChk, Op::Add, IT_W, B.L, tp, B.cW(boxAppChk, (i64)offsetof(TableHdr, arrCap))), IT_W, TC_TBL_HDR);
+    Inst* ex = B.ld(boxAppChk, f->emitEnd(boxAppChk, Op::Add, IT_W, B.L, tp, B.cW(boxAppChk, (i64)offsetof(TableHdr, extra))), IT_W, TC_TBL_META);
     Inst* okApp = f->emitEnd(boxAppChk, Op::And, IT_W, B.L,
                              f->emitEnd(boxAppChk, Op::And, IT_W, B.L, f->emitEnd(boxAppChk, Op::Eq, IT_W, B.L, i0, bl), f->emitEnd(boxAppChk, Op::LtS, IT_W, B.L, bl, bcCap)),
                              f->emitEnd(boxAppChk, Op::Eq, IT_W, B.L, ex, B.cW(boxAppChk, 0)));
-    irEmitCondBr(f, boxAppChk, okApp, boxApp, slow, B.L);
-    B.st(boxApp, f->emitEnd(boxApp, Op::Add, IT_W, B.L, bp, f->emitEnd(boxApp, Op::Shl, IT_W, B.L, i0, B.cW(boxApp, 3))), vv, TC_INT + 3);
-    B.st(boxApp, f->emitEnd(boxApp, Op::Add, IT_W, B.L, tp, B.cW(boxApp, (i64)offsetof(TableHdr, boxLen))), f->emitEnd(boxApp, Op::Add, IT_W, B.L, bl, B.cW(boxApp, 1)), TC_INT + 3);
+    irEmitCondBrProb(f, boxAppChk, okApp, boxApp, slow, B.L, PROB_LIKELY);
+    B.st(boxApp, f->emitEnd(boxApp, Op::Add, IT_W, B.L, bp, f->emitEnd(boxApp, Op::Shl, IT_W, B.L, i0, B.cW(boxApp, 3))), vv, TC_TBL_BOX);
+    B.st(boxApp, f->emitEnd(boxApp, Op::Add, IT_W, B.L, tp, B.cW(boxApp, (i64)offsetof(TableHdr, arrLen))), f->emitEnd(boxApp, Op::Add, IT_W, B.L, bl, B.cW(boxApp, 1)), TC_TBL_HDR);
     irEmitBr(f, boxApp, mrg, B.L);
     // Slow path
+    flushRoots(slow, pc);
+    Inst* prevG = coldPushRoots(slow, pc);
     B.call(slow, H.setTbl, IT_VOID, {vmA, tv, kv, vv, B.cW(slow, (i64)(uintptr_t)eic)});
+    coldPopRoots(slow, prevG);
     irEmitBr(f, slow, mrg, B.L);
     b = mrg;
+  };
+
+  // Straight-line monomorphic field-burst coalescing: coalesce >=2 field ops (and pre-write +,-,* / pure ops)
+  // within a basic block into ONE shared shape/metatable/epoch guard + ONE branchless fast block + ONE cold slow block!
+  auto tryEmitGenFieldBurst = [&](Block*& b, size_t startPc) -> size_t {
+    struct GenObjReq {
+      u32 tR;
+      u32 shapeId;
+      LuaTable* proto;
+      u64 epoch;
+      bool needSlots;
+      bool needWrite;
+    };
+    std::vector<GenObjReq> reqs;
+    std::vector<u8> written(fn->nregs, 0);
+    std::vector<u64> epochs;
+    auto addEpoch = [&](LuaTable* pr, u64 ep) {
+      if (pr && std::find(epochs.begin(), epochs.end(), ep) == epochs.end())
+        epochs.push_back(ep);
+    };
+    bool seenWrite = false;
+    u32 fieldOps = 0;
+    size_t endPc = startPc;
+    auto isReqReg = [&](u32 r) {
+      for (const auto& q : reqs)
+        if (q.tR == r)
+          return true;
+      return false;
+    };
+    auto addObjReq = [&](u32 tR, const PropICEntry& e, bool isWr) -> bool {
+      if (written[tR])
+        return !isWr && !seenWrite;  // allow chained pre-write field reads!
+      for (auto& q : reqs) {
+        if (q.tR == tR) {
+          if (q.shapeId != e.shapeId || q.proto != e.proto || q.epoch != e.epoch)
+            return false;
+          if (e.kind == PK_OWN)
+            q.needSlots = true;
+          if (isWr)
+            q.needWrite = true;
+          return true;
+        }
+      }
+      reqs.push_back({tR, e.shapeId, e.proto, e.epoch, e.kind == PK_OWN, isWr});
+      addEpoch(e.proto, e.epoch);
+      return true;
+    };
+    for (size_t k = startPc; k < fn->code.size(); k++) {
+      if (k > startPc && bmap[k])
+        break;
+      const BC& ib = fn->code[k];
+      if (ib.op == OP_CLOSE) {
+        endPc = k + 1;
+      } else if (ib.op == OP_LOADK || ib.op == OP_MOVE || ib.op == OP_GETGLOBAL) {
+        if (isReqReg(ib.a))
+          break;
+        written[ib.a] = 1;
+        endPc = k + 1;
+      } else if (ib.op == OP_GETUPVAL) {
+        if (fn->upvalDescs[ib.b].mutated || !fn->singleClosure || isReqReg(ib.a))
+          break;
+        written[ib.a] = 1;
+        endPc = k + 1;
+      } else if (ib.op == OP_ADD || ib.op == OP_SUB || ib.op == OP_MUL) {
+        if (seenWrite || isReqReg(ib.a))
+          break;
+        written[ib.a] = 1;
+        endPc = k + 1;
+      } else if (ib.op == OP_GETFIELD) {
+        const PropIC& ic = fn->propICs[(size_t)ib.c];
+        if (ic.mega || ic.count != 1 || isReqReg(ib.a))
+          break;
+        if (!addObjReq(ib.b, ic.entries[0], false))
+          break;
+        addEpoch(ic.entries[0].proto, ic.entries[0].epoch);
+        written[ib.a] = 1;
+        fieldOps++;
+        endPc = k + 1;
+      } else if (ib.op == OP_SELF) {
+        const PropIC& ic = fn->propICs[(size_t)ib.c];
+        if (ic.mega || ic.count != 1 || isReqReg(ib.a) || isReqReg(ib.a + 1u))
+          break;
+        if (!addObjReq(ib.b, ic.entries[0], false))
+          break;
+        addEpoch(ic.entries[0].proto, ic.entries[0].epoch);
+        written[ib.a] = 1;
+        written[ib.a + 1u] = 1;
+        fieldOps++;
+        endPc = k + 1;
+      } else if (ib.op == OP_SETFIELD) {
+        const PropIC& ic = fn->propICs[ib.b];
+        if (ic.mega || ic.count != 1 || ic.entries[0].kind != PK_OWN)
+          break;
+        if (!addObjReq(ib.a, ic.entries[0], true))
+          break;
+        seenWrite = true;
+        fieldOps++;
+        endPc = k + 1;
+      } else {
+        break;
+      }
+    }
+    if (fieldOps < 2)
+      return startPc;
+
+    Block *slowB = f->newBlock(nullptr), *mrgB = f->newBlock(nullptr);
+    // Check shared protoEpoch(s) once
+    if (!epochs.empty()) {
+      Inst* ep = B.ld(b, B.cW(b, (i64)(uintptr_t)&vm.protoEpoch), IT_W, TC_VM_EPOCH);
+      Inst* eOk = f->emitEnd(b, Op::Eq, IT_W, B.L, ep, B.cW(b, (i64)epochs[0]));
+      for (size_t i = 1; i < epochs.size(); i++)
+        eOk = f->emitEnd(b, Op::And, IT_W, B.L, eOk, f->emitEnd(b, Op::Eq, IT_W, B.L, ep, B.cW(b, (i64)epochs[i])));
+      Block* nxt = f->newBlock(nullptr);
+      irEmitCondBrProb(f, b, eOk, nxt, slowB, B.L, PROB_LIKELY);
+      b = nxt;
+    }
+    // Guard each distinct upfront object ONCE and load its slots pointer
+    std::vector<Inst*> slotPtrs(reqs.size(), nullptr);
+    for (size_t i = 0; i < reqs.size(); i++) {
+      const auto& q = reqs[i];
+      Inst* obj = ld(b, q.tR);
+      Inst* isT = f->emitEnd(b, Op::Eq, IT_W, B.L, f->emitEnd(b, Op::And, IT_W, B.L, obj, B.cW(b, (i64)TAG_MASK)), B.cW(b, (i64)TAG_TBL));
+      Block *chkT = f->newBlock(nullptr), *okT = f->newBlock(nullptr);
+      irEmitCondBrProb(f, b, isT, chkT, slowB, B.L, PROB_LIKELY);
+      Inst* tp = f->emitEnd(chkT, Op::And, IT_W, B.L, obj, B.cW(chkT, (i64)PAYLOAD));
+      Inst* sid = B.ld(chkT, f->emitEnd(chkT, Op::Add, IT_W, B.L, tp, B.cW(chkT, (i64)offsetof(TableHdr, shapeId))), IT_W, TC_TBL_META, 4);
+      Inst* mt = B.ld(chkT, f->emitEnd(chkT, Op::Add, IT_W, B.L, tp, B.cW(chkT, (i64)offsetof(TableHdr, metatable))), IT_W, TC_TBL_META);
+      Inst* ok = f->emitEnd(chkT, Op::And, IT_W, B.L,
+                            f->emitEnd(chkT, Op::Eq, IT_W, B.L, sid, B.cW(chkT, (i64)q.shapeId)),
+                            f->emitEnd(chkT, Op::Eq, IT_W, B.L, mt, B.cW(chkT, (i64)(uintptr_t)q.proto)));
+      if (q.needWrite) {
+        Inst* fl = B.ld(chkT, f->emitEnd(chkT, Op::Add, IT_W, B.L, tp, B.cW(chkT, (i64)offsetof(TableHdr, flags))), IT_W, TC_TBL_META, 4);
+        Inst* notP = f->emitEnd(chkT, Op::Eq, IT_W, B.L, f->emitEnd(chkT, Op::And, IT_W, B.L, fl, B.cW(chkT, (i64)TF_PROTO)), B.cW(chkT, 0));
+        ok = f->emitEnd(chkT, Op::And, IT_W, B.L, notP, ok);
+      }
+      irEmitCondBrProb(f, chkT, ok, okT, slowB, B.L, PROB_LIKELY);
+      b = okT;
+      if (q.needSlots)
+        slotPtrs[i] = B.ld(b, f->emitEnd(b, Op::Add, IT_W, B.L, tp, B.cW(b, (i64)offsetof(TableHdr, slots))), IT_W, TC_TBL_META);
+    }
+
+    // Fast path: keep register updates in SSA `fv[]` until all guards pass, then flush to slots[]
+    std::vector<Inst*> fv(fn->nregs, nullptr);
+    auto getFV = [&](Block* blk, u32 r) { return fv[r] ? fv[r] : ld(blk, r); };
+    auto findReq = [&](u32 tR) -> i32 {
+      for (size_t i = 0; i < reqs.size(); i++)
+        if (reqs[i].tR == tR)
+          return (i32)i;
+      return -1;
+    };
+    for (size_t k = startPc; k < endPc; k++) {
+      const BC& ib = fn->code[k];
+      if (ib.op == OP_CLOSE)
+        continue;
+      if (ib.op == OP_LOADK) {
+        fv[ib.a] = B.cW(b, (i64)fn->consts[ib.b]);
+      } else if (ib.op == OP_MOVE) {
+        fv[ib.a] = getFV(b, ib.b);
+      } else if (ib.op == OP_GETGLOBAL) {
+        fv[ib.a] = B.ld(b, B.cW(b, (i64)(uintptr_t)&vm.globalVals[ib.b]), IT_W, TC_VM_STATE);
+      } else if (ib.op == OP_GETUPVAL) {
+        fv[ib.a] = B.cW(b, (i64)*fn->singleClosure->upvals[ib.b]->loc);
+      } else if (ib.op == OP_ADD || ib.op == OP_SUB || ib.op == OP_MUL) {
+        Inst *x = getFV(b, ib.b), *y = getFV(b, (u32)ib.c), *tag = B.cW(b, (i64)TAG_NIL);
+        Inst* ok = f->emitEnd(b, Op::And, IT_W, B.L, f->emitEnd(b, Op::LtU, IT_W, B.L, x, tag), f->emitEnd(b, Op::LtU, IT_W, B.L, y, tag));
+        Block* nxt = f->newBlock(nullptr);
+        irEmitCondBrProb(f, b, ok, nxt, slowB, B.L, PROB_LIKELY);
+        b = nxt;
+        Inst *fx = f->emitEnd(b, Op::Bitcast, IT_F64, B.L, x), *fy = f->emitEnd(b, Op::Bitcast, IT_F64, B.L, y);
+        Op fop = ib.op == OP_ADD ? Op::FAdd : ib.op == OP_SUB ? Op::FSub
+                                                              : Op::FMul;
+        fv[ib.a] = f->emitEnd(b, Op::Bitcast, IT_W, B.L, f->emitEnd(b, fop, IT_F64, B.L, fx, fy));
+      } else if (ib.op == OP_GETFIELD || ib.op == OP_SELF) {
+        Inst* objV = getFV(b, ib.b);
+        if (ib.op == OP_SELF)
+          fv[ib.a + 1u] = objV;
+        const PropICEntry& e = fn->propICs[(size_t)ib.c].entries[0];
+        i32 ri = findReq(ib.b);
+        if (ri >= 0) {
+          if (e.kind == PK_OWN)
+            fv[ib.a] = B.ld(b, f->emitEnd(b, Op::Add, IT_W, B.L, slotPtrs[(size_t)ri], B.cW(b, (i64)e.slot * 8)), IT_W, TC_TBL_SLOT);
+          else
+            fv[ib.a] = B.cW(b, (i64)e.cachedVal);
+        } else {
+          // Chained pre-write load (e.g., `self.currentTcb.link` or `self.scheduler:queue`)
+          Inst* isT = f->emitEnd(b, Op::Eq, IT_W, B.L, f->emitEnd(b, Op::And, IT_W, B.L, objV, B.cW(b, (i64)TAG_MASK)), B.cW(b, (i64)TAG_TBL));
+          Block *chkT = f->newBlock(nullptr), *okT = f->newBlock(nullptr);
+          irEmitCondBrProb(f, b, isT, chkT, slowB, B.L, PROB_LIKELY);
+          Inst* tp = f->emitEnd(chkT, Op::And, IT_W, B.L, objV, B.cW(chkT, (i64)PAYLOAD));
+          Inst* sid = B.ld(chkT, f->emitEnd(chkT, Op::Add, IT_W, B.L, tp, B.cW(chkT, (i64)offsetof(TableHdr, shapeId))), IT_W, TC_TBL_META, 4);
+          Inst* mt = B.ld(chkT, f->emitEnd(chkT, Op::Add, IT_W, B.L, tp, B.cW(chkT, (i64)offsetof(TableHdr, metatable))), IT_W, TC_TBL_META);
+          Inst* ok = f->emitEnd(chkT, Op::And, IT_W, B.L,
+                                f->emitEnd(chkT, Op::Eq, IT_W, B.L, sid, B.cW(chkT, (i64)e.shapeId)),
+                                f->emitEnd(chkT, Op::Eq, IT_W, B.L, mt, B.cW(chkT, (i64)(uintptr_t)e.proto)));
+          irEmitCondBrProb(f, chkT, ok, okT, slowB, B.L, PROB_LIKELY);
+          b = okT;
+          if (e.kind == PK_OWN) {
+            Inst* sl = B.ld(b, f->emitEnd(b, Op::Add, IT_W, B.L, tp, B.cW(b, (i64)offsetof(TableHdr, slots))), IT_W, TC_TBL_META);
+            fv[ib.a] = B.ld(b, f->emitEnd(b, Op::Add, IT_W, B.L, sl, B.cW(b, (i64)e.slot * 8)), IT_W, TC_TBL_SLOT);
+          } else {
+            fv[ib.a] = B.cW(b, (i64)e.cachedVal);
+          }
+        }
+      } else if (ib.op == OP_SETFIELD) {
+        const PropICEntry& e = fn->propICs[ib.b].entries[0];
+        i32 ri = findReq(ib.a);
+        B.st(b, f->emitEnd(b, Op::Add, IT_W, B.L, slotPtrs[(size_t)ri], B.cW(b, (i64)e.slot * 8)), getFV(b, (u32)ib.c), TC_TBL_SLOT);
+      }
+    }
+    for (u32 r = 0; r < fn->nregs; r++)
+      if (fv[r])
+        st(b, r, fv[r]);
+    irEmitBr(f, b, mrgB, B.L);
+
+    // Cold slow path: ONE GcFrame push/pop for the entire burst!
+    std::vector<u32> slowRoots;
+    std::vector<i32> rootPos(fn->nregs, -1);
+    if (gcFrameSlot || coldGcFrame) {
+      std::vector<u8> inU(fn->nregs, 0);
+      for (size_t k = startPc; k < endPc; k++)
+        for (u32 r : liveAt[k])
+          inU[r] = 1;
+      for (u32 r = 0; r < fn->nregs; r++)
+        if (inU[r]) {
+          rootPos[r] = (i32)slowRoots.size();
+          slowRoots.push_back(r);
+        }
+    }
+    Inst* prevG = nullptr;
+    Inst* rBuf = gcFrameSlot ? rootBufSlot : coldRootBuf;
+    if (!slowRoots.empty() && rBuf) {
+      for (size_t i = 0; i < slowRoots.size(); i++)
+        B.st(slowB, f->emitEnd(slowB, Op::Add, IT_W, B.L, rBuf, B.cW(slowB, (i64)i * 8)), ld(slowB, slowRoots[i]), TC_INT + 3);
+      if (gcFrameSlot)
+        B.st(slowB, f->emitEnd(slowB, Op::Add, IT_W, B.L, gcFrameSlot, B.cW(slowB, (i64)offsetof(GcFrame, nroots))), B.cW(slowB, (i64)slowRoots.size()), TC_INT + 3);
+      else
+        prevG = B.call(slowB, H.pushGc, IT_W, {vmA, coldGcFrame, coldRootBuf, B.cW(slowB, (i64)slowRoots.size())});
+    }
+    auto stSlow = [&](u32 r, Inst* v) {
+      st(slowB, r, v);
+      if (rBuf && rootPos[r] >= 0)
+        B.st(slowB, f->emitEnd(slowB, Op::Add, IT_W, B.L, rBuf, B.cW(slowB, (i64)rootPos[r] * 8)), v, TC_INT + 3);
+    };
+    for (size_t k = startPc; k < endPc; k++) {
+      const BC& ib = fn->code[k];
+      if (ib.op == OP_CLOSE)
+        continue;
+      if (ib.op == OP_LOADK) {
+        stSlow(ib.a, B.cW(slowB, (i64)fn->consts[ib.b]));
+      } else if (ib.op == OP_MOVE) {
+        stSlow(ib.a, ld(slowB, ib.b));
+      } else if (ib.op == OP_GETGLOBAL) {
+        stSlow(ib.a, B.ld(slowB, B.cW(slowB, (i64)(uintptr_t)&vm.globalVals[ib.b]), IT_W, TC_VM_STATE));
+      } else if (ib.op == OP_GETUPVAL) {
+        stSlow(ib.a, B.cW(slowB, (i64)*fn->singleClosure->upvals[ib.b]->loc));
+      } else if (ib.op == OP_ADD || ib.op == OP_SUB || ib.op == OP_MUL) {
+        stSlow(ib.a, B.call(slowB, H.arith, IT_W, {vmA, B.cW(slowB, ib.op), ld(slowB, ib.b), ld(slowB, (u32)ib.c)}));
+      } else if (ib.op == OP_GETFIELD) {
+        PropIC* ic = &fn->propICs[(size_t)ib.c];
+        stSlow(ib.a, B.call(slowB, H.getField, IT_W, {vmA, ld(slowB, ib.b), B.cW(slowB, (i64)(uintptr_t)ic)}));
+      } else if (ib.op == OP_SELF) {
+        Inst* ov = ld(slowB, ib.b);
+        stSlow(ib.a + 1u, ov);
+        PropIC* ic = &fn->propICs[(size_t)ib.c];
+        stSlow(ib.a, B.call(slowB, H.getField, IT_W, {vmA, ov, B.cW(slowB, (i64)(uintptr_t)ic)}));
+      } else if (ib.op == OP_SETFIELD) {
+        PropIC* ic = &fn->propICs[ib.b];
+        B.call(slowB, H.setField, IT_VOID, {vmA, ld(slowB, ib.a), B.cW(slowB, (i64)(uintptr_t)ic), ld(slowB, (u32)ib.c)});
+      }
+    }
+    coldPopRoots(slowB, prevG);
+    irEmitBr(f, slowB, mrgB, B.L);
+    b = mrgB;
+    return endPc;
   };
 
   cur = bmap[0];
@@ -6728,6 +8532,13 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
     if (cur->term())
       continue;
     const BC& bc = fn->code[pc];
+    if (bc.op == OP_GETFIELD || bc.op == OP_SETFIELD || bc.op == OP_SELF) {
+      size_t nxt = tryEmitGenFieldBurst(cur, pc);
+      if (nxt > pc) {
+        pc = nxt - 1;
+        continue;
+      }
+    }
     switch (bc.op) {
     case OP_LOADK:
       st(cur, bc.a, B.cW(cur, (i64)fn->consts[bc.b]));
@@ -6736,28 +8547,28 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
       st(cur, bc.a, ld(cur, bc.b));
       break;
     case OP_GETGLOBAL:
-      st(cur, bc.a, B.ld(cur, B.cW(cur, (i64)(uintptr_t)&vm.globalVals[bc.b]), IT_W, TC_INT + 3));
+      st(cur, bc.a, B.ld(cur, B.cW(cur, (i64)(uintptr_t)&vm.globalVals[bc.b]), IT_W, TC_VM_STATE));
       break;
     case OP_SETGLOBAL:
-      B.st(cur, B.cW(cur, (i64)(uintptr_t)&vm.globalVals[bc.b]), ld(cur, bc.a), TC_INT + 3);
+      B.st(cur, B.cW(cur, (i64)(uintptr_t)&vm.globalVals[bc.b]), ld(cur, bc.a), TC_VM_STATE);
       break;
     case OP_GETUPVAL: {
       const UpvalDesc& ud = fn->upvalDescs[bc.b];
       if (!ud.mutated && fn->singleClosure) {
         st(cur, bc.a, B.cW(cur, (i64)*fn->singleClosure->upvals[bc.b]->loc));
       } else {
-        Inst* uvs = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, clA, B.cW(cur, (i64)offsetof(LuaClosure, upvals))), IT_W, TC_INT + 3);
-        Inst* uv = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uvs, B.cW(cur, (i64)bc.b * 8)), IT_W, TC_INT + 3);
-        Inst* loc = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uv, B.cW(cur, (i64)offsetof(Upval, loc))), IT_W, TC_INT + 3);
-        st(cur, bc.a, B.ld(cur, loc, IT_W, TC_INT + 3));
+        Inst* uvs = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, clA, B.cW(cur, (i64)offsetof(LuaClosure, upvals))), IT_W, TC_CL_META);
+        Inst* uv = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uvs, B.cW(cur, (i64)bc.b * 8)), IT_W, TC_CL_META);
+        Inst* loc = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uv, B.cW(cur, (i64)offsetof(Upval, loc))), IT_W, TC_UV_LOC);
+        st(cur, bc.a, B.ld(cur, loc, IT_W, TC_UV_VAL));
       }
       break;
     }
     case OP_SETUPVAL: {
-      Inst* uvs = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, clA, B.cW(cur, (i64)offsetof(LuaClosure, upvals))), IT_W, TC_INT + 3);
-      Inst* uv = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uvs, B.cW(cur, (i64)bc.b * 8)), IT_W, TC_INT + 3);
-      Inst* loc = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uv, B.cW(cur, (i64)offsetof(Upval, loc))), IT_W, TC_INT + 3);
-      B.st(cur, loc, ld(cur, bc.a), TC_INT + 3);
+      Inst* uvs = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, clA, B.cW(cur, (i64)offsetof(LuaClosure, upvals))), IT_W, TC_CL_META);
+      Inst* uv = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uvs, B.cW(cur, (i64)bc.b * 8)), IT_W, TC_CL_META);
+      Inst* loc = B.ld(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, uv, B.cW(cur, (i64)offsetof(Upval, loc))), IT_W, TC_UV_LOC);
+      B.st(cur, loc, ld(cur, bc.a), TC_UV_VAL);
       break;
     }
     case OP_CLOSE:
@@ -6799,14 +8610,14 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
       emitSetElem(cur, pc, bc.a, true, (i32)bc.b, 0, (u32)bc.c);
       break;
     case OP_GETFIELD:
-      emitGetFieldIC(cur, bc.b, &fn->propICs[(size_t)bc.c], bc.a);
+      emitGetFieldIC(cur, pc, bc.b, &fn->propICs[(size_t)bc.c], bc.a);
       break;
     case OP_SETFIELD:
-      emitSetFieldIC(cur, bc.a, &fn->propICs[bc.b], (u32)bc.c);
+      emitSetFieldIC(cur, pc, bc.a, &fn->propICs[bc.b], (u32)bc.c);
       break;
     case OP_SELF:
       st(cur, bc.a + 1u, ld(cur, bc.b));
-      emitGetFieldIC(cur, bc.b, &fn->propICs[(size_t)bc.c], bc.a);
+      emitGetFieldIC(cur, pc, bc.b, &fn->propICs[(size_t)bc.c], bc.a);
       break;
     case OP_SETLIST:
       flushRoots(cur, pc);
@@ -6824,7 +8635,7 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
       Inst *x = ld(cur, bc.b), *y = ld(cur, (u32)bc.c), *tag = B.cW(cur, (i64)TAG_NIL);
       Inst* ok = f->emitEnd(cur, Op::And, IT_W, B.L, f->emitEnd(cur, Op::LtU, IT_W, B.L, x, tag), f->emitEnd(cur, Op::LtU, IT_W, B.L, y, tag));
       Block *fast = f->newBlock(nullptr), *slow = f->newBlock(nullptr), *mrg = f->newBlock(nullptr);
-      irEmitCondBr(f, cur, ok, fast, slow, B.L);
+      irEmitCondBrProb(f, cur, ok, fast, slow, B.L, PROB_LIKELY);
       Inst *fx = f->emitEnd(fast, Op::Bitcast, IT_F64, B.L, x), *fy = f->emitEnd(fast, Op::Bitcast, IT_F64, B.L, y);
       Inst* fr = nullptr;
       if (bc.op == OP_MOD) {
@@ -6841,7 +8652,9 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
       }
       st(fast, bc.a, f->emitEnd(fast, Op::Bitcast, IT_W, B.L, fr));
       irEmitBr(f, fast, mrg, B.L);
+      Inst* prevG = coldPushRoots(slow, pc);
       st(slow, bc.a, B.call(slow, H.arith, IT_W, {vmA, B.cW(slow, bc.op), x, y}));
+      coldPopRoots(slow, prevG);
       irEmitBr(f, slow, mrg, B.L);
       cur = mrg;
       break;
@@ -6853,10 +8666,12 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
     case OP_NEG: {
       Inst* x = ld(cur, bc.b);
       Block *fast = f->newBlock(nullptr), *slow = f->newBlock(nullptr), *mrg = f->newBlock(nullptr);
-      irEmitCondBr(f, cur, f->emitEnd(cur, Op::LtU, IT_W, B.L, x, B.cW(cur, (i64)TAG_NIL)), fast, slow, B.L);
+      irEmitCondBrProb(f, cur, f->emitEnd(cur, Op::LtU, IT_W, B.L, x, B.cW(cur, (i64)TAG_NIL)), fast, slow, B.L, PROB_LIKELY);
       st(fast, bc.a, f->emitEnd(fast, Op::Bitcast, IT_W, B.L, f->emitEnd(fast, Op::FNeg, IT_F64, B.L, f->emitEnd(fast, Op::Bitcast, IT_F64, B.L, x))));
       irEmitBr(f, fast, mrg, B.L);
+      Inst* prevG = coldPushRoots(slow, pc);
       st(slow, bc.a, B.call(slow, H.neg, IT_W, {vmA, x}));
+      coldPopRoots(slow, prevG);
       irEmitBr(f, slow, mrg, B.L);
       cur = mrg;
       break;
@@ -6881,11 +8696,13 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
                                  f->emitEnd(other, Op::Eq, IT_W, B.L, f->emitEnd(other, Op::And, IT_W, B.L, y, B.cW(other, (i64)TAG_MASK)), B.cW(other, (i64)TAG_TBL)));
       Inst* needSlow = f->emitEnd(other, Op::And, IT_W, B.L, f->emitEnd(other, Op::Eq, IT_W, B.L, same, B.cW(other, 0)), bothTbl);
       Block* fastOther = f->newBlock(nullptr);
-      irEmitCondBr(f, other, needSlow, slow, fastOther, B.L);
+      irEmitCondBrProb(f, other, needSlow, slow, fastOther, B.L, PROB_UNLIKELY);
       Inst* oc = bc.op == OP_EQ ? same : f->emitEnd(fastOther, Op::Eq, IT_W, B.L, same, B.cW(fastOther, 0));
       st(fastOther, bc.a, f->emitEnd(fastOther, Op::Or, IT_W, B.L, B.cW(fastOther, (i64)TAG_BOOL), oc));
       irEmitBr(f, fastOther, mrg, B.L);
+      Inst* prevG = coldPushRoots(slow, pc);
       st(slow, bc.a, B.call(slow, H.cmp, IT_W, {vmA, B.cW(slow, bc.op), x, y}));
+      coldPopRoots(slow, prevG);
       irEmitBr(f, slow, mrg, B.L);
       cur = mrg;
       break;
@@ -6895,12 +8712,14 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
       Inst *x = ld(cur, bc.b), *y = ld(cur, (u32)bc.c), *tag = B.cW(cur, (i64)TAG_NIL);
       Inst* bothNum = f->emitEnd(cur, Op::And, IT_W, B.L, f->emitEnd(cur, Op::LtU, IT_W, B.L, x, tag), f->emitEnd(cur, Op::LtU, IT_W, B.L, y, tag));
       Block *fast = f->newBlock(nullptr), *slow = f->newBlock(nullptr), *mrg = f->newBlock(nullptr);
-      irEmitCondBr(f, cur, bothNum, fast, slow, B.L);
+      irEmitCondBrProb(f, cur, bothNum, fast, slow, B.L, PROB_LIKELY);
       Inst* fc = f->emitEnd(fast, bc.op == OP_LT ? Op::FLt : Op::FLe, IT_W, B.L,
                             f->emitEnd(fast, Op::Bitcast, IT_F64, B.L, x), f->emitEnd(fast, Op::Bitcast, IT_F64, B.L, y));
       st(fast, bc.a, f->emitEnd(fast, Op::Or, IT_W, B.L, B.cW(fast, (i64)TAG_BOOL), fc));
       irEmitBr(f, fast, mrg, B.L);
+      Inst* prevG = coldPushRoots(slow, pc);
       st(slow, bc.a, B.call(slow, H.cmp, IT_W, {vmA, B.cW(slow, bc.op), x, y}));
+      coldPopRoots(slow, prevG);
       irEmitBr(f, slow, mrg, B.L);
       cur = mrg;
       break;
@@ -6920,7 +8739,7 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
                             f->emitEnd(cur, Op::And, IT_W, B.L, f->emitEnd(cur, Op::LtU, IT_W, B.L, v0, tag), f->emitEnd(cur, Op::LtU, IT_W, B.L, v1, tag)),
                             f->emitEnd(cur, Op::LtU, IT_W, B.L, v2, tag));
       Block *slow = f->newBlock(nullptr), *go = f->newBlock(nullptr);
-      irEmitCondBr(f, cur, ok, go, slow, B.L);
+      irEmitCondBrProb(f, cur, ok, go, slow, B.L, PROB_LIKELY);
       B.st(slow, callBuf, v0, TC_INT + 3);
       B.st(slow, f->emitEnd(slow, Op::Add, IT_W, B.L, callBuf, B.cW(slow, 8)), v1, TC_INT + 3);
       B.st(slow, f->emitEnd(slow, Op::Add, IT_W, B.L, callBuf, B.cW(slow, 16)), v2, TC_INT + 3);
@@ -6942,7 +8761,7 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
            *step = f->emitEnd(cur, Op::Bitcast, IT_F64, B.L, ld(cur, bc.a + 2u));
       iv = f->emitEnd(cur, Op::FAdd, IT_F64, B.L, iv, step);
       st(cur, bc.a, f->emitEnd(cur, Op::Bitcast, IT_W, B.L, iv));
-      irEmitCondBr(f, cur, B.forCond(cur, iv, lim, step), bmap[(size_t)((ptrdiff_t)pc + 1 + bc.c)], bmap[pc + 1], B.L);
+      irEmitCondBrProb(f, cur, B.forCond(cur, iv, lim, step), bmap[(size_t)((ptrdiff_t)pc + 1 + bc.c)], bmap[pc + 1], B.L, PROB_LOOP);
       break;
     }
     case OP_TFORLOOP: {
@@ -6995,7 +8814,7 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
                                     f->emitEnd(curC, Op::LtU, IT_W, B.L, a0, B.cW(curC, (i64)TAG_NIL)));
             if (iid == IN_MIN || iid == IN_MAX)
               cond = f->emitEnd(curC, Op::And, IT_W, B.L, cond, f->emitEnd(curC, Op::LtU, IT_W, B.L, ld(curC, bc.a + 2u), B.cW(curC, (i64)TAG_NIL)));
-            irEmitCondBr(f, curC, cond, hit, miss, B.L);
+            irEmitCondBrProb(f, curC, cond, hit, miss, B.L, miss == slow ? PROB_LIKELY : 0);
             Inst *fx = f->emitEnd(hit, Op::Bitcast, IT_F64, B.L, a0), *fr = nullptr;
             if (iid == IN_SQRT)
               fr = f->emitEnd(hit, Op::FSqrt, IT_F64, B.L, fx);
@@ -7010,7 +8829,7 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
             }
             Inst* boxed = f->emitEnd(hit, Op::Bitcast, IT_W, B.L, fr);
             if (isTailRet) {
-              B.st(hit, B.cW(hit, (i64)(uintptr_t)&vm.nret), B.cW(hit, 1), TC_INT + 2, 4);
+              B.st(hit, B.cW(hit, (i64)(uintptr_t)&vm.nret), B.cW(hit, 1), TC_VM_STATE, 4);
               emitRetVal(hit, boxed);
             } else {
               if (ic->nwant == 1)
@@ -7028,17 +8847,27 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
           if (bit == batchMap.end() && eit == extJitSyms.end())
             continue;
           anyEmitted = true;
-          Block *chkP = f->newBlock(nullptr), *hit = f->newBlock(nullptr), *miss = (i + 1 < ic->count) ? f->newBlock(nullptr) : slow;
-          Inst* isF = f->emitEnd(curC, Op::Eq, IT_W, B.L, f->emitEnd(curC, Op::And, IT_W, B.L, callee, B.cW(curC, (i64)TAG_MASK)), B.cW(curC, (i64)TAG_FUNC));
-          irEmitCondBr(f, curC, isF, chkP, miss, B.L);
-          Inst* clp = f->emitEnd(chkP, Op::And, IT_W, B.L, callee, B.cW(chkP, (i64)PAYLOAD));
-          Inst* pr = B.ld(chkP, f->emitEnd(chkP, Op::Add, IT_W, B.L, clp, B.cW(chkP, (i64)offsetof(LuaClosure, proto))), IT_W, TC_INT + 3);
-          irEmitCondBr(f, chkP, f->emitEnd(chkP, Op::Eq, IT_W, B.L, pr, B.cW(chkP, (i64)(uintptr_t)tp)), hit, miss, B.L);
+          Block *hit = f->newBlock(nullptr), *miss = (i + 1 < ic->count) ? f->newBlock(nullptr) : slow;
+          Inst* clp = nullptr;
+          if (tp->singleClosure == asClosure(tgt)) {
+            // Single-instruction exact closure compare (zero loads; folds into PropIC constant!)
+            irEmitCondBrProb(f, curC, f->emitEnd(curC, Op::Eq, IT_W, B.L, callee, B.cW(curC, (i64)tgt)), hit, miss, B.L, miss == slow ? PROB_LIKELY : 0);
+            clp = B.cW(hit, (i64)(uintptr_t)asClosure(tgt));
+          } else {
+            Block* chkP = f->newBlock(nullptr);
+            Inst* isF = f->emitEnd(curC, Op::Eq, IT_W, B.L, f->emitEnd(curC, Op::And, IT_W, B.L, callee, B.cW(curC, (i64)TAG_MASK)), B.cW(curC, (i64)TAG_FUNC));
+            irEmitCondBrProb(f, curC, isF, chkP, miss, B.L, PROB_LIKELY);
+            clp = f->emitEnd(chkP, Op::And, IT_W, B.L, callee, B.cW(chkP, (i64)PAYLOAD));
+            Inst* pr = B.ld(chkP, f->emitEnd(chkP, Op::Add, IT_W, B.L, clp, B.cW(chkP, (i64)offsetof(LuaClosure, proto))), IT_W, TC_CL_META);
+            irEmitCondBrProb(f, chkP, f->emitEnd(chkP, Op::Eq, IT_W, B.L, pr, B.cW(chkP, (i64)(uintptr_t)tp)), hit, miss, B.L, miss == slow ? PROB_LIKELY : 0);
+          }
           Inst* rv = nullptr;
           if (bit != batchMap.end() && bit->second.fixedArity) {
             std::vector<Inst*> ca = {vmA, clp};
             for (u32 k = 0; k < tp->nparams; k++)
               ca.push_back(k < bc.b ? ld(hit, bc.a + 1u + k) : B.cW(hit, (i64)TAG_NIL));
+            if (bit->second.hasOsrParam)
+              ca.push_back(B.cW(hit, 0));
             Inst* call = f->emitEnd(hit, Op::Call, IT_W);
             call->imm = bit->second.fastIdx;
             for (Inst* a : ca)
@@ -7062,9 +8891,11 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
         if (anyEmitted) {
           if (curC != slow)
             irEmitBr(f, curC, slow, B.L);
+          Inst* prevG = coldPushRoots(slow, pc);
           for (u32 k = 0; k < bc.b; k++)
             B.st(slow, f->emitEnd(slow, Op::Add, IT_W, B.L, callBuf, B.cW(slow, (i64)k * 8)), ld(slow, bc.a + 1u + k), TC_INT + 3);
           Inst* srv = B.call(slow, H.call, IT_W, {vmA, callee, callBuf, B.cW(slow, bc.b), B.cW(slow, (i64)(uintptr_t)ic)});
+          coldPopRoots(slow, prevG);
           if (isTailRet) {
             emitRetVal(slow, srv);
             cur = slow;
@@ -7078,11 +8909,13 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
           break;
         }
       }
-      // General call path (including MULTRET / multi-want / uncached)
+      // General call path (including MULTRET / multi-want / uncached / cold unexecuted branch)
+      Inst* prevG = coldPushRoots(cur, pc);
       for (u32 k = 0; k < bc.b; k++)
         B.st(cur, f->emitEnd(cur, Op::Add, IT_W, B.L, callBuf, B.cW(cur, (i64)k * 8)), ld(cur, bc.a + 1u + k), TC_INT + 3);
       Inst* rv = B.call(cur, ic->hasMultArg ? H.callMult : H.call, IT_W,
                         {vmA, callee, callBuf, B.cW(cur, bc.b), B.cW(cur, (i64)(uintptr_t)ic)});
+      coldPopRoots(cur, prevG);
       if (ic->nwant == 1) {
         st(cur, bc.a, rv);
       } else if (ic->nwant > 1 && ic->nwant != MULTRET) {
@@ -7110,7 +8943,7 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
       if (bc.c == IN_MIN || bc.c == IN_MAX)
         ok = f->emitEnd(cur, Op::And, IT_W, B.L, ok, f->emitEnd(cur, Op::LtU, IT_W, B.L, a1, B.cW(cur, (i64)TAG_NIL)));
       Block *fast = f->newBlock(nullptr), *slow = f->newBlock(nullptr), *mrg = f->newBlock(nullptr);
-      irEmitCondBr(f, cur, ok, fast, slow, B.L);
+      irEmitCondBrProb(f, cur, ok, fast, slow, B.L, PROB_LIKELY);
       Inst *fx = f->emitEnd(fast, Op::Bitcast, IT_F64, B.L, a0), *fr = nullptr;
       if (bc.c == IN_SQRT)
         fr = f->emitEnd(fast, Op::FSqrt, IT_F64, B.L, fx);
@@ -7132,11 +8965,13 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
     }
     case OP_RET:
       if (bc.b == 0) {
-        B.st(cur, B.cW(cur, (i64)(uintptr_t)&vm.nret), B.cW(cur, 0), TC_INT + 2, 4);
+        if (needsNret)
+          B.st(cur, B.cW(cur, (i64)(uintptr_t)&vm.nret), B.cW(cur, 0), TC_VM_STATE, 4);
         emitRetVal(cur, B.cW(cur, (i64)TAG_NIL));
       } else if (bc.b == 1) {
         Inst* r = ld(cur, bc.a);
-        B.st(cur, B.cW(cur, (i64)(uintptr_t)&vm.nret), B.cW(cur, 1), TC_INT + 2, 4);
+        if (needsNret)
+          B.st(cur, B.cW(cur, (i64)(uintptr_t)&vm.nret), B.cW(cur, 1), TC_VM_STATE, 4);
         emitRetVal(cur, r);
       } else if (bc.b == MULTRET) {
         u32 pre = (u32)bc.c;
@@ -7154,7 +8989,8 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
     }
   }
   if (!cur->term()) {
-    B.st(cur, B.cW(cur, (i64)(uintptr_t)&vm.nret), B.cW(cur, 0), TC_INT + 2, 4);
+    if (needsNret)
+      B.st(cur, B.cW(cur, (i64)(uintptr_t)&vm.nret), B.cW(cur, 0), TC_VM_STATE, 4);
     emitRetVal(cur, B.cW(cur, (i64)TAG_NIL));
   }
   for (Block* bb : bmap)
@@ -7162,7 +8998,7 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity,
       emitRetVal(bb, B.cW(bb, (i64)TAG_NIL));
 }
 
-static void emitFixedWrapper(IRFunc* f, LuaProto* fn, u32 fastIdx) {
+static void emitFixedWrapper(IRFunc* f, LuaProto* fn, u32 fastIdx, bool hasOsrParam = false) {
   IRBuilder B{f};
   Block* cur = f->newBlock(nullptr);
   Inst *vmA = B.arg(cur, 0, IT_W), *clA = B.arg(cur, 1, IT_W), *argsP = B.arg(cur, 2, IT_W), *nargs = B.arg(cur, 3, IT_W);
@@ -7173,7 +9009,7 @@ static void emitFixedWrapper(IRFunc* f, LuaProto* fn, u32 fastIdx) {
   }
   for (u32 p = 0; p < fn->nparams; p++) {
     Block *lb = f->newBlock(nullptr), *nb = f->newBlock(nullptr);
-    irEmitCondBr(f, cur, f->emitEnd(cur, Op::LtU, IT_W, B.L, B.cW(cur, p), nargs), lb, nb, B.L);
+    irEmitCondBrProb(f, cur, f->emitEnd(cur, Op::LtU, IT_W, B.L, B.cW(cur, p), nargs), lb, nb, B.L, PROB_LIKELY);
     B.st(lb, pSlots[p], B.ld(lb, f->emitEnd(lb, Op::Add, IT_W, B.L, argsP, B.cW(lb, (i64)p * 8)), IT_W, TC_INT + 3), TC_INT + 3);
     irEmitBr(f, lb, nb, B.L);
     cur = nb;
@@ -7181,6 +9017,8 @@ static void emitFixedWrapper(IRFunc* f, LuaProto* fn, u32 fastIdx) {
   std::vector<Inst*> ca = {vmA, clA};
   for (u32 p = 0; p < fn->nparams; p++)
     ca.push_back(B.ld(cur, pSlots[p], IT_W, TC_INT + 3));
+  if (hasOsrParam)
+    ca.push_back(B.cW(cur, 0));
   Inst* call = f->emitEnd(cur, Op::Call, IT_W);
   call->imm = fastIdx;
   for (Inst* a : ca)
@@ -7188,10 +9026,26 @@ static void emitFixedWrapper(IRFunc* f, LuaProto* fn, u32 fastIdx) {
   f->emitEnd(cur, Op::Ret, IT_VOID, B.L, call);
 }
 
-void VM::jitCompile(LuaProto* root) {
+static void emitGenOsrWrapper(IRFunc* f, LuaProto* fn, u32 fastIdx) {
+  IRBuilder B{f};
+  Block* cur = f->newBlock(nullptr);
+  Inst *vmA = B.arg(cur, 0, IT_W), *clA = B.arg(cur, 1, IT_W), *regP = B.arg(cur, 2, IT_W);
+  (void)B.arg(cur, 3, IT_W);
+  Inst* cNil = B.cW(cur, (i64)TAG_NIL);
+  Inst* call = f->emitEnd(cur, Op::Call, IT_W);
+  call->imm = fastIdx;
+  addArg(call, vmA);
+  addArg(call, clA);
+  for (u32 p = 0; p < fn->nparams; p++)
+    addArg(call, cNil);
+  addArg(call, regP);
+  f->emitEnd(cur, Op::Ret, IT_VOID, B.L, call);
+}
+
+JitEntryFn VM::jitCompile(LuaProto* root, i32 osrHeadPc) {
   root->jitTried = true;
   if (!target || root->capturesOwnLocals)
-    return;
+    return nullptr;
   IRModule M;
   M.wordBits = target->wordBits();
   M.ptrBits = target->ptrBits();
@@ -7233,16 +9087,21 @@ void VM::jitCompile(LuaProto* root) {
       for (u32 p = 0; p < fn->nparams; p++)
         nf->paramTy.push(allInfo[fn].paramKind[p] == RK_NUM ? IT_F64 : IT_W);
       nf->nparams = nf->paramTy.n;
+      nf->nothrow = true;
       numIdx[fn] = nf->index;
     }
     for (size_t i = 0; i < batch.size(); i++) {
       LuaProto* fn = batch[i];
       LuaClosure* fcl = protoCl.count(fn) ? protoCl[fn] : fn->singleClosure;
       emitNumericFunc(*this, M.funcs[numIdx[fn]], fn, fcl, allInfo[fn], allCalls[fn], allInfo, numIdx, H);
-      std::string en = "lua_entry_" + std::to_string(i);
-      emitNumericWrapper(*this, addIRFunc(M, en, IT_W, {IT_W, IT_W, IT_W, IT_W}, true), fn, fcl, allInfo[fn], allInfo, numIdx[fn], H);
-      entries.push_back({fn, en});
-      fn->isNumeric = true;
+      if (fn == root) {
+        std::string en = "lua_entry_" + std::to_string(i);
+        IRFunc* ef = addIRFunc(M, en, IT_W, {IT_W, IT_W, IT_W, IT_W}, true);
+        ef->nothrow = true;
+        emitNumericWrapper(*this, ef, fn, fcl, allInfo[fn], allInfo, numIdx[fn], H);
+        entries.push_back({fn, en});
+        fn->isNumeric = true;
+      }
     }
   } else {
     // General JIT batch: BFS-collect reachable observed CallIC callees (up to 32 protos)
@@ -7283,28 +9142,673 @@ void VM::jitCompile(LuaProto* root) {
       LuaProto* fn = batch[i];
       bool fixed = !fn->isVararg && fn->nparams <= 6;
       if (fixed) {
+        bool useOsr = (i == 0 && osrHeadPc >= 0);
         IRFunc* gf = addIRFunc(M, "lua_g_" + std::to_string(i), IT_W, {IT_W, IT_W}, false);
         for (u32 p = 0; p < fn->nparams; p++)
           gf->paramTy.push(IT_W);
+        if (useOsr)
+          gf->paramTy.push(IT_W);
         gf->nparams = gf->paramTy.n;
-        batchMap[fn] = {fn, gf->index, true};
+        gf->nothrow = true;
+        if (i > 0 && batch.size() > 4 && fn->code.size() > 18)
+          gf->noinline = true;
+        batchMap[fn] = {fn, gf->index, true, false, i == 0, useOsr};
       } else {
         IRFunc* gf = addIRFunc(M, "lua_e_" + std::to_string(i), IT_W, {IT_W, IT_W, IT_W, IT_W}, true);
-        batchMap[fn] = {fn, gf->index, false};
+        gf->nothrow = true;
+        batchMap[fn] = {fn, gf->index, false, false, true, false};
+      }
+    }
+    // Compute which batch functions need to maintain `vm.nret` (only root, vararg entries,
+    // callees invoked with nwant > 1 or non-tail MULTRET, and transitive tail-call targets of those)
+    for (LuaProto* fn : batch) {
+      for (size_t pc = 0; pc < fn->code.size(); pc++) {
+        const BC& bc = fn->code[pc];
+        if (bc.op != OP_CALL)
+          continue;
+        const CallIC& ic = fn->callICs[(size_t)bc.c];
+        bool isTail = (ic.nwant == MULTRET && !ic.hasMultArg && pc + 1 < fn->code.size() &&
+                       fn->code[pc + 1].op == OP_RET && fn->code[pc + 1].b == MULTRET && fn->code[pc + 1].c == 0);
+        if (ic.nwant > 1 && !isTail) {
+          for (u8 i = 0; i < ic.count; i++)
+            if (isFunc(ic.targets[i]))
+              if (auto it = batchMap.find(asClosure(ic.targets[i])->proto); it != batchMap.end())
+                it->second.needsNret = true;
+        }
+      }
+    }
+    for (bool chg = true; chg;) {
+      chg = false;
+      for (LuaProto* fn : batch) {
+        if (!batchMap[fn].needsNret)
+          continue;
+        for (size_t pc = 0; pc < fn->code.size(); pc++) {
+          const BC& bc = fn->code[pc];
+          if (bc.op != OP_CALL)
+            continue;
+          const CallIC& ic = fn->callICs[(size_t)bc.c];
+          bool isTail = (ic.nwant == MULTRET && !ic.hasMultArg && pc + 1 < fn->code.size() &&
+                         fn->code[pc + 1].op == OP_RET && fn->code[pc + 1].b == MULTRET && fn->code[pc + 1].c == 0);
+          if (!isTail)
+            continue;
+          for (u8 i = 0; i < ic.count; i++)
+            if (isFunc(ic.targets[i]))
+              if (auto it = batchMap.find(asClosure(ic.targets[i])->proto); it != batchMap.end() && !it->second.needsNret) {
+                it->second.needsNret = true;
+                chg = true;
+              }
+        }
+      }
+    }
+    // Transitive fast-path GC-freedom analysis across the batch
+    for (LuaProto* fn : batch) {
+      bool canGC = false;
+      for (size_t pc = 0; pc < fn->code.size() && !canGC; pc++) {
+        const BC& bc = fn->code[pc];
+        if (bc.op == OP_NEWTABLE || bc.op == OP_NEWARR || bc.op == OP_CLOSURE ||
+            bc.op == OP_CONCAT || bc.op == OP_SETLIST || bc.op == OP_TFORLOOP || bc.op == OP_LEN) {
+          canGC = true;
+        } else if (bc.op == OP_GETFIELD || bc.op == OP_SELF) {
+          const PropIC& ic = fn->propICs[(size_t)bc.c];
+          if (ic.mega)
+            canGC = true;
+        } else if (bc.op == OP_SETFIELD) {
+          const PropIC& ic = fn->propICs[bc.b];
+          if (ic.mega)
+            canGC = true;
+        } else if (bc.op == OP_CALL) {
+          const CallIC& ic = fn->callICs[(size_t)bc.c];
+          bool isTail = (ic.nwant == MULTRET && !ic.hasMultArg && pc + 1 < fn->code.size() &&
+                         fn->code[pc + 1].op == OP_RET && fn->code[pc + 1].b == MULTRET && fn->code[pc + 1].c == 0);
+          if (ic.count == 0) {
+            // Never-executed cold branch: rooted locally via coldPushRoots if ever reached
+            continue;
+          }
+          if (ic.hasMultArg || ic.mega || (ic.nwant > 1 && !isTail)) {
+            canGC = true;
+          } else {
+            for (u8 i = 0; i < ic.count; i++) {
+              u64 tgt = ic.targets[i];
+              int iid = cfuncToIntrin(tgt);
+              if (iid >= 0 && bc.b == ((iid == IN_MIN || iid == IN_MAX) ? 2u : 1u))
+                continue;
+              if (isFunc(tgt) && batchMap.count(asClosure(tgt)->proto))
+                continue;
+              canGC = true;
+              break;
+            }
+          }
+        }
+      }
+      batchMap[fn].fastCanGC = canGC;
+    }
+    for (bool chg = true; chg;) {
+      chg = false;
+      for (LuaProto* fn : batch) {
+        if (batchMap[fn].fastCanGC)
+          continue;
+        for (const BC& bc : fn->code) {
+          if (bc.op != OP_CALL)
+            continue;
+          const CallIC& ic = fn->callICs[(size_t)bc.c];
+          for (u8 i = 0; i < ic.count; i++) {
+            if (isFunc(ic.targets[i])) {
+              auto it = batchMap.find(asClosure(ic.targets[i])->proto);
+              if (it != batchMap.end() && it->second.fastCanGC) {
+                batchMap[fn].fastCanGC = true;
+                chg = true;
+                break;
+              }
+            }
+          }
+          if (batchMap[fn].fastCanGC)
+            break;
+        }
       }
     }
     for (size_t i = 0; i < batch.size(); i++) {
       LuaProto* fn = batch[i];
       const BatchEntry& be = batchMap[fn];
-      emitGeneralFunc(*this, M.funcs[be.fastIdx], fn, be.fixedArity, batchMap, extJitSyms, H);
+      emitGeneralFunc(*this, M.funcs[be.fastIdx], fn, be.fixedArity, be.fastCanGC, be.needsNret, be.hasOsrParam ? osrHeadPc : -1, batchMap, extJitSyms, H);
       if (i == 0 || !be.fixedArity) {
         std::string en = "lua_e_" + std::to_string(i);
         if (be.fixedArity)
-          emitFixedWrapper(addIRFunc(M, en, IT_W, {IT_W, IT_W, IT_W, IT_W}, true), fn, be.fastIdx);
+          emitFixedWrapper(addIRFunc(M, en, IT_W, {IT_W, IT_W, IT_W, IT_W}, true), fn, be.fastIdx, be.hasOsrParam);
         entries.push_back({fn, en});
+        if (be.hasOsrParam) {
+          IRFunc* of = addIRFunc(M, "lua_osr_0", IT_W, {IT_W, IT_W, IT_W, IT_W}, true);
+          of->nothrow = true;
+          emitGenOsrWrapper(of, fn, be.fastIdx);
+        }
       }
     }
   }
+
+  CompileOptions opt;
+  opt.optLevel = 2;
+  opt.strictAlias = 1;
+  opt.mathErrno = false;
+  opt.assoc = 1;
+  opt.contract = 0;
+  opt.verifyIr = verifyIr;
+  opt.dumpIr = dumpIr;
+  if (!root->isNumeric) {
+    opt.noLoopVec = true;
+    opt.noSlp = true;
+  }
+  auto img = std::make_unique<JitImage>();
+  Obj o;
+  StrBuf err;
+  if (!jitCompileIR(M, *target, opt, *img, o, &err, &syms)) {
+    std::fprintf(stderr, "luajit: JIT failed for '%s': %s\n", root->name.c_str(), err.c_str());
+    return nullptr;
+  }
+  for (auto& e : entries)
+    if (void* p = img->lookup(o, e.second.c_str())) {
+      e.first->jitEntry = (JitEntryFn)p;
+      e.first->jitTried = true;
+      jitCompiled++;
+    }
+  JitEntryFn osrEntry = nullptr;
+  if (!root->isNumeric && osrHeadPc >= 0)
+    osrEntry = (JitEntryFn)img->lookup(o, "lua_osr_0");
+  jitImages.push_back(std::move(img));
+  return osrEntry;
+}
+
+JitEntryFn VM::jitCompileForOsr(LuaProto* fn, LuaClosure* cl, size_t lpc, u64* R) {
+  if (!target || lpc >= fn->code.size())
+    return nullptr;
+  const BC& lbc = fn->code[lpc];
+  if (lbc.op != OP_FORLOOP)
+    return nullptr;
+  ptrdiff_t bs = (ptrdiff_t)lpc + 1 + lbc.c;
+  if (bs <= 0 || (size_t)bs > lpc)
+    return nullptr;
+  size_t bodyStart = (size_t)bs;
+  const BC& pbc = fn->code[bodyStart - 1];
+  if (pbc.op != OP_FORPREP || pbc.a != lbc.a)
+    return nullptr;
+  u32 iv = lbc.a;
+  if (iv + 2 >= fn->nregs)
+    return nullptr;
+  if (!fn->upvalDescs.empty() && fn->singleClosure != cl)
+    return nullptr;
+
+  std::vector<u8> rd(fn->nregs, 0), wr(fn->nregs, 0), rbw(fn->nregs, 0);
+  auto markR = [&](u32 r) {
+    if (r < fn->nregs) {
+      if (!wr[r])
+        rbw[r] = 1;
+      rd[r] = 1;
+    }
+  };
+  auto markW = [&](u32 r) {
+    if (r < fn->nregs)
+      wr[r] = 1;
+  };
+  for (size_t pc = bodyStart; pc < lpc; pc++) {
+    const BC& bc = fn->code[pc];
+    switch (bc.op) {
+    case OP_LOADK:
+    case OP_GETGLOBAL:
+    case OP_GETUPVAL:
+    case OP_NEWTABLE:
+      markW(bc.a);
+      break;
+    case OP_MOVE:
+    case OP_NEG:
+    case OP_NOT:
+    case OP_LEN:
+    case OP_GETI:
+    case OP_GETFIELD:
+      markR(bc.b);
+      markW(bc.a);
+      break;
+    case OP_ADD:
+    case OP_SUB:
+    case OP_MUL:
+    case OP_DIV:
+    case OP_MOD:
+    case OP_POW:
+    case OP_EQ:
+    case OP_NE:
+    case OP_LT:
+    case OP_LE:
+    case OP_GETTABLE:
+      markR(bc.b);
+      markR((u32)bc.c);
+      markW(bc.a);
+      break;
+    case OP_SETTABLE:
+      markR(bc.a);
+      markR(bc.b);
+      markR((u32)bc.c);
+      break;
+    case OP_SETI:
+    case OP_SETFIELD:
+      markR(bc.a);
+      markR((u32)bc.c);
+      break;
+    case OP_JMP: {
+      ptrdiff_t tgt = (ptrdiff_t)pc + 1 + bc.c;
+      if (tgt < (ptrdiff_t)bodyStart || tgt > (ptrdiff_t)lpc + 1)
+        return nullptr;
+      break;
+    }
+    case OP_JMPF:
+    case OP_JMPT: {
+      ptrdiff_t tgt = (ptrdiff_t)pc + 1 + bc.c;
+      if (tgt < (ptrdiff_t)bodyStart || tgt > (ptrdiff_t)lpc + 1)
+        return nullptr;
+      markR(bc.a);
+      break;
+    }
+    case OP_FORPREP:
+    case OP_FORLOOP: {
+      ptrdiff_t tgt = (ptrdiff_t)pc + 1 + bc.c;
+      if (tgt < (ptrdiff_t)bodyStart || tgt > (ptrdiff_t)lpc + 1)
+        return nullptr;
+      markR(bc.a);
+      markR(bc.a + 1u);
+      markR(bc.a + 2u);
+      markW(bc.a);
+      break;
+    }
+    case OP_CALL: {
+      const CallIC& ic = fn->callICs[(size_t)bc.c];
+      if (ic.hasMultArg || (ic.nwant > 1 && ic.nwant != MULTRET))
+        return nullptr;
+      for (u32 k = 0; k <= bc.b; k++)
+        markR(bc.a + k);
+      if (ic.nwant == 1)
+        markW(bc.a);
+      break;
+    }
+    case OP_INTRIN:
+      markR(bc.b);
+      if (bc.c == IN_MIN || bc.c == IN_MAX)
+        markR(bc.b + 1u);
+      markW(bc.a);
+      break;
+    case OP_CLOSE:
+      break;
+    default:
+      return nullptr;
+    }
+  }
+  if (wr[iv] || wr[iv + 1] || wr[iv + 2])
+    return nullptr;
+  // Ensure no register read or written in the loop can be captured as an upvalue
+  for (LuaProto* sp : fn->subProtos)
+    for (const UpvalDesc& ud : sp->upvalDescs)
+      if (ud.inStack && ud.idx < fn->nregs && (rd[ud.idx] || wr[ud.idx]))
+        return nullptr;
+  for (Upval* uv = openUpvals; uv; uv = uv->nextOpen) {
+    if (uv->loc >= R && uv->loc < R + fn->nregs) {
+      u32 ur = (u32)(uv->loc - R);
+      if (rd[ur] || wr[ur])
+        return nullptr;
+    }
+  }
+
+  // Compute exact live-in registers at `lpc + 1` via backward dataflow on `fn`
+  size_t nc = fn->code.size();
+  std::vector<std::vector<u8>> lIn(nc + 1, std::vector<u8>(fn->nregs, 0)), lOut(nc + 1, std::vector<u8>(fn->nregs, 0));
+  for (int chg = 1; chg;) {
+    chg = 0;
+    for (ptrdiff_t pc = (ptrdiff_t)nc - 1; pc >= 0; pc--) {
+      const BC& bc = fn->code[(size_t)pc];
+      std::vector<u8> nout(fn->nregs, 0);
+      auto addSucc = [&](ptrdiff_t s) {
+        if (s >= 0 && (size_t)s <= nc)
+          for (u32 r = 0; r < fn->nregs; r++)
+            nout[r] |= lIn[(size_t)s][r];
+      };
+      if (bc.op == OP_RET) {
+      } else if (bc.op == OP_JMP) {
+        addSucc(pc + 1 + bc.c);
+      } else if (bc.op == OP_JMPF || bc.op == OP_JMPT || bc.op == OP_FORPREP || bc.op == OP_FORLOOP || bc.op == OP_TFORLOOP) {
+        addSucc(pc + 1);
+        addSucc(pc + 1 + bc.c);
+      } else {
+        addSucc(pc + 1);
+      }
+      auto nin = nout;
+      auto def = [&](u32 r) {
+        if (r < fn->nregs)
+          nin[r] = 0;
+      };
+      auto use = [&](u32 r) {
+        if (r < fn->nregs)
+          nin[r] = 1;
+      };
+      switch (bc.op) {
+      case OP_LOADK:
+      case OP_GETGLOBAL:
+      case OP_GETUPVAL:
+      case OP_NEWTABLE:
+      case OP_CLOSURE:
+        def(bc.a);
+        break;
+      case OP_NEWARR:
+        def(bc.a);
+        for (u32 k = 0; k < bc.b; k++)
+          use((u32)bc.c + k);
+        break;
+      case OP_MOVE:
+      case OP_NEG:
+      case OP_NOT:
+      case OP_LEN:
+      case OP_GETI:
+      case OP_GETFIELD:
+        def(bc.a);
+        use(bc.b);
+        break;
+      case OP_SELF:
+        def(bc.a);
+        def(bc.a + 1u);
+        use(bc.b);
+        break;
+      case OP_ADD:
+      case OP_SUB:
+      case OP_MUL:
+      case OP_DIV:
+      case OP_MOD:
+      case OP_POW:
+      case OP_CONCAT:
+      case OP_EQ:
+      case OP_NE:
+      case OP_LT:
+      case OP_LE:
+      case OP_GETTABLE:
+        def(bc.a);
+        use(bc.b);
+        use((u32)bc.c);
+        break;
+      case OP_SETTABLE:
+        use(bc.a);
+        use(bc.b);
+        use((u32)bc.c);
+        break;
+      case OP_SETI:
+      case OP_SETFIELD:
+        use(bc.a);
+        use((u32)bc.c);
+        break;
+      case OP_SETGLOBAL:
+      case OP_SETUPVAL:
+      case OP_JMPF:
+      case OP_JMPT:
+      case OP_SETLIST:
+        use(bc.a);
+        break;
+      case OP_FORPREP:
+      case OP_FORLOOP:
+        use(bc.a);
+        use(bc.a + 1u);
+        use(bc.a + 2u);
+        break;
+      case OP_TFORLOOP:
+        for (u32 k = 0; k < bc.b; k++)
+          def(bc.a + 3u + k);
+        use(bc.a);
+        use(bc.a + 1u);
+        use(bc.a + 2u);
+        break;
+      case OP_CALL: {
+        const CallIC& ic = fn->callICs[(size_t)bc.c];
+        u32 nw = ic.nwant == MULTRET ? 0 : ic.nwant;
+        for (u32 k = 0; k < nw; k++)
+          def(bc.a + k);
+        for (u32 k = 0; k <= bc.b; k++)
+          use(bc.a + k);
+        break;
+      }
+      case OP_VARARG:
+        if (bc.b != MULTRET)
+          for (u32 k = 0; k < bc.b; k++)
+            def(bc.a + k);
+        break;
+      case OP_INTRIN:
+        def(bc.a);
+        use(bc.b);
+        if (bc.c == IN_MIN || bc.c == IN_MAX)
+          use(bc.b + 1u);
+        break;
+      case OP_RET: {
+        u32 cnt = (bc.b == MULTRET) ? (u32)bc.c : (u32)bc.b;
+        for (u32 k = 0; k < cnt; k++)
+          use(bc.a + k);
+        break;
+      }
+      default:
+        break;
+      }
+      if (nin != lIn[(size_t)pc] || nout != lOut[(size_t)pc]) {
+        lIn[(size_t)pc] = std::move(nin);
+        lOut[(size_t)pc] = std::move(nout);
+        chg = 1;
+      }
+    }
+  }
+  const auto& refOut = lIn[lpc + 1];
+
+  std::vector<u32> paramOrigRegs = {iv, iv + 1u, iv + 2u};
+  std::vector<std::pair<u32, u64>> constFnRegs;
+  std::vector<u32> liveOutRegs;
+  for (u32 r = 0; r < fn->nregs; r++) {
+    if (r == iv || r == iv + 1u || r == iv + 2u)
+      continue;
+    if (!rd[r] && !wr[r])
+      continue;
+    if (!wr[r] && (isFunc(R[r]) || isCFunc(R[r]))) {
+      if (isFunc(R[r]) && asClosure(R[r])->proto->capturesOwnLocals)
+        return nullptr;
+      constFnRegs.push_back({r, R[r]});
+    } else if (rbw[r] || (!wr[r] && rd[r])) {
+      if (!isNum(R[r]) && !isTbl(R[r]))
+        return nullptr;
+      paramOrigRegs.push_back(r);
+    }
+    if (wr[r] && refOut[r])
+      liveOutRegs.push_back(r);
+  }
+  if (paramOrigRegs.size() > 10 || liveOutRegs.size() > 8)
+    return nullptr;
+  if (fn->nregs + paramOrigRegs.size() + liveOutRegs.size() > 250)
+    return nullptr;
+
+  auto osrPtr = std::make_unique<LuaProto>();
+  LuaProto* osr = osrPtr.get();
+  osr->name = fn->name + ":osr@" + std::to_string(lpc);
+  osr->nparams = (u32)paramOrigRegs.size();
+  u32 off = osr->nparams;
+  osr->nregs = fn->nregs + off + (u32)liveOutRegs.size();
+  osr->hasLoops = true;
+  osr->consts = fn->consts;
+  osr->upvalDescs = fn->upvalDescs;
+  osr->propICs = fn->propICs;
+  osr->callICs = fn->callICs;
+  if (fn->singleClosure == cl)
+    osr->singleClosure = cl;
+
+  // Copy params into shifted registers
+  for (u32 p = 0; p < off; p++)
+    osr->code.push_back({OP_MOVE, (u8)(paramOrigRegs[p] + off), (u16)p, 0});
+  // Load guarded constant function registers
+  for (auto& cf : constFnRegs) {
+    u16 ci = (u16)osr->consts.size();
+    osr->consts.push_back(cf.second);
+    osr->code.push_back({OP_LOADK, (u8)(cf.first + off), ci, 0});
+  }
+  size_t bodyLen = lpc - bodyStart + 1;
+  osr->code.push_back({OP_FORPREP, (u8)(iv + off), 0, (i32)bodyLen});
+  size_t loopBase = osr->code.size();
+  for (size_t pc = bodyStart; pc <= lpc; pc++) {
+    BC bc = fn->code[pc];
+    switch (bc.op) {
+    case OP_LOADK:
+    case OP_GETGLOBAL:
+    case OP_SETGLOBAL:
+    case OP_GETUPVAL:
+    case OP_SETUPVAL:
+    case OP_NEWTABLE:
+    case OP_JMPF:
+    case OP_JMPT:
+    case OP_FORPREP:
+    case OP_FORLOOP:
+    case OP_CALL:
+    case OP_CLOSE:
+      bc.a = (u16)(bc.a + off);
+      break;
+    case OP_MOVE:
+    case OP_NEG:
+    case OP_NOT:
+    case OP_LEN:
+    case OP_GETI:
+    case OP_GETFIELD:
+    case OP_INTRIN:
+      bc.a = (u16)(bc.a + off);
+      bc.b = (u16)(bc.b + off);
+      break;
+    case OP_SETI:
+    case OP_SETFIELD:
+      bc.a = (u16)(bc.a + off);
+      bc.c = (i32)((u32)bc.c + off);
+      break;
+    case OP_ADD:
+    case OP_SUB:
+    case OP_MUL:
+    case OP_DIV:
+    case OP_MOD:
+    case OP_POW:
+    case OP_EQ:
+    case OP_NE:
+    case OP_LT:
+    case OP_LE:
+    case OP_GETTABLE:
+    case OP_SETTABLE:
+      bc.a = (u16)(bc.a + off);
+      bc.b = (u16)(bc.b + off);
+      bc.c = (i32)((u32)bc.c + off);
+      break;
+    case OP_JMP:
+      break;
+    default:
+      return nullptr;
+    }
+    osr->code.push_back(bc);
+  }
+  // Emit return of live-out registers (if any)
+  if (liveOutRegs.empty()) {
+    osr->code.push_back({OP_RET, 0, 0, 0});
+  } else {
+    u8 retBase = (u8)(fn->nregs + off);
+    for (size_t k = 0; k < liveOutRegs.size(); k++)
+      osr->code.push_back({OP_MOVE, (u8)(retBase + k), (u16)(liveOutRegs[k] + off), 0});
+    osr->code.push_back({OP_RET, retBase, (u16)liveOutRegs.size(), 0});
+  }
+  osr->elemICs.resize(osr->code.size());
+  for (size_t pc = bodyStart; pc <= lpc; pc++)
+    if (pc < fn->elemICs.size())
+      osr->elemICs[loopBase + (pc - bodyStart)] = fn->elemICs[pc];
+
+  std::vector<u8> forcedKinds(osr->nparams, RK_NUM);
+  for (u32 p = 0; p < osr->nparams; p++)
+    forcedKinds[p] = isTbl(R[paramOrigRegs[p]]) ? (u8)RK_TBL : (u8)RK_NUM;
+  std::unordered_map<LuaProto*, NumInfo> allInfo;
+  std::unordered_map<LuaProto*, std::vector<NumCallSite>> allCalls;
+  if (!analyzeNumeric(*this, osr, cl, allInfo, allCalls, &forcedKinds)) {
+    if (dumpIr)
+      std::fprintf(stderr, "osr %s: analyzeNumeric failed (nparams=%u constFn=%zu liveOut=%zu)\n",
+                   osr->name.c_str(), osr->nparams, constFnRegs.size(), liveOutRegs.size());
+    return nullptr;
+  }
+
+  IRModule M;
+  Vec<JitSym> syms;
+  HostDecls H = declareHosts(M, syms);
+  std::unordered_map<LuaProto*, LuaClosure*> protoCl;
+  protoCl[osr] = cl;
+  for (auto& kv : allCalls)
+    for (const NumCallSite& cs : kv.second)
+      if (cs.calleeCl)
+        protoCl[cs.calleeCl->proto] = cs.calleeCl;
+
+  std::unordered_map<LuaProto*, u32> numIdx;
+  std::vector<LuaProto*> batch;
+  for (auto& kv : allInfo)
+    batch.push_back(kv.first);
+  for (size_t i = 0; i < batch.size(); i++) {
+    LuaProto* p = batch[i];
+    IRFunc* nf = addIRFunc(M, "lua_osr_n_" + std::to_string(i), IT_F64, {IT_W, IT_W}, false);
+    for (u32 k = 0; k < p->nparams; k++)
+      nf->paramTy.push(allInfo[p].paramKind[k] == RK_NUM ? IT_F64 : IT_W);
+    nf->nparams = nf->paramTy.n;
+    nf->nothrow = true;
+    numIdx[p] = nf->index;
+  }
+  for (size_t i = 0; i < batch.size(); i++) {
+    LuaProto* p = batch[i];
+    LuaClosure* pcl = protoCl.count(p) ? protoCl[p] : p->singleClosure;
+    emitNumericFunc(*this, M.funcs[numIdx[p]], p, pcl, allInfo[p], allCalls[p], allInfo, numIdx, H);
+  }
+
+  // Emit OSR wrapper: (vm, cl, R, nregs) -> 1 if executed, 0 if guard failed
+  IRFunc* wf = addIRFunc(M, "lua_osr_entry", IT_W, {IT_W, IT_W, IT_W, IT_W}, true);
+  wf->nothrow = true;
+  IRBuilder B{wf};
+  Block *cur = wf->newBlock(nullptr), *fb = wf->newBlock(nullptr);
+  Inst *vmA = B.arg(cur, 0, IT_W), *clA = B.arg(cur, 1, IT_W), *regP = B.arg(cur, 2, IT_W);
+  (void)B.arg(cur, 3, IT_W);
+  Inst* outBuf = liveOutRegs.size() > 1 ? B.slot(cur, (u32)liveOutRegs.size() * 8) : nullptr;
+  wf->emitEnd(fb, Op::Ret, IT_VOID, B.L, B.cW(fb, 0));
+  auto guard = [&](Inst* cond) {
+    Block* nxt = wf->newBlock(nullptr);
+    irEmitCondBrProb(wf, cur, cond, nxt, fb, B.L, PROB_LIKELY);
+    cur = nxt;
+  };
+  const NumInfo& oinfo = allInfo[osr];
+  guard(wf->emitEnd(cur, Op::Eq, IT_W, B.L, B.ld(cur, B.cW(cur, (i64)(uintptr_t)&anyArithMeta), IT_W, TC_VM_EPOCH, 1), B.cW(cur, 0)));
+  if (oinfo.needsSingleCl)
+    guard(wf->emitEnd(cur, Op::Eq, IT_W, B.L, clA, B.cW(cur, (i64)(uintptr_t)cl)));
+  std::unordered_map<u32, u64> gg;
+  for (auto& kv : allInfo)
+    for (auto& g : kv.second.gGuards)
+      gg[g.first] = g.second;
+  for (auto& g : gg)
+    guard(wf->emitEnd(cur, Op::Eq, IT_W, B.L, B.ld(cur, B.cW(cur, (i64)(uintptr_t)&globalVals[g.first]), IT_W, TC_VM_STATE), B.cW(cur, (i64)g.second)));
+  for (auto& cf : constFnRegs) {
+    Inst* raw = B.ld(cur, wf->emitEnd(cur, Op::Add, IT_W, B.L, regP, B.cW(cur, (i64)cf.first * 8)), IT_W, TC_INT + 3);
+    guard(wf->emitEnd(cur, Op::Eq, IT_W, B.L, raw, B.cW(cur, (i64)cf.second)));
+  }
+  std::vector<Inst*> ca = {vmA, clA};
+  for (u32 p = 0; p < osr->nparams; p++) {
+    Inst* raw = B.ld(cur, wf->emitEnd(cur, Op::Add, IT_W, B.L, regP, B.cW(cur, (i64)paramOrigRegs[p] * 8)), IT_W, TC_INT + 3);
+    if (oinfo.paramKind[p] == RK_NUM) {
+      guard(wf->emitEnd(cur, Op::LtU, IT_W, B.L, raw, B.cW(cur, (i64)TAG_NIL)));
+      ca.push_back(wf->emitEnd(cur, Op::Bitcast, IT_F64, B.L, raw));
+    } else {
+      guard(wf->emitEnd(cur, Op::Eq, IT_W, B.L, wf->emitEnd(cur, Op::And, IT_W, B.L, raw, B.cW(cur, (i64)TAG_MASK)), B.cW(cur, (i64)TAG_TBL)));
+      ca.push_back(raw);
+    }
+  }
+  Inst* call = wf->emitEnd(cur, Op::Call, IT_F64);
+  call->imm = numIdx[osr];
+  for (Inst* a : ca)
+    addArg(call, a);
+  if (liveOutRegs.size() == 1) {
+    Inst* bv = wf->emitEnd(cur, Op::Bitcast, IT_W, B.L, call);
+    B.st(cur, wf->emitEnd(cur, Op::Add, IT_W, B.L, regP, B.cW(cur, (i64)liveOutRegs[0] * 8)), bv, TC_INT + 3);
+  } else if (liveOutRegs.size() > 1) {
+    B.call(cur, H.copyRets, IT_VOID, {vmA, outBuf, B.cW(cur, (i64)liveOutRegs.size())});
+    for (size_t k = 0; k < liveOutRegs.size(); k++) {
+      Inst* rv = B.ld(cur, wf->emitEnd(cur, Op::Add, IT_W, B.L, outBuf, B.cW(cur, (i64)k * 8)), IT_W, TC_INT + 3);
+      B.st(cur, wf->emitEnd(cur, Op::Add, IT_W, B.L, regP, B.cW(cur, (i64)liveOutRegs[k] * 8)), rv, TC_INT + 3);
+    }
+  }
+  wf->emitEnd(cur, Op::Ret, IT_VOID, B.L, B.cW(cur, 1));
 
   CompileOptions opt;
   opt.optLevel = 2;
@@ -7316,16 +9820,17 @@ void VM::jitCompile(LuaProto* root) {
   Obj o;
   StrBuf err;
   if (!jitCompileIR(M, *target, opt, *img, o, &err, &syms)) {
-    std::fprintf(stderr, "luajit: JIT failed for '%s': %s\n", root->name.c_str(), err.c_str());
-    return;
+    if (verifyIr || dumpIr)
+      std::fprintf(stderr, "luajit: OSR JIT failed for '%s': %s\n", osr->name.c_str(), err.c_str());
+    return nullptr;
   }
-  for (auto& e : entries)
-    if (void* p = img->lookup(o, e.second.c_str())) {
-      e.first->jitEntry = (JitEntryFn)p;
-      e.first->jitTried = true;
-      jitCompiled++;
-    }
+  void* ep = img->lookup(o, "lua_osr_entry");
+  if (!ep)
+    return nullptr;
+  protos.push_back(std::move(osrPtr));
   jitImages.push_back(std::move(img));
+  jitCompiled++;
+  return (JitEntryFn)ep;
 }
 
 // ── Built-in Verification & Benchmark Suite ─────────────────────────────────
