@@ -10,9 +10,6 @@
 #include <sys/ioctl.h>
 #include <sys/un.h>
 #include <termios.h>
-#ifndef RIVR_NO_DLOPEN
-#include <dlfcn.h>
-#endif
 
 // --- UTF-16 Code-Unit Helpers (Zero-Overhead ASCII Fast Path, WTF-8 Lone Surrogate Support) ---
 
@@ -263,26 +260,16 @@ static JSVal natFnToString(JSRuntime* rt, JSVal th, const JSVal*, u32) {
   return fromPtr(TAG_STR, rt->newString("function " + nm + "() { [native code] }"));
 }
 
-static JSVal natCallSiteGetFnName(JSRuntime* rt, JSVal th, const JSVal*, u32) {
-  return rt->getProp(th, rt->internProp("_fn"));
+static JSVal natCallSiteGetProp(JSRuntime* rt, JSVal th, const char* key) {
+  return rt->getProp(th, rt->internProp(key));
 }
-static JSVal natCallSiteGetFileName(JSRuntime* rt, JSVal th, const JSVal*, u32) {
-  return rt->getProp(th, rt->internProp("_file"));
-}
-static JSVal natCallSiteGetLine(JSRuntime* rt, JSVal th, const JSVal*, u32) {
-  return rt->getProp(th, rt->internProp("_line"));
-}
-static JSVal natCallSiteGetCol(JSRuntime* rt, JSVal th, const JSVal*, u32) {
-  return rt->getProp(th, rt->internProp("_col"));
+template <int K>
+static JSVal natCallSiteField(JSRuntime* rt, JSVal th, const JSVal*, u32) {
+  static const char* const kFields[] = {"_fn", "_file", "_line", "_col", "_ctor", "_async"};
+  return natCallSiteGetProp(rt, th, kFields[K]);
 }
 static JSVal natCallSiteGetNull(JSRuntime*, JSVal, const JSVal*, u32) { return JS_NULL; }
 static JSVal natCallSiteFalse(JSRuntime*, JSVal, const JSVal*, u32) { return JS_FALSE; }
-static JSVal natCallSiteIsCtor(JSRuntime* rt, JSVal th, const JSVal*, u32) {
-  return rt->getProp(th, rt->internProp("_ctor"));
-}
-static JSVal natCallSiteIsAsync(JSRuntime* rt, JSVal th, const JSVal*, u32) {
-  return rt->getProp(th, rt->internProp("_async"));
-}
 static JSVal natCallSiteToString(JSRuntime* rt, JSVal th, const JSVal*, u32) {
   JSVal fnV = rt->getProp(th, rt->internProp("_fn"));
   JSVal fileV = rt->getProp(th, rt->internProp("_file"));
@@ -312,19 +299,18 @@ static JSVal makeCallSiteObj(JSRuntime* rt, const JSProto* p) {
   rt->setObjProp(o, rt->internProp("_col"), fromNum((double)(p ? p->startCol : 1)));
   rt->setObjProp(o, rt->internProp("_ctor"), (p && p->isCtor) ? JS_TRUE : JS_FALSE);
   rt->setObjProp(o, rt->internProp("_async"), (p && p->isAsync) ? JS_TRUE : JS_FALSE);
-  auto addM = [&](const char* nm, JSNativeFn fn) {
-    rt->setObjProp(o, rt->internProp(nm), fromPtr(TAG_FUNC, rt->newClosure(nullptr, fn)));
-  };
-  addM("getFunctionName", natCallSiteGetFnName);
-  addM("getFileName", natCallSiteGetFileName);
-  addM("getLineNumber", natCallSiteGetLine);
-  addM("getColumnNumber", natCallSiteGetCol);
-  addM("getMethodName", natCallSiteGetNull);
-  addM("getTypeName", natCallSiteGetNull);
-  addM("isNative", natCallSiteFalse);
-  addM("isConstructor", natCallSiteIsCtor);
-  addM("isAsync", natCallSiteIsAsync);
-  addM("toString", natCallSiteToString);
+  for (const BuiltinMethodSpec& m : std::initializer_list<BuiltinMethodSpec>{
+           {"getFunctionName", natCallSiteField<0>},
+           {"getFileName", natCallSiteField<1>},
+           {"getLineNumber", natCallSiteField<2>},
+           {"getColumnNumber", natCallSiteField<3>},
+           {"getMethodName", natCallSiteGetNull},
+           {"getTypeName", natCallSiteGetNull},
+           {"isNative", natCallSiteFalse},
+           {"isConstructor", natCallSiteField<4>},
+           {"isAsync", natCallSiteField<5>},
+           {"toString", natCallSiteToString}})
+    rt->setObjProp(o, rt->internProp(m.name), fromPtr(TAG_FUNC, rt->newClosure(nullptr, m.fn)));
   rt->gcTop = gf.prev;
   return ov;
 }
@@ -415,21 +401,13 @@ static JSVal natDefineLiveExport(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
 
 // --- OpenSSL 3 Dynamic Bridge (libcrypto.so.3 / libssl.so.3 via dlopen) ---
 
-struct OpenSSLBridge {
-  bool tried = false;
+struct OpenSSLBridge : VmOpenSSLCrypto {
+  bool sslTried = false;
   bool okCrypto = false;
   bool okSsl = false;
-  void* hCrypto = nullptr;
   void* hSsl = nullptr;
-  std::string errMsg;
 
-  // Opaque pointers
-  using EVP_CIPHER_CTX = void;
-  using EVP_CIPHER = void;
-  using EVP_MD = void;
-  using EVP_MD_CTX = void;
-  using EVP_PKEY = void;
-  using EVP_PKEY_CTX = void;
+  // Additional opaque pointers beyond VmOpenSSLCrypto
   using BIO = void;
   using BIO_METHOD = void;
   using X509 = void;
@@ -441,12 +419,7 @@ struct OpenSSLBridge {
   using SSL_CTX = void;
   using SSL = void;
 
-  // ABI constants verified against OpenSSL 3 headers
-  static constexpr int kEvpCtrlAeadSetIvlen = 0x9;
-  static constexpr int kEvpCtrlAeadGetTag = 0x10;
-  static constexpr int kEvpCtrlAeadSetTag = 0x11;
-  static constexpr int kEvpPkeyRsa = 6;
-  static constexpr int kEvpPkeyEd25519 = 1087;
+  // Additional ABI constants verified against OpenSSL 3 headers
   static constexpr int kNidCommonName = 13;
   static constexpr int kBioCtrlInfo = 3;
   static constexpr int kSslVerifyNone = 0x00;
@@ -458,45 +431,8 @@ struct OpenSSLBridge {
   static constexpr int kSslCtrlSetTlsextHostname = 55;
   static constexpr long kTlsextNametypeHostName = 0;
 
-  // libcrypto symbols
-  EVP_CIPHER_CTX* (*pEVP_CIPHER_CTX_new)() = nullptr;
-  void (*pEVP_CIPHER_CTX_free)(EVP_CIPHER_CTX*) = nullptr;
-  const EVP_CIPHER* (*pEVP_get_cipherbyname)(const char*) = nullptr;
-  const EVP_CIPHER* (*pEVP_aes_256_gcm)() = nullptr;
-  const EVP_CIPHER* (*pEVP_aes_128_gcm)() = nullptr;
-  const EVP_CIPHER* (*pEVP_aes_192_gcm)() = nullptr;
-  const EVP_CIPHER* (*pEVP_aes_256_cbc)() = nullptr;
-  const EVP_CIPHER* (*pEVP_aes_128_cbc)() = nullptr;
-  const EVP_CIPHER* (*pEVP_aes_256_ctr)() = nullptr;
-  const EVP_CIPHER* (*pEVP_aes_128_ctr)() = nullptr;
-  const EVP_CIPHER* (*pEVP_chacha20_poly1305)() = nullptr;
-  int (*pEVP_EncryptInit_ex)(EVP_CIPHER_CTX*, const EVP_CIPHER*, void*, const unsigned char*, const unsigned char*) = nullptr;
-  int (*pEVP_EncryptUpdate)(EVP_CIPHER_CTX*, unsigned char*, int*, const unsigned char*, int) = nullptr;
-  int (*pEVP_EncryptFinal_ex)(EVP_CIPHER_CTX*, unsigned char*, int*) = nullptr;
-  int (*pEVP_DecryptInit_ex)(EVP_CIPHER_CTX*, const EVP_CIPHER*, void*, const unsigned char*, const unsigned char*) = nullptr;
-  int (*pEVP_DecryptUpdate)(EVP_CIPHER_CTX*, unsigned char*, int*, const unsigned char*, int) = nullptr;
-  int (*pEVP_DecryptFinal_ex)(EVP_CIPHER_CTX*, unsigned char*, int*) = nullptr;
-  int (*pEVP_CIPHER_CTX_ctrl)(EVP_CIPHER_CTX*, int, int, void*) = nullptr;
-  int (*pEVP_CIPHER_CTX_set_padding)(EVP_CIPHER_CTX*, int) = nullptr;
-  const EVP_MD* (*pEVP_get_digestbyname)(const char*) = nullptr;
-  const EVP_MD* (*pEVP_sha256)() = nullptr;
-  const EVP_MD* (*pEVP_sha512)() = nullptr;
-  const EVP_MD* (*pEVP_sha1)() = nullptr;
-  int (*pPKCS5_PBKDF2_HMAC)(const char*, int, const unsigned char*, int, int, const EVP_MD*, int, unsigned char*) = nullptr;
-  int (*pEVP_PBE_scrypt)(const char*, size_t, const unsigned char*, size_t, uint64_t, uint64_t, uint64_t, uint64_t, unsigned char*, size_t) = nullptr;
+  // Extra libcrypto symbols (BIO / PEM / X509 / constant-time compare)
   int (*pCRYPTO_memcmp)(const void*, const void*, size_t) = nullptr;
-  EVP_PKEY_CTX* (*pEVP_PKEY_CTX_new_id)(int, void*) = nullptr;
-  void (*pEVP_PKEY_CTX_free)(EVP_PKEY_CTX*) = nullptr;
-  int (*pEVP_PKEY_keygen_init)(EVP_PKEY_CTX*) = nullptr;
-  int (*pEVP_PKEY_keygen)(EVP_PKEY_CTX*, EVP_PKEY**) = nullptr;
-  int (*pEVP_PKEY_CTX_set_rsa_keygen_bits)(EVP_PKEY_CTX*, int) = nullptr;
-  void (*pEVP_PKEY_free)(EVP_PKEY*) = nullptr;
-  EVP_MD_CTX* (*pEVP_MD_CTX_new)() = nullptr;
-  void (*pEVP_MD_CTX_free)(EVP_MD_CTX*) = nullptr;
-  int (*pEVP_DigestSignInit)(EVP_MD_CTX*, EVP_PKEY_CTX**, const EVP_MD*, void*, EVP_PKEY*) = nullptr;
-  int (*pEVP_DigestSign)(EVP_MD_CTX*, unsigned char*, size_t*, const unsigned char*, size_t) = nullptr;
-  int (*pEVP_DigestVerifyInit)(EVP_MD_CTX*, EVP_PKEY_CTX**, const EVP_MD*, void*, EVP_PKEY*) = nullptr;
-  int (*pEVP_DigestVerify)(EVP_MD_CTX*, const unsigned char*, size_t, const unsigned char*, size_t) = nullptr;
   const BIO_METHOD* (*pBIO_s_mem)() = nullptr;
   BIO* (*pBIO_new)(const BIO_METHOD*) = nullptr;
   BIO* (*pBIO_new_mem_buf)(const void*, int) = nullptr;
@@ -525,8 +461,6 @@ struct OpenSSLBridge {
   int (*pX509_NAME_get_text_by_NID)(const X509_NAME*, int, char*, int) = nullptr;
   int (*pX509_sign)(X509*, EVP_PKEY*, const EVP_MD*) = nullptr;
   int (*pX509_STORE_add_cert)(X509_STORE*, X509*) = nullptr;
-  unsigned long (*pERR_get_error)() = nullptr;
-  void (*pERR_error_string_n)(unsigned long, char*, size_t) = nullptr;
 
   // libssl symbols
   const SSL_METHOD* (*pTLS_client_method)() = nullptr;
@@ -554,84 +488,15 @@ struct OpenSSLBridge {
   long (*pSSL_get_verify_result)(const SSL*) = nullptr;
   int (*pSSL_pending)(const SSL*) = nullptr;
 
-  template <class Fn>
-  static bool loadSym(void* h, const char* name, Fn& dst) {
-    void* p = nullptr;
-#ifndef RIVR_NO_DLOPEN
-    p = ::dlsym(h, name);
-#else
-    (void)h;
-    (void)name;
-#endif
-    memcpy(&dst, &p, sizeof(dst));
-    return p != nullptr;
-  }
-
-  std::string lastErr() const {
-    if (!pERR_get_error || !pERR_error_string_n)
-      return "OpenSSL error";
-    unsigned long e = pERR_get_error();
-    if (!e)
-      return "OpenSSL error";
-    char buf[256] = {};
-    pERR_error_string_n(e, buf, sizeof(buf));
-    return buf;
-  }
-
   void load() {
-    if (tried)
+    if (sslTried)
       return;
-    tried = true;
-#ifdef RIVR_NO_DLOPEN
-    errMsg = "OpenSSL dlopen support disabled (RIVR_NO_DLOPEN)";
-    return;
-#else
-    hCrypto = ::dlopen("libcrypto.so.3", RTLD_LAZY | RTLD_LOCAL);
-    if (!hCrypto)
-      hCrypto = ::dlopen("libcrypto.so", RTLD_LAZY | RTLD_LOCAL);
-    if (!hCrypto) {
-      errMsg = std::string("Cannot load libcrypto.so.3: ") + (::dlerror() ? ::dlerror() : "unknown");
+    sslTried = true;
+    if (!VmOpenSSLCrypto::ensure())
       return;
-    }
-    bool c = true;
-    c &= loadSym(hCrypto, "EVP_CIPHER_CTX_new", pEVP_CIPHER_CTX_new);
-    c &= loadSym(hCrypto, "EVP_CIPHER_CTX_free", pEVP_CIPHER_CTX_free);
-    c &= loadSym(hCrypto, "EVP_get_cipherbyname", pEVP_get_cipherbyname);
-    c &= loadSym(hCrypto, "EVP_aes_256_gcm", pEVP_aes_256_gcm);
-    c &= loadSym(hCrypto, "EVP_aes_128_gcm", pEVP_aes_128_gcm);
-    c &= loadSym(hCrypto, "EVP_aes_192_gcm", pEVP_aes_192_gcm);
-    c &= loadSym(hCrypto, "EVP_aes_256_cbc", pEVP_aes_256_cbc);
-    c &= loadSym(hCrypto, "EVP_aes_128_cbc", pEVP_aes_128_cbc);
-    c &= loadSym(hCrypto, "EVP_aes_256_ctr", pEVP_aes_256_ctr);
-    c &= loadSym(hCrypto, "EVP_aes_128_ctr", pEVP_aes_128_ctr);
-    c &= loadSym(hCrypto, "EVP_chacha20_poly1305", pEVP_chacha20_poly1305);
-    c &= loadSym(hCrypto, "EVP_EncryptInit_ex", pEVP_EncryptInit_ex);
-    c &= loadSym(hCrypto, "EVP_EncryptUpdate", pEVP_EncryptUpdate);
-    c &= loadSym(hCrypto, "EVP_EncryptFinal_ex", pEVP_EncryptFinal_ex);
-    c &= loadSym(hCrypto, "EVP_DecryptInit_ex", pEVP_DecryptInit_ex);
-    c &= loadSym(hCrypto, "EVP_DecryptUpdate", pEVP_DecryptUpdate);
-    c &= loadSym(hCrypto, "EVP_DecryptFinal_ex", pEVP_DecryptFinal_ex);
-    c &= loadSym(hCrypto, "EVP_CIPHER_CTX_ctrl", pEVP_CIPHER_CTX_ctrl);
-    c &= loadSym(hCrypto, "EVP_CIPHER_CTX_set_padding", pEVP_CIPHER_CTX_set_padding);
-    c &= loadSym(hCrypto, "EVP_get_digestbyname", pEVP_get_digestbyname);
-    c &= loadSym(hCrypto, "EVP_sha256", pEVP_sha256);
-    c &= loadSym(hCrypto, "EVP_sha512", pEVP_sha512);
-    c &= loadSym(hCrypto, "EVP_sha1", pEVP_sha1);
-    c &= loadSym(hCrypto, "PKCS5_PBKDF2_HMAC", pPKCS5_PBKDF2_HMAC);
-    loadSym(hCrypto, "EVP_PBE_scrypt", pEVP_PBE_scrypt);
+#ifndef RIVR_NO_DLOPEN
+    bool c = ok && pEVP_get_cipherbyname && pEVP_chacha20_poly1305 && pEVP_get_digestbyname && pPKCS5_PBKDF2_HMAC;
     loadSym(hCrypto, "CRYPTO_memcmp", pCRYPTO_memcmp);
-    c &= loadSym(hCrypto, "EVP_PKEY_CTX_new_id", pEVP_PKEY_CTX_new_id);
-    c &= loadSym(hCrypto, "EVP_PKEY_CTX_free", pEVP_PKEY_CTX_free);
-    c &= loadSym(hCrypto, "EVP_PKEY_keygen_init", pEVP_PKEY_keygen_init);
-    c &= loadSym(hCrypto, "EVP_PKEY_keygen", pEVP_PKEY_keygen);
-    loadSym(hCrypto, "EVP_PKEY_CTX_set_rsa_keygen_bits", pEVP_PKEY_CTX_set_rsa_keygen_bits);
-    c &= loadSym(hCrypto, "EVP_PKEY_free", pEVP_PKEY_free);
-    c &= loadSym(hCrypto, "EVP_MD_CTX_new", pEVP_MD_CTX_new);
-    c &= loadSym(hCrypto, "EVP_MD_CTX_free", pEVP_MD_CTX_free);
-    c &= loadSym(hCrypto, "EVP_DigestSignInit", pEVP_DigestSignInit);
-    c &= loadSym(hCrypto, "EVP_DigestSign", pEVP_DigestSign);
-    c &= loadSym(hCrypto, "EVP_DigestVerifyInit", pEVP_DigestVerifyInit);
-    c &= loadSym(hCrypto, "EVP_DigestVerify", pEVP_DigestVerify);
     c &= loadSym(hCrypto, "BIO_s_mem", pBIO_s_mem);
     c &= loadSym(hCrypto, "BIO_new", pBIO_new);
     c &= loadSym(hCrypto, "BIO_new_mem_buf", pBIO_new_mem_buf);
@@ -660,8 +525,6 @@ struct OpenSSLBridge {
     loadSym(hCrypto, "X509_NAME_get_text_by_NID", pX509_NAME_get_text_by_NID);
     loadSym(hCrypto, "X509_sign", pX509_sign);
     loadSym(hCrypto, "X509_STORE_add_cert", pX509_STORE_add_cert);
-    loadSym(hCrypto, "ERR_get_error", pERR_get_error);
-    loadSym(hCrypto, "ERR_error_string_n", pERR_error_string_n);
     okCrypto = c;
 
     hSsl = ::dlopen("libssl.so.3", RTLD_LAZY | RTLD_LOCAL);
@@ -2024,15 +1887,6 @@ static JSVal natFsWatch(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
   rt->gcTop = gf.prev;
   return wv;
 }
-
-static JSVal natFspLstat(JSRuntime* rt, JSVal, const JSVal* a, u32 n) { return wrapFsPromise(rt, natFsLstatSync, a, n); }
-static JSVal natFspRealpath(JSRuntime* rt, JSVal, const JSVal* a, u32 n) { return wrapFsPromise(rt, natFsRealpathSync, a, n); }
-static JSVal natFspSymlink(JSRuntime* rt, JSVal, const JSVal* a, u32 n) { return wrapFsPromise(rt, natFsSymlinkSync, a, n); }
-static JSVal natFspReadlink(JSRuntime* rt, JSVal, const JSVal* a, u32 n) { return wrapFsPromise(rt, natFsReadlinkSync, a, n); }
-static JSVal natFspMkdtemp(JSRuntime* rt, JSVal, const JSVal* a, u32 n) { return wrapFsPromise(rt, natFsMkdtempSync, a, n); }
-static JSVal natFspAccess(JSRuntime* rt, JSVal, const JSVal* a, u32 n) { return wrapFsPromise(rt, natFsAccessSync, a, n); }
-static JSVal natFspChmod(JSRuntime* rt, JSVal, const JSVal* a, u32 n) { return wrapFsPromise(rt, natFsChmodSync, a, n); }
-static JSVal natFspTruncate(JSRuntime* rt, JSVal, const JSVal* a, u32 n) { return wrapFsPromise(rt, natFsTruncateSync, a, n); }
 
 // --- Modern node:crypto Natives via dlopen(libcrypto.so.3) ---
 
@@ -5401,14 +5255,15 @@ static void attachFsTier1Exts(JSRuntime* rt) {
   };
   if (isTag(rt->fsPromisesModVal, TAG_OBJ)) {
     JSObject* fsp = asPtr<JSObject>(rt->fsPromisesModVal);
-    addM(fsp, "lstat", natFspLstat);
-    addM(fsp, "realpath", natFspRealpath);
-    addM(fsp, "symlink", natFspSymlink);
-    addM(fsp, "readlink", natFspReadlink);
-    addM(fsp, "mkdtemp", natFspMkdtemp);
-    addM(fsp, "access", natFspAccess);
-    addM(fsp, "chmod", natFspChmod);
-    addM(fsp, "truncate", natFspTruncate);
+    addBuiltinMethodsH(rt, fsp,
+                       {{"lstat", natFspWrap<natFsLstatSync>},
+                        {"realpath", natFspWrap<natFsRealpathSync>},
+                        {"symlink", natFspWrap<natFsSymlinkSync>},
+                        {"readlink", natFspWrap<natFsReadlinkSync>},
+                        {"mkdtemp", natFspWrap<natFsMkdtempSync>},
+                        {"access", natFspWrap<natFsAccessSync>},
+                        {"chmod", natFspWrap<natFsChmodSync>},
+                        {"truncate", natFspWrap<natFsTruncateSync>}});
   }
   if (isTag(rt->fsModVal, TAG_OBJ)) {
     JSObject* fso = asPtr<JSObject>(rt->fsModVal);
