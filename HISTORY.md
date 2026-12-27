@@ -2219,177 +2219,181 @@ Working end to end on all targets:
     `init`, full `tonumber` base 2..36, negative `select`, LuaJIT
     `string.buffer` & `jit.*`, `table.move`/`pack`/`unpack`/`new`/`clear`/
     `isempty`/`nkeys`, `math` xoshiro256\*\*/`type`/`tointeger`/`ult`/`fmod`/
-    `modf`/`frexp`/`ldexp`/2-arg `atan`/`sinh`/`cosh`/`tanh`, `debug.*`
-    (`traceback`/`getinfo`/`getlocal`/`setlocal`/`sethook`/`gethook`/
+    `modf`/`frexp`/`ldexp`/2-arg `atan`/`sinh`/`cosh`/`tanh`, full `debug.*`
+    (`traceback`/`getinfo` all fields/`getlocal` & `setlocal` incl. varargs/
+    `getuservalue`/`setuservalue`/primitive metatables/`sethook`/`gethook`/
     `upvalueid`/`upvaluejoin`/`getregistry`), `package.searchpath`/`searchers`/
-    `preload`, CLI `arg[]` & `LUA_PATH`/`LUA_CPATH`, `xpcall` extra args,
-    `coroutine.isyieldable`/`close`, `io.popen`/`tmpfile`/`setvbuf`/Lua 5.3
-    read formats, `os.date("*t")`/`time`/`difftime`/`execute`, string GC +
-    ephemeron weak tables `__mode` + bounded incremental `collectgarbage`,
-    unified `execBytecode` interpreter, compact 88B `LuaTable` + 24B
-    `PropICEntry` + 64B `VmSlabPool` inline-24B `LuaString` + flat open-
-    addressed `TableExtra`/`FlatPropMap`/`StrInternTable` + 8192-entry
-    `wyMix64` `shortStrCache` + `TF_HAS_KEY0` index-0 slot + `TF_HAS_HEAP` GC
-    sweep + computed-goto threaded `execThreadFast` coroutine resume/yield)
-    and RIR SSA JIT (host AVX-512/AVX2/SSE2 detection, direct `IT_VF64`
-    reduction + outer-loop early-exit SPMD SIMD `trySpmdFor`, `tryHoistObjFor`
-    & `tryHoistSpecCallFor`, arbitrary-step `tryHoistFor` with indirect
-    `numArr` & bitwise fusion, `TF_INT_MODE` (`i64*`) integer tables,
-    `forIntLoops` integer-domain loops + 4-byte LE `CF_STR_BYTE` reads,
-    stackless resumable coroutine JIT, fixed 2..4 multi-return via
-    `VM::fastRet[4]` + caller-local `outRetBuf` multi-return scalarization,
+    `preload`, full CLI (`-e`/`-l`/`-v`/`-E`/`LUA_INIT_5_4`/`-i` multi-line
+    REPL/`arg[]`/`LUA_PATH`/`LUA_CPATH`), coroutine yielding across nested
+    `pcall`/`xpcall`/tail calls/metamethods/generic `for`, Lua 5.4 generic
+    `for` 4th to-be-closed variable & `io.lines` auto-close, `os.time`
+    normalization, UTF-8 BOM/shebang, string GC + ephemeron weak tables
+    `__mode` + bounded incremental `collectgarbage`, unified `execBytecode`
+    interpreter, compact 88B `LuaTable` + 24B `PropICEntry` + 64B `VmSlabPool`
+    inline-24B `LuaString` + flat open-addressed `TableExtra`/`FlatPropMap`/
+    `StrInternTable` + shared `vm_hash.h` (`wyMix64`, `vmStrBytesEq`,
+    `VmDirectCache` 8192-entry `shortStrCache`, UTF-8) + `TF_HAS_KEY0`/
+    `TF_HAS_EXTRA`/`TF_HAS_HEAP` GC sweep + computed-goto threaded
+    `execThreadFast` coroutine resume/yield) and RIR SSA JIT (host AVX-512/
+    AVX2/SSE2 detection, direct `IT_VF64` reduction + outer-loop early-exit
+    SPMD SIMD `trySpmdFor`, `tryHoistObjFor` & `tryHoistSpecCallFor`,
+    arbitrary-step `tryHoistFor` with indirect `numArr` & bitwise fusion,
+    `TF_INT_MODE` (`i64*`) integer tables, `forIntLoops` integer-domain loops
+    + 4-byte LE `CF_STR_BYTE` reads, stackless resumable coroutine JIT,
+    speculative zero-TBC fast path `sawLiveTBC` + 4-return `CF_IPAIRS`,
+    reducible `OP_TFORLOOP` OSR + `useDeopt`, entry-hoisted `protoEpoch` &
+    metatable-bearing param shapes, fixed 2..4 multi-return via `VM::fastRet`
+    + caller-local `outRetBuf` multi-return scalarization,
     `analyzePureIntBatch` pure-integer `IT_W` specialization + `bit.*` SSA
-    chains, `OP_TFORLOOP`/`OP_JMPF` OSR + inline `ipairs`/`assert`/
-    `string.sub`/`EK_STR` `TableExtra` probe-0 with empty-slot caching,
-    counted-loop unswitching on higher-order `CallIC` libm intrinsics,
-    widened `inlineHint`, decision-tree fast compilation, forward-edge
-    dominator type/shape flow, intra-BB SSA register cache, slot-indexed TBAA,
-    integer-domain `OP_MOD`/`OP_DIV`, inline bump `LuaTable` allocation,
-    speculative side-exit deoptimization `hostDeopt` with per-site liveness,
+    chains, inline `ipairs`/`assert`/`string.sub`/`EK_STR` `TableExtra`
+    probe-0 with empty-slot caching, counted-loop unswitching on higher-order
+    `CallIC` libm intrinsics, widened `inlineHint`, decision-tree fast
+    compilation, forward-edge dominator type/shape flow, intra-BB SSA register
+    cache, slot-indexed TBAA, integer-domain `OP_MOD`/`OP_DIV`, inline bump
+    `LuaTable` allocation, speculative side-exit deoptimization `hostDeopt`,
     monomorphic `ElemIC` specialization, lazy host declarations, `OP_FORLOOP`/
-    `OP_JMP` OSR with TBAA, and polymorphic ICs). Passes 8 standard Lua
-    benchmarks byte-for-byte against Lua 5.1.5, Lua 5.5.1, and LuaJIT 2.1
-    with `--verify-ir` clean (**15.96x** Lua 5.1.5, **10.26x** Lua 5.5.1,
-    **1.69x** LuaJIT 2.1 geomean, `18.4 ms` vs `31.2 ms`, `make bench-lua`),
-    passes **510/515** tests in upstream `LuaJIT-test-cleanup/test/test.lua`
-    (100% of functional `lang/`, `lib/` incl. `ffi`/`bit`, `opt/`, `trace/`,
-    `bc/` tests with `--verify-ir`; only 5 strict Lua-5.1 `lib/contents.lua`
-    checks fail for Lua 5.4 additions, vs 505/508 on LuaJIT 2.1), and matches
-    MD5 byte-for-byte with `--verify-ir` on all **30/30** upstream
-    `LuaJIT-test-cleanup/bench/` benchmarks at **1.39x** geomean vs LuaJIT
-    2.1 (up from `0.67x` -> `1.05x` -> `1.25x` -> `1.39x`; **28/30** >= 0.94x
-    and **22–23/30** beat LuaJIT 2.1, including `spectral-norm`, `nsieve`,
-    `scimark-lu`, `coroutine-ring` 2.31x, `binary-trees` 2.30x, `chameneos`
-    1.84x, `nbody`, `euler14-bit`, `fannkuch`, `scimark-sor`, `recursive-ack`,
-    `scimark-fft`, `sum-file`, `pidigits-nogmp`, `series` 0.99x, `ray` 0.96x,
-    `md5` 0.95x, `k-nucleotide` 0.94x–1.01x).
+    `OP_JMP` OSR with TBAA, and polymorphic ICs; `-131.5 KB` `.text` to
+    `3.45 MB`). Passes 8 standard Lua benchmarks byte-for-byte against Lua
+    5.1.5, Lua 5.5.1, and LuaJIT 2.1 with `--verify-ir` clean (**16.71x** Lua
+    5.1.5, **10.75x** Lua 5.5.1, **1.75x** LuaJIT 2.1 geomean, `16.6 ms` vs
+    `29.1 ms`, **8/8** faster than LuaJIT 2.1 incl. `richards` 1.03x,
+    `make bench-lua`), passes **510/515** tests in upstream
+    `LuaJIT-test-cleanup/test/test.lua` (100% of functional `lang/`, `lib/`
+    incl. `ffi`/`bit`, `opt/`, `trace/`, `bc/` tests with `--verify-ir`; only
+    5 strict Lua-5.1 `lib/contents.lua` checks fail for Lua 5.4 additions, vs
+    505/508 on LuaJIT 2.1), and matches MD5 byte-for-byte with `--verify-ir`
+    on all **30/30** upstream `LuaJIT-test-cleanup/bench/` benchmarks (with
+    `ray 9` 0.94x, `meteor` 0.94x, `md5` 0.92x–0.96x, `array3d` 0.65x).
   - `examples/vm/jsjit.cc` (+ `examples/vm/js_node_tier1.h`) &
     `examples/vm/bench-js/`: ES6–ES2026 + Node.js Tier 1 + Web JavaScript VM
-    (`??`, `&&=`/`||=`/`??=`, lazy `arguments`, `new.target`, `super.method`/
-    `super[k]` in classes & object literals, computed/async/generator methods,
-    prototype-chain `for..in`, `Symbol.toPrimitive`/`hasInstance`/
-    `toStringTag`/`isConcatSpreadable`/`species`, class public/static/
-    `#private` fields & methods & `#x in obj` & `static {}` blocks, tagged
-    templates with frozen `.raw`, `async function*` & `for await..of`, ES2025
-    `Iterator` helpers & `Iterator.from`, ES2026 `using`/`await using`/
-    `DisposableStack`/`AsyncDisposableStack`/`SuppressedError`, dynamic
-    `import()` & top-level `await`, `package.json` `"type":"module"`/
-    `"exports"`/`#imports`/live circular ESM/`import.meta.*`/`__filename`/
-    `__dirname`/CJS `require`, Linux `epoll` reactor with `ref`/`unref`
-    timers, `setImmediate`, POSIX signals, `process.stdin`, Unix domain
-    sockets, HTTP/1.1 keep-alive & `req.pipe(res)` streaming, `node:dns`,
-    runtime `dlopen("libssl.so.3")`/`"libcrypto.so.3"` TLS/HTTPS (`node:tls`,
-    `node:https`, `https://` in `fetch()`, AES-256-GCM/CBC/CTR/ChaCha20-
-    Poly1305, PBKDF2, scrypt, `timingSafeEqual`, Ed25519/RSA keygen/sign/
-    verify), all 14 Tier 1 Node core modules (`util` incl. `parseArgs`/
-    `inspect`/`promisify`/`types`, `assert`/`strict`, `test`, `url`,
-    `querystring`, `string_decoder`, `tty`, `readline`/`promises`,
+    (direct & indirect `eval()` with enclosing `Upval` scope & strictness,
+    `Function`/`AsyncFunction`/`GeneratorFunction`/`AsyncGeneratorFunction`,
+    13/13 `Reflect` & 13/13 `Proxy` traps + `Proxy.revocable`, all 15
+    `Date.prototype.set*` mutators + core `Intl` `NumberFormat`/
+    `DateTimeFormat`/`Collator`/`PluralRules`, `Float16Array`/`DataView`
+    `getFloat16`/`setFloat16`/`Math.f16round`, `Uint8Array` Base64/Hex,
+    `Error.isError`, `Promise.try`, `Object.groupBy`/`Map.groupBy`,
+    `Object.defineProperties`/`isExtensible`/`propertyIsEnumerable`/
+    `isPrototypeOf`, `String.prototype.isWellFormed`/`toWellFormed`/
+    `localeCompare`, `Symbol.match`/`matchAll`/`replace`/`search`/`split`,
+    `for..of` `iterator.return()` closing, sloppy-mode `with()`, `??`,
+    `&&=`/`||=`/`??=`, lazy `arguments`, `new.target`, `super.method`/
+    `super[k]`, class `#private` fields/methods & `static {}`, tagged
+    templates, `async function*` & `for await..of`, ES2025 `Iterator` helpers,
+    ES2026 `using`/`DisposableStack`/`SuppressedError`, dynamic `import()` &
+    top-level `await`, `package.json` `"type":"module"`/`"exports"`/
+    `#imports`/live circular ESM/`import.meta.*`/CJS `require`, Linux `epoll`
+    reactor with `ref`/`unref` timers, `setImmediate`, POSIX signals,
+    `process.stdin`, Unix domain sockets, HTTP/1.1 keep-alive & `req.pipe(res)`
+    streaming, `node:dns`, shared `vm_crypto.h` (`VmOpenSSLCrypto` + pure-C++
+    MD5/SHA/HMAC/Base64/Hex) + `libssl.so.3` TLS/HTTPS (`node:tls`,
+    `node:https`, `https://` in `fetch()`, AES-GCM/CBC/CTR/ChaCha20-Poly1305,
+    PBKDF2, scrypt, Ed25519/RSA), shared `vm_zlib.h` (DEFLATE/zlib/gzip),
+    shared `vm_hash.h` (`wyMix64`, `vmStrBytesEq`, `VmDirectCache`, Hinnant
+    calendar), all 14 Tier 1 Node core modules (`util`, `assert`/`strict`,
+    `test`, `url`, `querystring`, `string_decoder`, `tty`, `readline`,
     `perf_hooks`, `async_hooks` `AsyncLocalStorage`, `timers/promises`,
-    `module`, `fs` streams/fd/symlinks/mkdtemp/watch, streaming `zlib`),
-    UTF-16 code-unit string semantics (`STR_ASCII` O(1) fast path + WTF-8
-    lone surrogates), `Error.captureStackTrace`/`prepareStackTrace` &
-    `Function.prototype.toString()` returning original source, `path`,
-    `process`, `os`, `child_process`, `stream` + Web Streams, `net`/`http`/
-    `Headers`/`Request`/`Response`/`fetch`, `Buffer`, `EventEmitter`/
-    `EventTarget`/`AbortController`, `SharedArrayBuffer`/`Atomics`,
-    `setInterval`/`queueMicrotask`, GC-integrated `WeakRef`/
-    `FinalizationRegistry`, `JSON.parse` reviver & `JSON.stringify`
-    replacer/space with `KCACHE`/`VCACHE` & `kEsc[256]` fast paths, numeric
-    separators & `0b`/`0o`, `BigInt64Array`/`BigUint64Array` + ES2023
-    `TypedArray` methods, Unicode RegExp `/u` & `\p{...}` + `RegExp.escape`/
-    `/d` indices/named groups/lookaround/`/s`/`/y`, `structuredClone` with
-    cycles, ES2020–ES2025 `Array`/`Object`/`String`/`Set`/`Promise`/`Number`
-    APIs, `Error` hierarchy with `{ cause }` & `.stack`, `encodeURI*`/`atob`/
-    `btoa`/`TextEncoder`/`TextDecoder`/`URL`/`URLSearchParams`/`Date`,
-    `console` formatting, `VmBigInt` Knuth-D `BigInt`, ephemeron `WeakMap`/
-    `WeakSet`, `Proxy`/`Reflect`, standard-layout compacted `JSOrderedHash`
-    `Map`/`Set`, 48B inline-23B `JSString`, 64B inline-4 `JSArray` bump pool,
-    zero-alloc `MicrotaskRing`, sync generator fast path without `setjmp`,
-    flat open-addressed `SmallU32Map`/`PropBucket` + V8-style `OBJ_DICT`
-    dictionary mode, unified `execBytecode<IsGen>` interpreter,
-    `nativeKind`/`nativeData` on `JSObject`, `VmSlabPool` + mark-and-sweep GC
+    `module`, `fs` streams/fd/watch, streaming `zlib`), UTF-16 code-unit
+    strings (`STR_ASCII` O(1) fast path + WTF-8 surrogates),
+    `Error.captureStackTrace`/`prepareStackTrace` & `Function.prototype.toString()`
+    source, `path`, `process`, `os`, `child_process`, `stream` + Web Streams,
+    `net`/`http`/`Headers`/`Request`/`Response`/`fetch`, `Buffer`,
+    `EventEmitter`/`EventTarget`/`AbortController`, `SharedArrayBuffer`/
+    `Atomics`, `WeakRef`/`FinalizationRegistry`, `JSON` `KCACHE`/`VCACHE` +
+    `kEsc[256]`, Unicode RegExp `/u`/`\p{...}`/`/d`/`/s`/`/y`,
+    `structuredClone`, `VmBigInt` `BigInt`, ephemeron `WeakMap`/`WeakSet`,
+    `JSOrderedHash` `Map`/`Set`, 48B inline-23B `JSString`, 64B inline-4
+    `JSArray` bump pool, zero-alloc `MicrotaskRing`, `OBJ_DICT`,
+    `OBJ_HAS_HEAP`/`ARR_HAS_HEAP` GC skip, `VmSlabPool` + mark-and-sweep GC
     with cold `markObjExtra`) and RIR SSA JIT (host AVX-512/AVX2/SSE2
-    detection, `IT_VF64` vector loops + 2x-ILP 16-lane AVX-512 outer-loop
-    lockstep SPMD `tryEmitLockstepSpmdLoop`, strided & affine/bit-shift
-    unboxed TypedArray loops with hoisted local/unswitched `Math.*` callees,
-    `tryEmitForOfFastLoop` dense `for..of` loops, 32-bit bitwise/shift/
-    `Math.imul`/`clz32`/`fround` `IT_W` SSA chains, inline `OBJ_DICT`/
-    `Map.get`/`has`/`set` (`lastIdx` + probe-0)/`Set.has` fast paths, fused
-    `Generator.prototype.next`, inline `Array.push`/`pop`/`NewArr`/
-    `String.charCodeAt`/`length`, polymorphic higher-order `Math.*` `CallIC`,
-    coalesced tuple/swap bounds checks `tryEmitConstElemBurst`, intra-BB
-    local SSA cache + loop-invariant array hoisting across cold branches,
-    hoisted object-array & pairwise nested loops, unified `inferLocalTypes`
-    lattice, inline bump + `freeList` `JSObject` allocation & cached `objLit`
-    shapes, constructor specialization, 16 disjoint `JsTbaa` classes, lazy
-    host declarations, 3-tier `-O2`/`-Os`/`-O1` IR compaction, tiered OSR,
-    and polymorphic ICs). Passes 9 standard JS benchmarks byte-for-byte
+    detection, stackless resumable generator JIT for `function*`, `IT_VF64`
+    vector loops + 16-lane AVX-512 lockstep SPMD `tryEmitLockstepSpmdLoop`,
+    `ValidatedObjArr` cross-loop reuse + 2-wide SIMD in `nbody`, unboxed
+    TypedArray loops with hoisted/unswitched `Math.*`, path-sensitive
+    `inferLocalTypes` `LT_TA_INT -> LT_CTR` narrowing, 4-byte LE `charCodeAt`/
+    `Uint8Array` word-load fusion, inline `String.slice`/`substring` +
+    `shortStrCache`, inline `OBJ_DICT`/`Map.get`/`has`/`set` (`lastIdx` +
+    probe-0 empty-slot insert)/`Set.has`, fused `Generator.prototype.next`,
+    transitive `noShapeMut` entry-hoisted shape guards + zero-branch constant
+    `===`, 1-level self-recursion peeling with numeric param unboxing & lazy
+    `GcFrame`, `emitFmodF64` IEEE-754 range check, inline bump `JSObject`
+    allocation, 16 disjoint `JsTbaa` classes, 3-tier `-O2`/`-Os`/`-O1`
+    compaction, tiered OSR, and polymorphic ICs; `-1,517` LOC and `-204.9 KB`
+    `.text` to `4.28 MB`). Passes 9 standard JS benchmarks byte-for-byte
     against QuickJS and Node.js v26.8.1 (V8) with `--verify-ir` clean:
-    **23.14x** QuickJS and **2.65x** Node v26 geomean (`15.4 ms` vs `41.0 ms`,
-    `json_map` `7.6 ms` = 3.82x Node / 1.88x QuickJS, `richards` 1.18x Node,
-    9/9 sweep, `make bench-js`), plus 100% Node.js v26.8.1 parity across all
-    10 Tier 1 test categories in both `--interp` and `--jit --verify-ir`.
+    **25.72x** QuickJS and **2.80x** Node v26 geomean (`13.1 ms` vs `36.6 ms`,
+    `spectralnorm` 6.23x, `mandelbrot` 6.03x, `json_map` `6.4 ms` = 4.27x
+    Node / 2.01x QuickJS, `nsieve` 3.28x, `scimark` `22.8 ms` = 2.29x,
+    `fannkuchredux` 1.90x, `nbody` 1.88x, `binarytrees` `23.8 ms` = 1.85x,
+    `richards` `19.8 ms` = 1.31x, 9/9 sweep, `make bench-js`), plus 100%
+    Node.js v26.8.1 parity across all 10 Tier 1 categories.
   - `examples/vm/jvm.cc` (+ `examples/vm/jvm_tests.h`) & `examples/vm/bench-jvm/`:
     multi-class Java 8–21 JVM (`-cp` + ZIP/DEFLATE `.jar` loader & `-jar`
     `MANIFEST.MF`, `0xCAFEBABE`, thread-safe `<clinit>` once-init, lazy
     18-group builtin class & static registration, O(1) flat vtables, interface
     `default` methods, `invokedynamic` `StringConcatFactory`,
-    `LambdaMetafactory`, Java 16+ `record` `ObjectMethods.bootstrap`, and
-    Java 21 `SwitchBootstraps.typeSwitch`/`enumSwitch`, `RuntimeVisibleAnnotations`,
-    `Object.clone()`/`Cloneable`, full JVM exception hierarchy + `aastore`
-    check, `MethodHandle`/`MethodHandles`/`MethodType`/`VarHandle` atomics,
-    `ClassLoader`/`getResourceAsStream` & full Reflection `Array`/`Modifier`,
-    dynamic `Proxy.newProxyInstance`, `ThreadLocal`/`InheritableThreadLocal`,
-    GC-cleared `WeakReference`/`SoftReference`, real `pthread` `Thread` +
-    thread-safe `GcHeap` with adaptive L3-friendly GC (`kMinGcThreshold =
-    8 MiB`) + monitors + `wait`/`notify`, `java.util.stream` + `Collectors` +
-    primitive streams, `Comparator` combinators, `java.util.concurrent`
-    (`Atomic*`, `ReentrantLock`/`Condition`, `CountDownLatch`, `Semaphore`,
-    `ConcurrentHashMap`, `BlockingQueue`, `ExecutorService`/`Future`/
-    `CompletableFuture`), `java.security` (`MessageDigest` SHA-256/512/SHA-1/
-    MD5, `Mac` HMAC, `SecureRandom`, `HexFormat`, `UUID`), `java.net` (`URI`/
-    `URL`/`URLEncoder`/`URLDecoder`/`InetAddress`/`Socket`/`ServerSocket`,
-    Java 11 `HttpClient`/`HttpRequest`/`HttpResponse`/`HttpURLConnection`),
-    `ProcessBuilder`/`Process`/`Runtime`, `java.nio` (`Path`/`Files`,
-    `FileChannel`, `Selector`/`Pipe`/`SocketChannel`/`ServerSocketChannel`,
-    `ByteBuffer` views, `Charset`/`StandardCharsets`), `java.io`
-    (`ObjectOutputStream`/`ObjectInputStream` `Serializable` with cycles,
-    `DataInput/OutputStream`, `RandomAccessFile`, `StringReader/Writer`,
-    `PrintWriter`, `Piped*`), `ZipInput/OutputStream`/`ZipFile`/`Inflater`/
-    `Deflater`/`GZIP`/`CRC32`/`Adler32`, `java.time` + `Date`/`Calendar`/
-    `SimpleDateFormat`, `BigInteger` & `BigDecimal` on `VmBigInt`,
-    `java.util.logging`, `StringBuffer`, `StrictMath`, `Properties`/
-    `ServiceLoader`/`MessageFormat`/`DecimalFormat`/`LinkedHashMap`/`TreeSet`/
-    `IdentityHashMap`/`EnumMap`/`EnumSet`/`BitSet`/`Base64`/`Scanner`/
-    `Collections` wrappers, 4-pass LSD radix sort for `Arrays.sort(int[])`,
-    cached-`RxProg` `Pattern`/`Matcher` with flags/named groups/
-    `appendReplacement`, cached `String.hashCode()`, compact `HashMap` without
-    `states[]`, packed 16B boxed primitives, O(1) large-object GC marking,
-    O(1) `kBuiltinDescs[]` table) and RIR method JIT (`-O2 -Os` + non-trap
-    `inlineHint` + 1-level self-recursion peeling, startup single-`IRModule`
-    + dynamic lazy JIT for runtime-loaded classes + lazy `jvmEnsureJitTramp`
-    ABI trampolines for FP/>6-arg calls, lazy host registration, intra-BB
-    local SSA cache + coalesced const-index & counted-loop BCE & dominator/
-    branch-sensitive non-null + forward-dataflow `blkEntryCls` exact-class
-    propagation, constant-divisor guard elision, shared traps, inline
+    `LambdaMetafactory`, Java 16+ `record` `ObjectMethods.bootstrap`, Java 21
+    `SwitchBootstraps`, `RuntimeVisibleAnnotations`, `Object.clone()`, full
+    JVM exception hierarchy + `aastore` check, `MethodHandle`/`VarHandle`
+    atomics, `ClassLoader` & full Reflection (`getFields`/`getMethods`/
+    `getDeclared*`/`isAssignableFrom`/`getEnumConstants`), dynamic `Proxy`,
+    `ThreadLocal`/`InheritableThreadLocal`, GC-cleared `WeakReference`/
+    `SoftReference`/`WeakHashMap`, `Runtime.addShutdownHook`, real `pthread`
+    `Thread` + thread-safe `GcHeap` (16 MiB adaptive GC, ref-free class &
+    primitive-array mark skip + 2-ref prefetch tail-chaining) + monitors +
+    `wait`/`notify`, `TreeMap`/`NavigableMap`, `PriorityQueue`, `ArrayDeque`,
+    `LinkedList`, `Stack`/`Vector`/`Hashtable`, Java 9+ `List`/`Set`/`Map`
+    `.of`/`.copyOf` & Java 21 `Sequenced*`, `Optional*`/`StringJoiner`/
+    `Objects`, `java.util.stream` + `Collectors`, `java.util.function`
+    combinators, `Comparator` combinators, `java.util.concurrent` (`Atomic*`/
+    `Atomic*Array`, `LongAdder`/`DoubleAdder`, `ReentrantLock`/
+    `ReentrantReadWriteLock`, `CountDownLatch`, `Semaphore`, `CyclicBarrier`,
+    `ConcurrentHashMap`, `CopyOnWriteArrayList`, `ConcurrentLinkedQueue`,
+    `BlockingQueue`, `ExecutorService`/`ScheduledExecutorService`/
+    `CompletableFuture`), shared `vm_crypto.h` (`MessageDigest`, `Mac`,
+    `SecureRandom`, `Base64`, `HexFormat`, `UUID`, `VmOpenSSLCrypto`
+    `javax.crypto.Cipher` AES-GCM/CBC/CTR/ECB/ChaCha20-Poly1305 &
+    Ed25519/RSA `KeyPairGenerator`/`Signature`), shared `vm_zlib.h` (ZIP/GZIP/
+    Deflater/Inflater/CRC32/Adler32), shared `vm_hash.h` (`wyMix64`,
+    `vmStrBytesEq`, `VmDirectCache` 8192-entry `shortSubstrCache`, Hinnant
+    calendar), `java.net` (`URI`/`URL`/`Socket`/`ServerSocket`/`HttpClient`/
+    `HttpURLConnection`), `ProcessBuilder`/`Runtime`, `java.nio` (`Path`/
+    `Files.walk`/`mismatch`/`createTemp*`, `FileChannel`, `Selector`/`Pipe`/
+    `ByteBuffer` views, `Charset`), `java.io` (`ObjectInput/OutputStream`,
+    `BufferedInputStream`, `SequenceInputStream`, `LineNumberReader`,
+    `DataIO`, `RandomAccessFile`, `Piped*`), `java.time` (`Instant`/`Duration`/
+    `Local*`/`ZoneId`/`ZoneOffset`/`OffsetDateTime`/`ZonedDateTime`/`Clock`/
+    `ChronoUnit`), `Math`/`StrictMath` `*Exact`/`floorDiv`/`ceilDiv`/`clamp`,
+    `Integer`/`Long` unsigned & bit ops, `Character` Unicode/surrogates,
+    `BigInteger`/`BigDecimal` on `VmBigInt`, `java.util.logging`,
+    `Properties`/`ServiceLoader`/`MessageFormat`/`DecimalFormat`, 4-pass LSD
+    radix sort for `Arrays.sort(int[])`, cached-`RxProg` `Pattern`/`Matcher`,
+    cached `String.hashCode()`, compact `HashMap`) and RIR method JIT
+    (`-O2 -Os` + compact `-O2` for self-peeled batches + non-trap `inlineHint`
+    + 1-level self-recursion peeling + `-O1` fast-compile tiering for giant
+    decision trees, startup single-`IRModule` + dynamic lazy JIT, deferred
+    `new` + `analyzeSimpleCtorWriteMask` dead-zero-store elimination,
+    single-def constant array length & `TC_RO` array-length hoisting,
+    whole-batch read-only field `TC_RO` hoisting, `jitReturnsNonNull` & lambda
+    capture const-len propagation, non-escaping small-object scalarization,
+    counted-loop unswitching for invariant 2–3 way polymorphic virtual/
+    interface/lambda calls, 4-byte LE/BE `byte[]` assembly fusion, inline
     unaligned `ByteBuffer` 32/64-bit load/store + `Op::Bswap`, 8-wide AVX-512
-    SPMD outer-loop lockstep SIMD `IT_VF64`, direct `Math`/`StrictMath`
-    lowering, per-field/per-array-type TBAA, unified static + `Op::MemSet`
-    dynamic-length small `newarray` inline bump allocation, constant
-    `Integer.valueOf(-128..127)`, interprocedural `jitNoThrow` direct/inline
-    calls inside `try` blocks, loop-gated exact-class `ArrayList`/`Iterator`/
-    `HashMap`/`HashSet` (inline `Integer` eq + probe-0 empty-slot insert +
-    same-block `BlkHmProbe` double-lookup elimination)/`String`/
-    `StringBuilder` inlining, CHA + exact-receiver lambda devirtualization/
-    inlining + 4-way PIC, JIT `try`/`catch` & `ACC_SYNCHRONIZED`). Passes 9
-    `javac 26`-compiled Java benchmarks byte-for-byte against OpenJDK 26
-    HotSpot with `--verify-ir` clean: **4.15x** OpenJDK 26 geomean (`11.0 ms`
-    vs `45.5 ms`, `SpectralNorm` 8.27x at `5.1 ms`, `Mandelbrot` 6.93x,
-    `CollectionsBench` 6.38x at `8.0 ms`, `NSieve` 6.35x, `Richards` 3.27x,
-    `FannkuchRedux` 3.06x, `SciMark` 2.83x, `BinaryTrees` 2.38x at `22.5 ms`,
-    `NBody` 2.35x, 9/9 sweep, `make bench-jvm`).
-  - `Makefile`: `librivr-host`, `examples-vm`, `test-vm`, `bench-lua`,
-    `bench-js`, and `bench-jvm` targets.
+    SPMD lockstep SIMD `IT_VF64`, `VM_PROB_LOOP` loop header probabilities,
+    BCE index `noSextPc`, inline `String.substring`/`String.equals`/
+    `HashMap<String|Integer, V>` probe-0 + `BlkHmProbe`, subclass-tree CHA +
+    lambda devirtualization/inlining + 4-way PIC, JIT `try`/`catch` &
+    `ACC_SYNCHRONIZED`; `-1,875` LOC and `-305.3 KB` `.text` to `3.92 MB`).
+    Passes 9 `javac 26`-compiled Java benchmarks byte-for-byte against
+    OpenJDK 26 HotSpot with `--verify-ir` clean: **4.16x** OpenJDK 26 geomean
+    (`10.2 ms` vs `42.6 ms`, `SpectralNorm` 8.32x at `4.7 ms`, `Mandelbrot`
+    6.80x, `CollectionsBench` 6.05x at `8.0 ms`, `NSieve` 5.82x,
+    `FannkuchRedux` 3.23x, `SciMark` 3.13x at `16.2 ms`, `Richards` 3.01x,
+    `BinaryTrees` 2.59x at `19.3 ms`, `NBody` 2.38x, 9/9 sweep,
+    `make bench-jvm`).
+  - Shared VM headers (`examples/vm/vm_{jit,slab,bigint,hash,crypto,zlib}.h`)
+    and `Makefile` (`librivr-host`, `examples-vm`, `test-vm`, `bench-lua`,
+    `bench-js`, `bench-jvm`).
 - Performance, missed optimizations, and deduplication pass (2026-12-26):
   - Codegen & optimizer wins: bottom-up interprocedural callee-preserved
     register propagation across `compileFused`, `regalloc`, `spill`, `licm`,
