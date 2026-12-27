@@ -1205,7 +1205,7 @@ static bool writeZipFile(const std::string& path, const std::vector<ZipBuildEntr
 static int runJarTarget(const std::string& jarPath, const std::vector<std::string>& extraClassPaths,
                         const std::vector<std::string>& cliArgs, bool useJit, bool verifyIr, bool dumpIr);
 
-static int runCoreFeatureTests(bool verifyIr, bool dumpIr = false) {
+__attribute__((noinline, cold)) static int runCoreFeatureTests(bool verifyIr, bool dumpIr = false) {
   // 1. Test JAR (STORED + DEFLATE fixed + DEFLATE dynamic + MANIFEST.MF + -jar & -cp).
   {
     ClassWriter wh("JarHelper");
@@ -2244,7 +2244,7 @@ static int runCoreFeatureTests(bool verifyIr, bool dumpIr = false) {
   return 0;
 }
 
-static int runModernJavaFeatureTests(bool verifyIr, bool dumpIr) {
+__attribute__((noinline, cold)) static int runModernJavaFeatureTests(bool verifyIr, bool dumpIr) {
   auto runInterpAndJit = [&](JvmRuntime& rt, JClass* cls, const char* mn, const char* md, int32_t expected) -> bool {
     JMethod* m = rt.findMethod(cls, mn, md);
     if (!m || !m->jitFn)
@@ -3897,7 +3897,7 @@ static int runModernJavaFeatureTests(bool verifyIr, bool dumpIr) {
   return 0;
 }
 
-static int runRound2StdlibFeatureTests(bool verifyIr, bool dumpIr) {
+__attribute__((noinline, cold)) static int runRound2StdlibFeatureTests(bool verifyIr, bool dumpIr) {
   auto runInterpAndJit = [&](JvmRuntime& rt, JClass* cls, const char* mn, const char* md, int32_t expected) -> bool {
     JMethod* m = rt.findMethod(cls, mn, md);
     if (!m || !m->jitFn)
@@ -5595,7 +5595,7 @@ static int runRound2StdlibFeatureTests(bool verifyIr, bool dumpIr) {
   return 0;
 }
 
-static int runCore3Tests(bool verifyIr, bool dumpIr) {
+__attribute__((noinline, cold)) static int runCore3Tests(bool verifyIr, bool dumpIr) {
   auto runInterpAndJit = [&](JvmRuntime& rt, JClass* cls, const char* mn, const char* md, int32_t expected) -> bool {
     JMethod* m = rt.findMethod(cls, mn, md);
     if (!m || !m->jitFn)
@@ -7248,7 +7248,7 @@ static int runCore3Tests(bool verifyIr, bool dumpIr) {
 // Regression & verification tests for String/StringBuilder/HashMap fast paths, strided & bit-shift BCE,
 // dominator-tree non-null propagation, dynamic-length small array bump-alloc, FP/>6-arg callJitFn,
 // and direct/CHA/inline fast paths inside try blocks.
-static int runJvmGapOptTests(bool verifyIr, bool dumpIr) {
+__attribute__((noinline, cold)) static int runJvmGapOptTests(bool verifyIr, bool dumpIr) {
   auto runInterpAndJit = [&](JvmRuntime& rt, JClass* cls, const char* mn, const char* md, int32_t expected) -> bool {
     JMethod* m = rt.findMethod(cls, mn, md);
     if (!m || !m->jitFn)
@@ -8909,7 +8909,7 @@ static int runJvmGapOptTests(bool verifyIr, bool dumpIr) {
   return 0;
 }
 
-static int runJvmCore4Tests(bool verifyIr, bool dumpIr) {
+__attribute__((noinline, cold)) static int runJvmCore4Tests(bool verifyIr, bool dumpIr) {
   auto runInterpAndJit = [&](JvmRuntime& rt, JClass* cls, const char* mn, const char* md, int32_t expected) -> bool {
     JMethod* m = rt.findMethod(cls, mn, md);
     if (!m || !m->jitFn)
@@ -10786,7 +10786,7 @@ static int runJvmCore4Tests(bool verifyIr, bool dumpIr) {
   return 0;
 }
 
-static int runSelfTest(bool bench, bool verifyIr, bool dumpIr) {
+__attribute__((noinline, cold)) static int runSelfTest(bool bench, bool verifyIr, bool dumpIr) {
   JvmRuntime rt;
   initRuntimeStreams(rt);
   auto ptB = buildPointClass();
