@@ -6,7 +6,9 @@
 #include "vm_bigint.h"
 #include "vm_jit.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -15,6 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <dirent.h>
+#include <functional>
 #include <memory>
 #include <pthread.h>
 #include <sched.h>
@@ -87,6 +92,7 @@ enum HeapKind : uint32_t {
   // 4=T_BOOLEAN, 5=T_CHAR, 6=T_FLOAT, 7=T_DOUBLE, 8=T_BYTE, 9=T_SHORT, 10=T_INT, 11=T_LONG
   HK_REF_ARRAY = 12,
   HK_LAMBDA = 13,
+  HK_STRING_BOX = 14,
 };
 
 struct JClass;
@@ -221,6 +227,21 @@ struct JExceptionHandler {
   uint16_t startPc = 0, endPc = 0, handlerPc = 0, catchType = 0;
 };
 
+struct JAnnoVal {
+  uint8_t tag = 0;  // 'B','C','D','F','I','J','S','Z','s','e','c','@','['
+  int64_t i64 = 0;
+  float f32 = 0;
+  double f64 = 0;
+  std::string str;   // string value, class desc, or enum type desc
+  std::string str2;  // enum const name
+  std::vector<JAnnoVal> arr;
+};
+
+struct JAnnotation {
+  std::string typeName;  // internal class name (e.g. "MyAnno")
+  std::vector<std::pair<std::string, JAnnoVal>> values;
+};
+
 struct JField {
   uint16_t flags = 0;
   std::string name, desc;
@@ -229,6 +250,7 @@ struct JField {
   bool isSigned = true, isStatic = false;
   uint32_t offset = 0;
   uint16_t constValIdx = 0;
+  std::vector<JAnnotation> annotations;
 };
 
 struct JLineNum {
@@ -244,6 +266,7 @@ struct JMethod {
   std::vector<uint8_t> code;
   std::vector<JExceptionHandler> exHandlers;
   std::vector<JLineNum> lineNumbers;
+  std::vector<JAnnotation> annotations;
   bool isStatic = false, isAbstract = false, isPrivate = false, isSynchronized = false;
   uint32_t vtableIdx = ~0u;
   uint32_t irFuncIdx = ~0u;
@@ -281,6 +304,7 @@ struct JClass {
   std::vector<uint32_t> refFieldOffsets;
   std::vector<uint64_t> statics;
   std::vector<JType> staticTypes;
+  std::vector<JAnnotation> annotations;
   uint32_t instSize = sizeof(JHeader);
   bool isBuiltin = false, isArray = false, isInterface = false, isAbstract = false, isPrimitive = false;
   bool layoutDone = false, clinitDone = false, hasClinit = false, gapUsed = false;
@@ -333,8 +357,35 @@ struct JLambdaInfo {
   bool directJitOk = false;
 };
 
+struct JRecordGetter {
+  uint8_t kind = 0;  // 1=getField, 5..9=method
+  JField* field = nullptr;
+  JMethod* method = nullptr;
+  char rawTy = 'L';
+};
+
+struct JRecordBsmInfo {
+  JClass* recordCls = nullptr;
+  std::string opName;  // "equals", "hashCode", "toString"
+  std::vector<std::string> names;
+  std::vector<JRecordGetter> getters;
+};
+
+struct JSwitchLabel {
+  uint8_t kind = 0;  // 0=class, 1=string, 2=int
+  JClass* cls = nullptr;
+  std::string str;
+  int32_t iVal = 0;
+};
+
+struct JSwitchBsmInfo {
+  bool isEnumSwitch = false;
+  std::vector<JSwitchLabel> labels;
+};
+
 struct RxProg;
 static void deleteRxProg(RxProg* p);
+static void jvmShutdownAllExecutors();
 
 struct JvmRuntime;
 static JvmRuntime* gRt = nullptr;
@@ -438,8 +489,14 @@ struct GcHeap {
   SizeClass classes[kNumSizeClasses];
   std::vector<SlabHeader*> slabs;  // sorted by address for O(log N) conservative lookup
   std::vector<SlabHeader*> emptySlabs;
+  struct NativeHandle {
+    JHeader* owner;
+    void* ptr;
+    void (*dtor)(void*);
+  };
   std::vector<LargeObj> largeObjs;
   std::vector<std::pair<JHeader*, RxProg*>> rxProgs;
+  std::vector<NativeHandle> nativeHandles;
   std::unordered_map<std::string, JHeader*> internedStrings;
   size_t bytesSinceGc = 0;
   size_t gcThreshold = 32 * 1024 * 1024;
@@ -675,9 +732,14 @@ struct GcHeap {
   __attribute__((noinline)) void collect();
 
   void freeAll() {
+    jvmShutdownAllExecutors();
     for (auto& kv : rxProgs)
       deleteRxProg(kv.second);
     rxProgs.clear();
+    for (auto& nh : nativeHandles)
+      if (nh.dtor && nh.ptr)
+        nh.dtor(nh.ptr);
+    nativeHandles.clear();
     for (SlabHeader* sh : slabs)
       free(sh);
     slabs.clear();
@@ -718,8 +780,43 @@ struct GcHeap {
 static GcHeap gHeap;
 
 static uint32_t heapKind(const JHeader* h) { return h ? (h->kind & 0xffu) : 0; }
+static bool isJString(const JHeader* h) {
+  uint32_t k = heapKind(h);
+  return k == HK_STRING || k == HK_STRING_BOX;
+}
 static const char* jstrData(const JHeader* s) {
-  return s && heapKind(s) == HK_STRING ? (const char*)(s + 1) : nullptr;
+  if (!s)
+    return nullptr;
+  uint32_t k = heapKind(s);
+  if (k == HK_STRING)
+    return (const char*)(s + 1);
+  if (k == HK_STRING_BOX) {
+    const JHeader* inner = *(const JHeader* const*)(s + 1);
+    return inner ? (const char*)(inner + 1) : "";
+  }
+  return nullptr;
+}
+static void jvmRegisterNative(JHeader* owner, void* ptr, void (*dtor)(void*)) {
+  bool mt = gMultiThreaded.load(std::memory_order_acquire);
+  if (mt)
+    pthread_mutex_lock(&gHeapMutex);
+  gHeap.nativeHandles.push_back({owner, ptr, dtor});
+  if (mt)
+    pthread_mutex_unlock(&gHeapMutex);
+}
+static void jvmEnterMultiThreaded() {
+  if (gMultiThreaded.load(std::memory_order_acquire))
+    return;
+  pthread_mutex_lock(&gHeapMutex);
+  if (!gMultiThreaded.load(std::memory_order_relaxed)) {
+    gHeap.syncFastBumps();
+    for (auto& fb : gHeap.fastBump) {
+      fb.ptr = nullptr;
+      fb.end = nullptr;
+    }
+    gMultiThreaded.store(true, std::memory_order_release);
+  }
+  pthread_mutex_unlock(&gHeapMutex);
 }
 
 static JHeader* jvmNewString(const char* s, size_t len);
@@ -1154,6 +1251,86 @@ struct BinReader {
   }
 };
 
+static bool parseAnnoVal(BinReader& r, const JClass& c, JAnnoVal& v) {
+  if (!r.ok)
+    return false;
+  v.tag = r.u1();
+  switch (v.tag) {
+  case 'B':
+  case 'C':
+  case 'I':
+  case 'S':
+  case 'Z':
+  case 'J': {
+    uint16_t idx = r.u2();
+    if (idx < c.cp.size())
+      v.i64 = c.cp[idx].i64;
+    break;
+  }
+  case 'F': {
+    uint16_t idx = r.u2();
+    if (idx < c.cp.size())
+      v.f32 = c.cp[idx].f32;
+    break;
+  }
+  case 'D': {
+    uint16_t idx = r.u2();
+    if (idx < c.cp.size())
+      v.f64 = c.cp[idx].f64;
+    break;
+  }
+  case 's':
+  case 'c':
+    v.str = c.utf8(r.u2());
+    break;
+  case 'e':
+    v.str = c.utf8(r.u2());
+    v.str2 = c.utf8(r.u2());
+    break;
+  case '@': {
+    r.u2();
+    uint16_t np = r.u2();
+    for (uint16_t i = 0; i < np && r.ok; i++) {
+      r.u2();
+      JAnnoVal sub;
+      parseAnnoVal(r, c, sub);
+    }
+    break;
+  }
+  case '[': {
+    uint16_t n = r.u2();
+    v.arr.resize(n);
+    for (uint16_t i = 0; i < n && r.ok; i++)
+      parseAnnoVal(r, c, v.arr[i]);
+    break;
+  }
+  default:
+    r.ok = false;
+    return false;
+  }
+  return r.ok;
+}
+
+static void parseRuntimeVisibleAnnotations(BinReader& r, const JClass& c, std::vector<JAnnotation>& out) {
+  uint16_t n = r.u2();
+  for (uint16_t i = 0; i < n && r.ok; i++) {
+    JAnnotation a;
+    std::string td = c.utf8(r.u2());
+    if (td.size() >= 2 && td[0] == 'L' && td.back() == ';')
+      a.typeName = td.substr(1, td.size() - 2);
+    else
+      a.typeName = td;
+    uint16_t np = r.u2();
+    for (uint16_t j = 0; j < np && r.ok; j++) {
+      std::string k = c.utf8(r.u2());
+      JAnnoVal val;
+      if (parseAnnoVal(r, c, val))
+        a.values.emplace_back(std::move(k), std::move(val));
+    }
+    out.push_back(std::move(a));
+  }
+}
+
 static bool parseClassFile(const uint8_t* data, size_t len, JClass& c) {
   BinReader r{data, len};
   if (r.u4() != 0xCAFEBABEu)
@@ -1212,6 +1389,8 @@ static bool parseClassFile(const uint8_t* data, size_t len, JClass& c) {
       size_t end = r.pos + alen;
       if (an == "ConstantValue" && alen == 2)
         f.constValIdx = r.u2();
+      else if (an == "RuntimeVisibleAnnotations")
+        parseRuntimeVisibleAnnotations(r, c, f.annotations);
       if (end <= r.n)
         r.pos = end;
       else
@@ -1272,6 +1451,8 @@ static bool parseClassFile(const uint8_t* data, size_t len, JClass& c) {
           else
             r.ok = false;
         }
+      } else if (an == "RuntimeVisibleAnnotations") {
+        parseRuntimeVisibleAnnotations(r, c, m.annotations);
       }
       if (end <= r.n)
         r.pos = end;
@@ -1300,6 +1481,8 @@ static bool parseClassFile(const uint8_t* data, size_t len, JClass& c) {
         for (uint16_t ai = 0; ai < nargs && r.ok; ai++)
           c.bootstrapMethods[bi].args[ai] = r.u2();
       }
+    } else if (an == "RuntimeVisibleAnnotations") {
+      parseRuntimeVisibleAnnotations(r, c, c.annotations);
     }
     if (end <= r.n)
       r.pos = end;
@@ -1341,9 +1524,40 @@ struct JvmRuntime {
   JClass *clsByteArrayInputStream = nullptr, *clsByteArrayOutputStream = nullptr;
   JClass *clsReader = nullptr, *clsWriter = nullptr, *clsInputStreamReader = nullptr;
   JClass *clsFileReader = nullptr, *clsBufferedReader = nullptr, *clsFileWriter = nullptr, *clsPrintWriter = nullptr;
+  // Streams & Java 8/9 collections
+  JClass *clsBaseStream = nullptr, *clsStream = nullptr, *clsIntStream = nullptr, *clsLongStream = nullptr, *clsDoubleStream = nullptr;
+  JClass *clsCollector = nullptr, *clsCollectors = nullptr;
+  JClass *clsIntSummaryStats = nullptr, *clsLongSummaryStats = nullptr, *clsDoubleSummaryStats = nullptr;
+  JClass *clsOptionalInt = nullptr, *clsOptionalLong = nullptr, *clsOptionalDouble = nullptr;
+  JClass *clsMapEntry = nullptr, *clsUnmodSet = nullptr, *clsUnmodMap = nullptr;
+  // Concurrency
+  JClass *clsAtomicInteger = nullptr, *clsAtomicLong = nullptr, *clsAtomicBoolean = nullptr, *clsAtomicReference = nullptr;
+  JClass *clsLock = nullptr, *clsReentrantLock = nullptr, *clsCondition = nullptr;
+  JClass *clsCountDownLatch = nullptr, *clsSemaphore = nullptr, *clsTimeUnit = nullptr;
+  JClass *clsConcurrentHashMap = nullptr, *clsBlockingQueue = nullptr, *clsArrayBlockingQueue = nullptr, *clsLinkedBlockingQueue = nullptr;
+  JClass *clsCallable = nullptr, *clsFuture = nullptr, *clsExecutor = nullptr, *clsExecutorService = nullptr, *clsExecutors = nullptr;
+  JClass *clsThreadPoolExec = nullptr, *clsCompletableFuture = nullptr;
+  // NIO & Charsets
+  JClass *clsCharset = nullptr, *clsStandardCharsets = nullptr;
+  JClass *clsPath = nullptr, *clsPaths = nullptr, *clsFiles = nullptr;
+  JClass *clsByteOrder = nullptr, *clsByteBuffer = nullptr;
+  // java.time
+  JClass *clsInstant = nullptr, *clsDuration = nullptr, *clsDayOfWeek = nullptr;
+  JClass *clsLocalDate = nullptr, *clsLocalTime = nullptr, *clsLocalDateTime = nullptr;
+  JClass *clsPeriod = nullptr, *clsDateTimeFormatter = nullptr;
+  // BigDecimal, collections, zip, records, annotations
+  JClass *clsRoundingMode = nullptr, *clsBigDecimal = nullptr;
+  JClass *clsLinkedHashMap = nullptr, *clsLinkedHashMapNode = nullptr, *clsLinkedHashSet = nullptr, *clsTreeSet = nullptr;
+  JClass *clsBitSet = nullptr, *clsBase64 = nullptr, *clsBase64Encoder = nullptr, *clsBase64Decoder = nullptr, *clsScanner = nullptr;
+  JClass *clsCRC32 = nullptr, *clsAdler32 = nullptr, *clsGZIPInputStream = nullptr, *clsGZIPOutputStream = nullptr;
+  JClass *clsRecord = nullptr, *clsAnnotation = nullptr, *clsAnnoProxy = nullptr;
   JClass* primArrCls[12] = {};
   std::vector<std::unique_ptr<JLambdaInfo>> lambdas;
   std::unordered_map<uint64_t, JLambdaInfo*> lambdaSiteMap;
+  std::vector<std::unique_ptr<JRecordBsmInfo>> recordBsms;
+  std::unordered_map<uint64_t, JRecordBsmInfo*> recordBsmMap;
+  std::vector<std::unique_ptr<JSwitchBsmInfo>> switchBsms;
+  std::unordered_map<uint64_t, JSwitchBsmInfo*> switchBsmMap;
 
   JvmRuntime() { initBuiltins(); }
 
@@ -1415,6 +1629,7 @@ struct JvmRuntime {
   void initBuiltins() {
     clsObject = addBuiltin("java/lang/Object", nullptr);
     clsString = addBuiltin("java/lang/String", clsObject);
+    clsString->instSize = (uint32_t)(sizeof(JHeader) + sizeof(JHeader*));
     clsStringBuilder = addBuiltin("java/lang/StringBuilder", clsObject);
     clsStringBuilder->instSize = (uint32_t)(sizeof(JHeader) + sizeof(JStrBufBody));
     addBuiltin("java/lang/StringBuffer", clsObject)->instSize = clsStringBuilder->instSize;
@@ -1492,6 +1707,7 @@ struct JvmRuntime {
     addBuiltinField(clsThrowable, "detailMessage", "Ljava/lang/String;");
     addBuiltinField(clsThrowable, "stackTrace", "[Ljava/lang/StackTraceElement;");
     addBuiltinField(clsThrowable, "cause", "Ljava/lang/Throwable;");
+    addBuiltinField(clsThrowable, "suppressed", "[Ljava/lang/Throwable;");
     clsException = addBuiltin("java/lang/Exception", clsThrowable);
     clsRuntimeException = addBuiltin("java/lang/RuntimeException", clsException);
     addBuiltin("java/lang/NullPointerException", clsRuntimeException);
@@ -1517,6 +1733,15 @@ struct JvmRuntime {
     addBuiltin("java/lang/reflect/InvocationTargetException", roe);
     JClass* ioe = addBuiltin("java/io/IOException", clsException);
     addBuiltin("java/io/FileNotFoundException", ioe);
+    addBuiltin("java/nio/file/NoSuchFileException", ioe);
+    addBuiltin("java/nio/file/FileAlreadyExistsException", ioe);
+    addBuiltin("java/nio/BufferUnderflowException", clsRuntimeException);
+    addBuiltin("java/nio/BufferOverflowException", clsRuntimeException);
+    addBuiltin("java/time/DateTimeException", clsRuntimeException);
+    addBuiltin("java/time/format/DateTimeParseException", classMap["java/time/DateTimeException"]);
+    addBuiltin("java/util/concurrent/ExecutionException", clsException);
+    addBuiltin("java/util/concurrent/CompletionException", clsRuntimeException);
+    addBuiltin("java/util/concurrent/TimeoutException", clsException);
     addBuiltin("java/util/regex/PatternSyntaxException", iae);
     addBuiltin("java/lang/Error", clsThrowable);
     addBuiltin("java/lang/AssertionError", classMap["java/lang/Error"]);
@@ -1691,6 +1916,334 @@ struct JvmRuntime {
     addBuiltinField(clsPrintWriter, "out", "Ljava/lang/Object;");
     addBuiltinField(clsPrintWriter, "fp", "J");
     addBuiltinField(clsPrintWriter, "ownsFp", "Z");
+
+    // Functional interfaces
+    for (const char* fi : {
+             "java/util/function/Predicate", "java/util/function/Function", "java/util/function/UnaryOperator",
+             "java/util/function/Consumer", "java/util/function/Supplier", "java/util/function/BiFunction",
+             "java/util/function/BinaryOperator", "java/util/function/BiConsumer", "java/util/function/BiPredicate",
+             "java/util/function/ToIntFunction", "java/util/function/ToLongFunction", "java/util/function/ToDoubleFunction",
+             "java/util/function/IntFunction", "java/util/function/LongFunction", "java/util/function/DoubleFunction",
+             "java/util/function/IntPredicate", "java/util/function/LongPredicate", "java/util/function/DoublePredicate",
+             "java/util/function/IntUnaryOperator", "java/util/function/LongUnaryOperator", "java/util/function/DoubleUnaryOperator",
+             "java/util/function/IntBinaryOperator", "java/util/function/LongBinaryOperator", "java/util/function/DoubleBinaryOperator",
+             "java/util/function/IntConsumer", "java/util/function/LongConsumer", "java/util/function/DoubleConsumer",
+             "java/util/function/IntSupplier", "java/util/function/LongSupplier", "java/util/function/DoubleSupplier",
+             "java/util/function/IntToLongFunction", "java/util/function/IntToDoubleFunction",
+             "java/util/function/LongToIntFunction", "java/util/function/LongToDoubleFunction",
+             "java/util/function/DoubleToIntFunction", "java/util/function/DoubleToLongFunction",
+             "java/util/function/ObjIntConsumer", "java/util/function/ObjLongConsumer", "java/util/function/ObjDoubleConsumer"})
+      addBuiltin(fi, clsObject, true);
+
+    // java.util.stream + Collectors + OptionalInt/Long/Double + SummaryStatistics
+    clsBaseStream = addBuiltin("java/util/stream/BaseStream", clsObject, true);
+    clsBaseStream->interfaces.push_back(classMap["java/lang/AutoCloseable"]);
+    auto initStreamFields = [&](JClass* sc) {
+      addBuiltinField(sc, "prev", "Ljava/lang/Object;");
+      addBuiltinField(sc, "srcObj", "Ljava/lang/Object;");
+      addBuiltinField(sc, "fn1", "Ljava/lang/Object;");
+      addBuiltinField(sc, "fn2", "Ljava/lang/Object;");
+      addBuiltinField(sc, "param1", "J");
+      addBuiltinField(sc, "param2", "J");
+      addBuiltinField(sc, "opKind", "I");
+      addBuiltinField(sc, "elemKind", "I");
+    };
+    clsStream = addBuiltin("java/util/stream/Stream", clsObject);
+    clsStream->interfaces.push_back(clsBaseStream);
+    initStreamFields(clsStream);
+    clsIntStream = addBuiltin("java/util/stream/IntStream", clsObject);
+    clsIntStream->interfaces.push_back(clsBaseStream);
+    initStreamFields(clsIntStream);
+    clsLongStream = addBuiltin("java/util/stream/LongStream", clsObject);
+    clsLongStream->interfaces.push_back(clsBaseStream);
+    initStreamFields(clsLongStream);
+    clsDoubleStream = addBuiltin("java/util/stream/DoubleStream", clsObject);
+    clsDoubleStream->interfaces.push_back(clsBaseStream);
+    initStreamFields(clsDoubleStream);
+
+    clsCollector = addBuiltin("java/util/stream/Collector", clsObject);
+    addBuiltinField(clsCollector, "fn1", "Ljava/lang/Object;");
+    addBuiltinField(clsCollector, "fn2", "Ljava/lang/Object;");
+    addBuiltinField(clsCollector, "fn3", "Ljava/lang/Object;");
+    addBuiltinField(clsCollector, "downstream", "Ljava/util/stream/Collector;");
+    addBuiltinField(clsCollector, "delim", "Ljava/lang/String;");
+    addBuiltinField(clsCollector, "prefix", "Ljava/lang/String;");
+    addBuiltinField(clsCollector, "suffix", "Ljava/lang/String;");
+    addBuiltinField(clsCollector, "kind", "I");
+    clsCollectors = addBuiltin("java/util/stream/Collectors", clsObject);
+
+    clsIntSummaryStats = addBuiltin("java/util/IntSummaryStatistics", clsObject);
+    addBuiltinField(clsIntSummaryStats, "count", "J");
+    addBuiltinField(clsIntSummaryStats, "sum", "J");
+    addBuiltinField(clsIntSummaryStats, "min", "I");
+    addBuiltinField(clsIntSummaryStats, "max", "I");
+    clsLongSummaryStats = addBuiltin("java/util/LongSummaryStatistics", clsObject);
+    addBuiltinField(clsLongSummaryStats, "count", "J");
+    addBuiltinField(clsLongSummaryStats, "sum", "J");
+    addBuiltinField(clsLongSummaryStats, "min", "J");
+    addBuiltinField(clsLongSummaryStats, "max", "J");
+    clsDoubleSummaryStats = addBuiltin("java/util/DoubleSummaryStatistics", clsObject);
+    addBuiltinField(clsDoubleSummaryStats, "count", "J");
+    addBuiltinField(clsDoubleSummaryStats, "sum", "D");
+    addBuiltinField(clsDoubleSummaryStats, "min", "D");
+    addBuiltinField(clsDoubleSummaryStats, "max", "D");
+
+    clsOptionalInt = addBuiltin("java/util/OptionalInt", clsObject);
+    addBuiltinField(clsOptionalInt, "value", "I");
+    addBuiltinField(clsOptionalInt, "present", "Z");
+    clsOptionalLong = addBuiltin("java/util/OptionalLong", clsObject);
+    addBuiltinField(clsOptionalLong, "value", "J");
+    addBuiltinField(clsOptionalLong, "present", "Z");
+    clsOptionalDouble = addBuiltin("java/util/OptionalDouble", clsObject);
+    addBuiltinField(clsOptionalDouble, "value", "D");
+    addBuiltinField(clsOptionalDouble, "present", "Z");
+
+    clsMapEntry = addBuiltin("java/util/Map$Entry", clsObject);
+    addBuiltinField(clsMapEntry, "key", "Ljava/lang/Object;");
+    addBuiltinField(clsMapEntry, "val", "Ljava/lang/Object;");
+    clsUnmodSet = addBuiltin("java/util/Collections$UnmodifiableSet", clsObject);
+    clsUnmodSet->interfaces.push_back(clsSet);
+    addBuiltinField(clsUnmodSet, "set", "Ljava/util/Set;");
+    clsUnmodMap = addBuiltin("java/util/Collections$UnmodifiableMap", clsObject);
+    clsUnmodMap->interfaces.push_back(clsMap);
+    addBuiltinField(clsUnmodMap, "map", "Ljava/util/Map;");
+
+    // java.util.concurrent
+    clsAtomicInteger = addBuiltin("java/util/concurrent/atomic/AtomicInteger", clsNumber);
+    addBuiltinField(clsAtomicInteger, "value", "I");
+    clsAtomicLong = addBuiltin("java/util/concurrent/atomic/AtomicLong", clsNumber);
+    addBuiltinField(clsAtomicLong, "value", "J");
+    clsAtomicBoolean = addBuiltin("java/util/concurrent/atomic/AtomicBoolean", clsObject);
+    addBuiltinField(clsAtomicBoolean, "value", "I");
+    clsAtomicReference = addBuiltin("java/util/concurrent/atomic/AtomicReference", clsObject);
+    addBuiltinField(clsAtomicReference, "value", "Ljava/lang/Object;");
+
+    clsLock = addBuiltin("java/util/concurrent/locks/Lock", clsObject, true);
+    clsReentrantLock = addBuiltin("java/util/concurrent/locks/ReentrantLock", clsObject);
+    clsReentrantLock->interfaces.push_back(clsLock);
+    addBuiltinField(clsReentrantLock, "state", "J");
+    clsCondition = addBuiltin("java/util/concurrent/locks/Condition", clsObject);
+    addBuiltinField(clsCondition, "lockObj", "Ljava/util/concurrent/locks/ReentrantLock;");
+    addBuiltinField(clsCondition, "cv", "J");
+
+    clsCountDownLatch = addBuiltin("java/util/concurrent/CountDownLatch", clsObject);
+    addBuiltinField(clsCountDownLatch, "state", "J");
+    clsSemaphore = addBuiltin("java/util/concurrent/Semaphore", clsObject);
+    addBuiltinField(clsSemaphore, "state", "J");
+    clsTimeUnit = addBuiltin("java/util/concurrent/TimeUnit", clsEnum);
+    addBuiltinStaticField(clsTimeUnit, "NANOSECONDS", "Ljava/util/concurrent/TimeUnit;", 0);
+    addBuiltinStaticField(clsTimeUnit, "MICROSECONDS", "Ljava/util/concurrent/TimeUnit;", 0);
+    addBuiltinStaticField(clsTimeUnit, "MILLISECONDS", "Ljava/util/concurrent/TimeUnit;", 0);
+    addBuiltinStaticField(clsTimeUnit, "SECONDS", "Ljava/util/concurrent/TimeUnit;", 0);
+    addBuiltinStaticField(clsTimeUnit, "MINUTES", "Ljava/util/concurrent/TimeUnit;", 0);
+    addBuiltinStaticField(clsTimeUnit, "HOURS", "Ljava/util/concurrent/TimeUnit;", 0);
+    addBuiltinStaticField(clsTimeUnit, "DAYS", "Ljava/util/concurrent/TimeUnit;", 0);
+
+    addBuiltin("java/util/concurrent/ConcurrentMap", clsObject, true)->interfaces.push_back(clsMap);
+    clsConcurrentHashMap = addBuiltin("java/util/concurrent/ConcurrentHashMap", clsObject);
+    clsConcurrentHashMap->interfaces.push_back(classMap["java/util/concurrent/ConcurrentMap"]);
+    clsConcurrentHashMap->interfaces.push_back(clsMap);
+    addBuiltinField(clsConcurrentHashMap, "inner", "Ljava/util/HashMap;");
+    addBuiltinField(clsConcurrentHashMap, "mtx", "J");
+
+    clsBlockingQueue = addBuiltin("java/util/concurrent/BlockingQueue", clsObject, true);
+    clsBlockingQueue->interfaces.push_back(clsQueue);
+    clsArrayBlockingQueue = addBuiltin("java/util/concurrent/ArrayBlockingQueue", clsObject);
+    clsArrayBlockingQueue->interfaces.push_back(clsBlockingQueue);
+    addBuiltinField(clsArrayBlockingQueue, "data", "[Ljava/lang/Object;");
+    addBuiltinField(clsArrayBlockingQueue, "state", "J");
+    addBuiltinField(clsArrayBlockingQueue, "head", "I");
+    addBuiltinField(clsArrayBlockingQueue, "size", "I");
+    addBuiltinField(clsArrayBlockingQueue, "cap", "I");
+    clsLinkedBlockingQueue = addBuiltin("java/util/concurrent/LinkedBlockingQueue", clsObject);
+    clsLinkedBlockingQueue->interfaces.push_back(clsBlockingQueue);
+    addBuiltinField(clsLinkedBlockingQueue, "data", "[Ljava/lang/Object;");
+    addBuiltinField(clsLinkedBlockingQueue, "state", "J");
+    addBuiltinField(clsLinkedBlockingQueue, "head", "I");
+    addBuiltinField(clsLinkedBlockingQueue, "size", "I");
+    addBuiltinField(clsLinkedBlockingQueue, "cap", "I");
+
+    clsCallable = addBuiltin("java/util/concurrent/Callable", clsObject, true);
+    clsFuture = addBuiltin("java/util/concurrent/Future", clsObject, true);
+    addBuiltin("java/util/concurrent/CompletionStage", clsObject, true);
+    clsExecutor = addBuiltin("java/util/concurrent/Executor", clsObject, true);
+    clsExecutorService = addBuiltin("java/util/concurrent/ExecutorService", clsObject, true);
+    clsExecutorService->interfaces.push_back(clsExecutor);
+    clsExecutors = addBuiltin("java/util/concurrent/Executors", clsObject);
+    clsThreadPoolExec = addBuiltin("java/util/concurrent/ThreadPoolExecutor", clsObject);
+    clsThreadPoolExec->interfaces.push_back(clsExecutorService);
+    addBuiltinField(clsThreadPoolExec, "state", "J");
+    clsCompletableFuture = addBuiltin("java/util/concurrent/CompletableFuture", clsObject);
+    clsCompletableFuture->interfaces.push_back(clsFuture);
+    clsCompletableFuture->interfaces.push_back(classMap["java/util/concurrent/CompletionStage"]);
+    addBuiltinField(clsCompletableFuture, "result", "Ljava/lang/Object;");
+    addBuiltinField(clsCompletableFuture, "exception", "Ljava/lang/Throwable;");
+    addBuiltinField(clsCompletableFuture, "state", "J");
+
+    // java.nio.charset, java.nio.file, java.nio.ByteBuffer
+    clsCharset = addBuiltin("java/nio/charset/Charset", clsObject);
+    addBuiltinField(clsCharset, "name", "Ljava/lang/String;");
+    clsStandardCharsets = addBuiltin("java/nio/charset/StandardCharsets", clsObject);
+    addBuiltinStaticField(clsStandardCharsets, "UTF_8", "Ljava/nio/charset/Charset;", 0);
+    addBuiltinStaticField(clsStandardCharsets, "US_ASCII", "Ljava/nio/charset/Charset;", 0);
+    addBuiltinStaticField(clsStandardCharsets, "ISO_8859_1", "Ljava/nio/charset/Charset;", 0);
+
+    clsPath = addBuiltin("java/nio/file/Path", clsObject);
+    addBuiltinField(clsPath, "path", "Ljava/lang/String;");
+    clsPaths = addBuiltin("java/nio/file/Paths", clsObject);
+    clsFiles = addBuiltin("java/nio/file/Files", clsObject);
+    addBuiltin("java/nio/file/OpenOption", clsObject, true);
+    addBuiltin("java/nio/file/LinkOption", clsObject, true);
+    addBuiltin("java/nio/file/CopyOption", clsObject, true);
+    addBuiltin("java/nio/file/StandardCopyOption", clsEnum);
+    addBuiltin("java/nio/file/StandardOpenOption", clsEnum);
+    addBuiltin("java/nio/file/attribute/FileAttribute", clsObject, true);
+
+    clsByteOrder = addBuiltin("java/nio/ByteOrder", clsObject);
+    addBuiltinField(clsByteOrder, "name", "Ljava/lang/String;");
+    addBuiltinField(clsByteOrder, "bigEndian", "Z");
+    addBuiltinStaticField(clsByteOrder, "BIG_ENDIAN", "Ljava/nio/ByteOrder;", 0);
+    addBuiltinStaticField(clsByteOrder, "LITTLE_ENDIAN", "Ljava/nio/ByteOrder;", 0);
+    clsByteBuffer = addBuiltin("java/nio/ByteBuffer", clsObject);
+    addBuiltinField(clsByteBuffer, "hb", "[B");
+    addBuiltinField(clsByteBuffer, "pos", "I");
+    addBuiltinField(clsByteBuffer, "lim", "I");
+    addBuiltinField(clsByteBuffer, "cap", "I");
+    addBuiltinField(clsByteBuffer, "mark", "I");
+    addBuiltinField(clsByteBuffer, "bigEndian", "Z");
+
+    // java.time
+    addBuiltin("java/time/temporal/TemporalAccessor", clsObject, true);
+    addBuiltin("java/time/temporal/Temporal", clsObject, true)->interfaces.push_back(classMap["java/time/temporal/TemporalAccessor"]);
+    addBuiltin("java/time/temporal/TemporalAmount", clsObject, true);
+    clsInstant = addBuiltin("java/time/Instant", clsObject);
+    clsInstant->interfaces.push_back(classMap["java/time/temporal/Temporal"]);
+    addBuiltinField(clsInstant, "seconds", "J");
+    addBuiltinField(clsInstant, "nanos", "I");
+    addBuiltinStaticField(clsInstant, "EPOCH", "Ljava/time/Instant;", 0);
+
+    clsDuration = addBuiltin("java/time/Duration", clsObject);
+    clsDuration->interfaces.push_back(classMap["java/time/temporal/TemporalAmount"]);
+    addBuiltinField(clsDuration, "seconds", "J");
+    addBuiltinField(clsDuration, "nanos", "I");
+    addBuiltinStaticField(clsDuration, "ZERO", "Ljava/time/Duration;", 0);
+
+    clsDayOfWeek = addBuiltin("java/time/DayOfWeek", clsEnum);
+    for (const char* dw : {"MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"})
+      addBuiltinStaticField(clsDayOfWeek, dw, "Ljava/time/DayOfWeek;", 0);
+
+    clsLocalDate = addBuiltin("java/time/LocalDate", clsObject);
+    clsLocalDate->interfaces.push_back(classMap["java/time/temporal/Temporal"]);
+    addBuiltinField(clsLocalDate, "year", "I");
+    addBuiltinField(clsLocalDate, "month", "I");
+    addBuiltinField(clsLocalDate, "day", "I");
+
+    clsLocalTime = addBuiltin("java/time/LocalTime", clsObject);
+    clsLocalTime->interfaces.push_back(classMap["java/time/temporal/Temporal"]);
+    addBuiltinField(clsLocalTime, "hour", "I");
+    addBuiltinField(clsLocalTime, "minute", "I");
+    addBuiltinField(clsLocalTime, "second", "I");
+    addBuiltinField(clsLocalTime, "nano", "I");
+
+    clsLocalDateTime = addBuiltin("java/time/LocalDateTime", clsObject);
+    clsLocalDateTime->interfaces.push_back(classMap["java/time/temporal/Temporal"]);
+    addBuiltinField(clsLocalDateTime, "year", "I");
+    addBuiltinField(clsLocalDateTime, "month", "I");
+    addBuiltinField(clsLocalDateTime, "day", "I");
+    addBuiltinField(clsLocalDateTime, "hour", "I");
+    addBuiltinField(clsLocalDateTime, "minute", "I");
+    addBuiltinField(clsLocalDateTime, "second", "I");
+    addBuiltinField(clsLocalDateTime, "nano", "I");
+
+    clsPeriod = addBuiltin("java/time/Period", clsObject);
+    clsPeriod->interfaces.push_back(classMap["java/time/temporal/TemporalAmount"]);
+    addBuiltinField(clsPeriod, "years", "I");
+    addBuiltinField(clsPeriod, "months", "I");
+    addBuiltinField(clsPeriod, "days", "I");
+    addBuiltinStaticField(clsPeriod, "ZERO", "Ljava/time/Period;", 0);
+
+    clsDateTimeFormatter = addBuiltin("java/time/format/DateTimeFormatter", clsObject);
+    addBuiltinField(clsDateTimeFormatter, "pattern", "Ljava/lang/String;");
+    addBuiltinField(clsDateTimeFormatter, "kind", "I");
+    addBuiltinStaticField(clsDateTimeFormatter, "ISO_LOCAL_DATE", "Ljava/time/format/DateTimeFormatter;", 0);
+    addBuiltinStaticField(clsDateTimeFormatter, "ISO_LOCAL_TIME", "Ljava/time/format/DateTimeFormatter;", 0);
+    addBuiltinStaticField(clsDateTimeFormatter, "ISO_LOCAL_DATE_TIME", "Ljava/time/format/DateTimeFormatter;", 0);
+
+    // BigDecimal + RoundingMode
+    clsRoundingMode = addBuiltin("java/math/RoundingMode", clsEnum);
+    for (const char* rm : {"UP", "DOWN", "CEILING", "FLOOR", "HALF_UP", "HALF_DOWN", "HALF_EVEN", "UNNECESSARY"})
+      addBuiltinStaticField(clsRoundingMode, rm, "Ljava/math/RoundingMode;", 0);
+    clsBigDecimal = addBuiltin("java/math/BigDecimal", clsNumber);
+    addBuiltinField(clsBigDecimal, "intVal", "Ljava/math/BigInteger;");
+    addBuiltinField(clsBigDecimal, "scale", "I");
+    addBuiltinStaticField(clsBigDecimal, "ZERO", "Ljava/math/BigDecimal;", 0);
+    addBuiltinStaticField(clsBigDecimal, "ONE", "Ljava/math/BigDecimal;", 0);
+    addBuiltinStaticField(clsBigDecimal, "TEN", "Ljava/math/BigDecimal;", 0);
+
+    // LinkedHashMap, LinkedHashSet, TreeSet, BitSet, Base64, Scanner
+    clsLinkedHashMapNode = addBuiltin("java/util/LinkedHashMap$Entry", clsObject);
+    addBuiltinField(clsLinkedHashMapNode, "key", "Ljava/lang/Object;");
+    addBuiltinField(clsLinkedHashMapNode, "val", "Ljava/lang/Object;");
+    addBuiltinField(clsLinkedHashMapNode, "prev", "Ljava/util/LinkedHashMap$Entry;");
+    addBuiltinField(clsLinkedHashMapNode, "next", "Ljava/util/LinkedHashMap$Entry;");
+    clsLinkedHashMap = addBuiltin("java/util/LinkedHashMap", clsObject);
+    clsLinkedHashMap->interfaces.push_back(clsMap);
+    addBuiltinField(clsLinkedHashMap, "map", "Ljava/util/HashMap;");
+    addBuiltinField(clsLinkedHashMap, "head", "Ljava/util/LinkedHashMap$Entry;");
+    addBuiltinField(clsLinkedHashMap, "tail", "Ljava/util/LinkedHashMap$Entry;");
+
+    clsLinkedHashSet = addBuiltin("java/util/LinkedHashSet", clsObject);
+    clsLinkedHashSet->interfaces.push_back(clsSet);
+    addBuiltinField(clsLinkedHashSet, "map", "Ljava/util/LinkedHashMap;");
+
+    clsTreeSet = addBuiltin("java/util/TreeSet", clsObject);
+    clsTreeSet->interfaces.push_back(clsSet);
+    addBuiltinField(clsTreeSet, "map", "Ljava/util/TreeMap;");
+
+    clsBitSet = addBuiltin("java/util/BitSet", clsObject);
+    addBuiltinField(clsBitSet, "words", "[J");
+
+    clsBase64 = addBuiltin("java/util/Base64", clsObject);
+    clsBase64Encoder = addBuiltin("java/util/Base64$Encoder", clsObject);
+    addBuiltinField(clsBase64Encoder, "isUrl", "Z");
+    addBuiltinField(clsBase64Encoder, "doPad", "Z");
+    clsBase64Decoder = addBuiltin("java/util/Base64$Decoder", clsObject);
+    addBuiltinField(clsBase64Decoder, "isUrl", "Z");
+
+    clsScanner = addBuiltin("java/util/Scanner", clsObject);
+    clsScanner->interfaces.push_back(clsIterator);
+    clsScanner->interfaces.push_back(classMap["java/lang/AutoCloseable"]);
+    addBuiltinField(clsScanner, "src", "Ljava/lang/String;");
+    addBuiltinField(clsScanner, "delim", "Ljava/lang/String;");
+    addBuiltinField(clsScanner, "pos", "I");
+
+    // java.util.zip
+    addBuiltin("java/util/zip/Checksum", clsObject, true);
+    clsCRC32 = addBuiltin("java/util/zip/CRC32", clsObject);
+    clsCRC32->interfaces.push_back(classMap["java/util/zip/Checksum"]);
+    addBuiltinField(clsCRC32, "crc", "I");
+    clsAdler32 = addBuiltin("java/util/zip/Adler32", clsObject);
+    clsAdler32->interfaces.push_back(classMap["java/util/zip/Checksum"]);
+    addBuiltinField(clsAdler32, "adler", "I");
+    clsGZIPInputStream = addBuiltin("java/util/zip/GZIPInputStream", clsInputStream);
+    addBuiltinField(clsGZIPInputStream, "buf", "[B");
+    addBuiltinField(clsGZIPInputStream, "in", "Ljava/io/InputStream;");
+    addBuiltinField(clsGZIPInputStream, "pos", "I");
+    addBuiltinField(clsGZIPInputStream, "count", "I");
+    clsGZIPOutputStream = addBuiltin("java/util/zip/GZIPOutputStream", clsOutputStream);
+    addBuiltinField(clsGZIPOutputStream, "buf", "[B");
+    addBuiltinField(clsGZIPOutputStream, "out", "Ljava/io/OutputStream;");
+    addBuiltinField(clsGZIPOutputStream, "count", "I");
+    addBuiltinField(clsGZIPOutputStream, "finished", "Z");
+
+    // Records & Annotations
+    clsRecord = addBuiltin("java/lang/Record", clsObject);
+    clsAnnotation = addBuiltin("java/lang/annotation/Annotation", clsObject, true);
+    clsAnnoProxy = addBuiltin("java/lang/annotation/$Proxy", clsObject);
+    clsAnnoProxy->interfaces.push_back(clsAnnotation);
+    addBuiltinField(clsAnnoProxy, "typeCls", "J");
+    addBuiltinField(clsAnnoProxy, "annoPtr", "J");
+
     for (uint8_t a = 4; a <= 11; a++)
       primArrCls[a] = resolveArrayClass(atypeArrayName(a));
   }
@@ -1756,6 +2309,8 @@ struct JvmRuntime {
       JClass* ic = resolveClass(iname);
       if (!ic)
         ic = addBuiltin(iname, clsObject, true);
+      else
+        finalizeLayout(ic);
       c->interfaces.push_back(ic);
       ic->subclasses.push_back(c);
     }
@@ -1807,7 +2362,9 @@ struct JvmRuntime {
     auto addVtableMethod = [&](JMethod& m, JClass* owner, bool overrideExisting) {
       for (uint32_t i = 0; i < c->vtable.size(); i++) {
         if (c->vtable[i].name == m.name && c->vtable[i].desc == m.desc) {
-          if (overrideExisting) {
+          bool moreSpecific = !overrideExisting && c->vtable[i].owner && c->vtable[i].owner->isInterface &&
+                              owner && owner != c->vtable[i].owner && isAssignableFrom(c->vtable[i].owner, owner);
+          if (overrideExisting || moreSpecific) {
             c->vtable[i].method = &m;
             c->vtable[i].owner = owner;
             c->vtableMethods[i] = m.isAbstract ? nullptr : &m;
@@ -2108,6 +2665,100 @@ struct JvmRuntime {
     return ptr;
   }
 
+  JRecordBsmInfo* getOrCreateRecordBsmInfo(JClass& cls, uint16_t cpIdx) {
+    uint64_t key = ((uint64_t)(uintptr_t)&cls << 16) ^ (uint64_t)cpIdx;
+    if (auto it = recordBsmMap.find(key); it != recordBsmMap.end())
+      return it->second;
+    if (cpIdx >= cls.cp.size() || cls.cp[cpIdx].tag != CP_InvokeDynamic)
+      return nullptr;
+    const CpEntry& indy = cls.cp[cpIdx];
+    if (indy.u1 >= cls.bootstrapMethods.size())
+      return nullptr;
+    const BootstrapMethod& bm = cls.bootstrapMethods[indy.u1];
+    if (bm.args.size() < 2)
+      return nullptr;
+    auto info = std::make_unique<JRecordBsmInfo>();
+    std::string indyDesc;
+    cls.nameAndType((uint16_t)indy.u2, info->opName, indyDesc);
+    if (bm.args[0] < cls.cp.size() && cls.cp[bm.args[0]].tag == CP_Class)
+      info->recordCls = resolveClass(cls.className(bm.args[0]));
+    if (!info->recordCls)
+      info->recordCls = &cls;
+    std::string namesStr;
+    if (bm.args[1] < cls.cp.size() && cls.cp[bm.args[1]].tag == CP_String)
+      namesStr = cls.utf8((uint16_t)cls.cp[bm.args[1]].u1);
+    if (!namesStr.empty()) {
+      size_t pos = 0;
+      while (pos <= namesStr.size()) {
+        size_t semi = namesStr.find(';', pos);
+        info->names.push_back(semi == std::string::npos ? namesStr.substr(pos) : namesStr.substr(pos, semi - pos));
+        if (semi == std::string::npos)
+          break;
+        pos = semi + 1;
+      }
+    }
+    for (size_t i = 2; i < bm.args.size(); i++) {
+      JRecordGetter g;
+      if (bm.args[i] < cls.cp.size() && cls.cp[bm.args[i]].tag == CP_MethodHandle) {
+        g.kind = (uint8_t)cls.cp[bm.args[i]].u1;
+        std::string mc, mn, md;
+        cls.memberRef((uint16_t)cls.cp[bm.args[i]].u2, mc, mn, md);
+        JClass* targetC = resolveClass(mc);
+        if (!targetC)
+          targetC = info->recordCls;
+        if (g.kind == 1) {
+          g.field = findField(targetC, mn);
+          g.rawTy = !md.empty() ? md[0] : 'L';
+        } else {
+          g.method = findMethod(targetC, mn, md);
+          size_t rp = md.find(')');
+          g.rawTy = (rp != std::string::npos && rp + 1 < md.size()) ? md[rp + 1] : 'L';
+        }
+      }
+      info->getters.push_back(g);
+    }
+    JRecordBsmInfo* ptr = info.get();
+    recordBsms.push_back(std::move(info));
+    recordBsmMap[key] = ptr;
+    return ptr;
+  }
+
+  JSwitchBsmInfo* getOrCreateSwitchBsmInfo(JClass& cls, uint16_t cpIdx, bool isEnum) {
+    uint64_t key = ((uint64_t)(uintptr_t)&cls << 16) ^ (uint64_t)cpIdx;
+    if (auto it = switchBsmMap.find(key); it != switchBsmMap.end())
+      return it->second;
+    if (cpIdx >= cls.cp.size() || cls.cp[cpIdx].tag != CP_InvokeDynamic)
+      return nullptr;
+    const CpEntry& indy = cls.cp[cpIdx];
+    if (indy.u1 >= cls.bootstrapMethods.size())
+      return nullptr;
+    const BootstrapMethod& bm = cls.bootstrapMethods[indy.u1];
+    auto info = std::make_unique<JSwitchBsmInfo>();
+    info->isEnumSwitch = isEnum;
+    for (uint16_t aidx : bm.args) {
+      if (aidx >= cls.cp.size())
+        continue;
+      const CpEntry& ce = cls.cp[aidx];
+      JSwitchLabel lbl;
+      if (ce.tag == CP_Class) {
+        lbl.kind = 0;
+        lbl.cls = resolveClass(cls.utf8((uint16_t)ce.u1));
+      } else if (ce.tag == CP_String) {
+        lbl.kind = 1;
+        lbl.str = cls.utf8((uint16_t)ce.u1);
+      } else if (ce.tag == CP_Integer) {
+        lbl.kind = 2;
+        lbl.iVal = (int32_t)ce.i64;
+      } else
+        continue;
+      info->labels.push_back(std::move(lbl));
+    }
+    JSwitchBsmInfo* ptr = info.get();
+    switchBsms.push_back(std::move(info));
+    switchBsmMap[key] = ptr;
+    return ptr;
+  }
+
   // Class Hierarchy Analysis: gather all concrete loaded subclasses of `target`
   // and the concrete JMethod* (or lambda target) each dispatches to for (name, desc).
   struct ChaTarget {
@@ -2236,6 +2887,10 @@ __attribute__((noinline)) void GcHeap::collect() {
     } else if (k == HK_STRBUF) {
       JStrBufBody* sb = (JStrBufBody*)(h + 1);
       markExact(sb->buf, wl);
+    } else if (k == HK_STRING_BOX) {
+      JHeader* inner = nullptr;
+      memcpy(&inner, h + 1, sizeof(inner));
+      markExact(inner, wl);
     } else if (k == HK_LAMBDA) {
       JLambdaBody* lb = (JLambdaBody*)(h + 1);
       if (lb->info) {
@@ -2255,6 +2910,15 @@ __attribute__((noinline)) void GcHeap::collect() {
     else
       deleteRxProg(rxProgs[i].second);
   rxProgs.resize(rxW);
+
+  // Sweep registered native handles whose owning Java object was not marked.
+  size_t nhW = 0;
+  for (size_t i = 0; i < nativeHandles.size(); i++)
+    if (isMarked(nativeHandles[i].owner))
+      nativeHandles[nhW++] = nativeHandles[i];
+    else if (nativeHandles[i].dtor && nativeHandles[i].ptr)
+      nativeHandles[i].dtor(nativeHandles[i].ptr);
+  nativeHandles.resize(nhW);
 
   // 4. Sweep small slabs and rebuild size-class free lists & fast bumps.
   size_t liveBytes = 0;
@@ -2681,6 +3345,32 @@ static JHeader* jvmThrowableGetStackTrace(void* exc) {
   return arr;
 }
 
+static JHeader* jvmThrowableGetSuppressed(void* exc) {
+  if (!exc)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JHeader* arr = nullptr;
+  memcpy(&arr, (uint8_t*)exc + gRt->clsThrowable->fields[3].offset, sizeof(arr));
+  if (!arr)
+    arr = (JHeader*)jvmNewRefArray(gRt->resolveArrayClass("[Ljava/lang/Throwable;"), 0);
+  return arr;
+}
+
+static void jvmThrowableAddSuppressed(void* exc, void* sup) {
+  if (!exc || !sup)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  if (exc == sup)
+    jvmThrowNew("java/lang/IllegalArgumentException", "Self-suppression not permitted");
+  JHeader* old = nullptr;
+  memcpy(&old, (uint8_t*)exc + gRt->clsThrowable->fields[3].offset, sizeof(old));
+  int32_t oldLen = old ? old->len : 0;
+  JHeader* arr = (JHeader*)jvmNewRefArray(gRt->resolveArrayClass("[Ljava/lang/Throwable;"), oldLen + 1);
+  JHeader** dst = (JHeader**)(arr + 1);
+  if (oldLen > 0)
+    memcpy(dst, old + 1, (size_t)oldLen * sizeof(JHeader*));
+  dst[oldLen] = (JHeader*)sup;
+  memcpy((uint8_t*)exc + gRt->clsThrowable->fields[3].offset, &arr, sizeof(arr));
+}
+
 static void jvmThrowablePrintStackTrace(void* exc, FILE* fp = stderr) {
   if (!exc)
     return;
@@ -2689,7 +3379,7 @@ static void jvmThrowablePrintStackTrace(void* exc, FILE* fp = stderr) {
   JHeader* msg = nullptr;
   if (gRt && gRt->clsThrowable && h->cls && gRt->isAssignableFrom(gRt->clsThrowable, h->cls))
     memcpy(&msg, (uint8_t*)h + gRt->clsThrowable->fields[0].offset, sizeof(msg));
-  if (msg && heapKind(msg) == HK_STRING && msg->len > 0)
+  if (msg && isJString(msg) && msg->len > 0)
     fprintf(fp, "%s: %s\n", cname.c_str(), jstrData(msg));
   else
     fprintf(fp, "%s\n", cname.c_str());
@@ -2700,6 +3390,16 @@ static void jvmThrowablePrintStackTrace(void* exc, FILE* fp = stderr) {
     JHeader** el = (JHeader**)(st + 1);
     for (int32_t i = 0; i < st->len; i++)
       fprintf(fp, "\tat %s\n", formatStackTraceElem(el[i]).c_str());
+  }
+  JHeader* sup = nullptr;
+  if (gRt && gRt->clsThrowable && h->cls && gRt->isAssignableFrom(gRt->clsThrowable, h->cls))
+    memcpy(&sup, (uint8_t*)h + gRt->clsThrowable->fields[3].offset, sizeof(sup));
+  if (sup && heapKind(sup) == HK_REF_ARRAY) {
+    JHeader** el = (JHeader**)(sup + 1);
+    for (int32_t i = 0; i < sup->len; i++) {
+      fprintf(fp, "\tSuppressed: ");
+      jvmThrowablePrintStackTrace(el[i], fp);
+    }
   }
 }
 
@@ -2834,10 +3534,23 @@ static std::string javaFloatToString(float v) {
   return s;
 }
 
+static std::string jvmAnnoProxyToString(void* obj);
+static JClass* descriptorToClass(JvmRuntime& rt, const std::string& desc, size_t& pos);
 static std::string objectToStdString(void* obj);
 static std::string jvmBigIntToStdString(void* bi, int32_t radix = 10);
 static int32_t jvmBigIntCompareTo(void* a, void* b);
 static int32_t jvmBigIntHashCode(void* bi);
+static std::string jvmBigDecToString(void* p);
+static int32_t jvmBigDecCompareTo(void* a, void* b);
+static std::string bsToStdString(void* p);
+static bool bsEquals(void* a, void* b);
+static std::string pathObjStr(void* p);
+static std::string instantToStdString(void* obj);
+static std::string durationToStdString(void* obj);
+static std::string periodToStdString(void* obj);
+static std::string fmtIsoDate(int32_t y, int32_t m, int32_t d);
+static std::string fmtIsoTime(int32_t hh, int32_t mm, int32_t ss, int32_t ns, bool forceSec);
+static int64_t daysFromCivil(int64_t y, int32_t m, int32_t d);
 
 static JHeader* jvmObjectToString(void* obj) {
   std::string s = objectToStdString(obj);
@@ -2848,7 +3561,7 @@ static std::string objectToStdString(void* obj) {
   if (!obj)
     return "null";
   JHeader* h = (JHeader*)obj;
-  if (heapKind(h) == HK_STRING)
+  if (isJString(h))
     return std::string(jstrData(h), (size_t)h->len);
   if (heapKind(h) == HK_STRBUF) {
     JStrBufBody* sb = (JStrBufBody*)(h + 1);
@@ -2879,10 +3592,70 @@ static std::string objectToStdString(void* obj) {
       return formatStackTraceElem(h);
     if (h->cls == gRt->clsBigInteger)
       return jvmBigIntToStdString(h, 10);
+    if (h->cls == gRt->clsBigDecimal)
+      return jvmBigDecToString(h);
+    if (h->cls == gRt->clsBitSet)
+      return bsToStdString(h);
+    if (h->cls == gRt->clsPath)
+      return pathObjStr(h);
+    if (h->cls == gRt->clsInstant)
+      return instantToStdString(h);
+    if (h->cls == gRt->clsDuration)
+      return durationToStdString(h);
+    if (h->cls == gRt->clsPeriod)
+      return periodToStdString(h);
+    if (h->cls == gRt->clsLocalDate) {
+      int32_t* f = (int32_t*)(h + 1);
+      return fmtIsoDate(f[0], f[1], f[2]);
+    }
+    if (h->cls == gRt->clsLocalTime) {
+      int32_t* f = (int32_t*)(h + 1);
+      return fmtIsoTime(f[0], f[1], f[2], f[3], false);
+    }
+    if (h->cls == gRt->clsLocalDateTime) {
+      int32_t* f = (int32_t*)(h + 1);
+      return fmtIsoDate(f[0], f[1], f[2]) + "T" + fmtIsoTime(f[3], f[4], f[5], f[6], false);
+    }
+    if (h->cls == gRt->clsAtomicInteger)
+      return std::to_string(__atomic_load_n((int32_t*)(h + 1), __ATOMIC_SEQ_CST));
+    if (h->cls == gRt->clsAtomicLong)
+      return std::to_string((long long)__atomic_load_n((int64_t*)(h + 1), __ATOMIC_SEQ_CST));
+    if (h->cls == gRt->clsAtomicBoolean)
+      return __atomic_load_n((int32_t*)(h + 1), __ATOMIC_SEQ_CST) ? "true" : "false";
+    if (h->cls == gRt->clsAtomicReference)
+      return objectToStdString(__atomic_load_n((void**)(h + 1), __ATOMIC_SEQ_CST));
+    if (h->cls == gRt->clsByteOrder || h->cls == gRt->clsCharset) {
+      JHeader* nm = nullptr;
+      memcpy(&nm, h + 1, sizeof(nm));
+      return nm && isJString(nm) ? std::string(jstrData(nm), (size_t)nm->len) : "";
+    }
+    if (h->cls == gRt->clsMapEntry) {
+      void *k = nullptr, *v = nullptr;
+      memcpy(&k, h + 1, sizeof(k));
+      memcpy(&v, (uint8_t*)(h + 1) + 8, sizeof(v));
+      return objectToStdString(k) + "=" + objectToStdString(v);
+    }
+    if (h->cls == gRt->clsOptionalInt) {
+      uint8_t pres = *((uint8_t*)(h + 1) + 4);
+      int32_t v = *(int32_t*)(h + 1);
+      return pres ? ("OptionalInt[" + std::to_string(v) + "]") : "OptionalInt.empty";
+    }
+    if (h->cls == gRt->clsOptionalLong) {
+      uint8_t pres = *((uint8_t*)(h + 1) + 8);
+      int64_t v = *(int64_t*)(h + 1);
+      return pres ? ("OptionalLong[" + std::to_string((long long)v) + "]") : "OptionalLong.empty";
+    }
+    if (h->cls == gRt->clsOptionalDouble) {
+      uint8_t pres = *((uint8_t*)(h + 1) + 8);
+      double v = *(double*)(h + 1);
+      return pres ? ("OptionalDouble[" + javaDoubleToString(v) + "]") : "OptionalDouble.empty";
+    }
+    if (h->cls == gRt->clsAnnoProxy)
+      return jvmAnnoProxyToString(h);
     if (h->cls == gRt->clsFile) {
       JHeader* p = nullptr;
       memcpy(&p, h + 1, sizeof(p));
-      return p && heapKind(p) == HK_STRING ? std::string(jstrData(p), (size_t)p->len) : "";
+      return p && isJString(p) ? std::string(jstrData(p), (size_t)p->len) : "";
     }
     if (h->cls == gRt->clsOptional) {
       JHeader* v = nullptr;
@@ -2936,8 +3709,8 @@ static int32_t jvmObjectEquals(void* a, void* b) {
   if (!b)
     return 0;
   JHeader *ha = (JHeader*)a, *hb = (JHeader*)b;
-  if (heapKind(ha) == HK_STRING && heapKind(hb) == HK_STRING)
-    return ha->len == hb->len && memcmp(ha + 1, hb + 1, (size_t)ha->len) == 0 ? 1 : 0;
+  if (isJString(ha) && isJString(hb))
+    return ha->len == hb->len && memcmp(jstrData(ha), jstrData(hb), (size_t)ha->len) == 0 ? 1 : 0;
   if (gRt && ha->cls && ha->cls == hb->cls) {
     if (ha->cls == gRt->clsInteger)
       return jvmUnboxInt(a) == jvmUnboxInt(b) ? 1 : 0;
@@ -2957,6 +3730,44 @@ static int32_t jvmObjectEquals(void* a, void* b) {
       return jvmUnboxShort(a) == jvmUnboxShort(b) ? 1 : 0;
     if (ha->cls == gRt->clsBigInteger)
       return jvmBigIntCompareTo(a, b) == 0 ? 1 : 0;
+    if (ha->cls == gRt->clsBigDecimal) {
+      int32_t sa = *(int32_t*)((uint8_t*)(ha + 1) + 8), sb = *(int32_t*)((uint8_t*)(hb + 1) + 8);
+      return sa == sb && jvmBigDecCompareTo(a, b) == 0 ? 1 : 0;
+    }
+    if (ha->cls == gRt->clsBitSet)
+      return bsEquals(a, b) ? 1 : 0;
+    if (ha->cls == gRt->clsPath)
+      return pathObjStr(a) == pathObjStr(b) ? 1 : 0;
+    if (ha->cls == gRt->clsInstant || ha->cls == gRt->clsDuration)
+      return memcmp(ha + 1, hb + 1, 12) == 0 ? 1 : 0;
+    if (ha->cls == gRt->clsLocalDate || ha->cls == gRt->clsPeriod)
+      return memcmp(ha + 1, hb + 1, 12) == 0 ? 1 : 0;
+    if (ha->cls == gRt->clsLocalTime)
+      return memcmp(ha + 1, hb + 1, 16) == 0 ? 1 : 0;
+    if (ha->cls == gRt->clsLocalDateTime)
+      return memcmp(ha + 1, hb + 1, 28) == 0 ? 1 : 0;
+    if (ha->cls == gRt->clsMapEntry) {
+      void *ka = nullptr, *va = nullptr, *kb = nullptr, *vb = nullptr;
+      memcpy(&ka, ha + 1, 8);
+      memcpy(&va, (uint8_t*)(ha + 1) + 8, 8);
+      memcpy(&kb, hb + 1, 8);
+      memcpy(&vb, (uint8_t*)(hb + 1) + 8, 8);
+      bool keq = ka == kb || (ka && kb && jvmObjectEquals(ka, kb));
+      bool veq = va == vb || (va && vb && jvmObjectEquals(va, vb));
+      return keq && veq ? 1 : 0;
+    }
+    if (ha->cls == gRt->clsOptionalInt) {
+      uint8_t pa = *((uint8_t*)(ha + 1) + 4), pb = *((uint8_t*)(hb + 1) + 4);
+      return pa == pb && (!pa || *(int32_t*)(ha + 1) == *(int32_t*)(hb + 1)) ? 1 : 0;
+    }
+    if (ha->cls == gRt->clsOptionalLong) {
+      uint8_t pa = *((uint8_t*)(ha + 1) + 8), pb = *((uint8_t*)(hb + 1) + 8);
+      return pa == pb && (!pa || *(int64_t*)(ha + 1) == *(int64_t*)(hb + 1)) ? 1 : 0;
+    }
+    if (ha->cls == gRt->clsOptionalDouble) {
+      uint8_t pa = *((uint8_t*)(ha + 1) + 8), pb = *((uint8_t*)(hb + 1) + 8);
+      return pa == pb && (!pa || *(double*)(ha + 1) == *(double*)(hb + 1)) ? 1 : 0;
+    }
     if (ha->cls == gRt->clsOptional) {
       void *va = nullptr, *vb = nullptr;
       memcpy(&va, ha + 1, sizeof(va));
@@ -2979,9 +3790,9 @@ static int32_t jvmObjectHashCode(void* a) {
   if (!a)
     jvmThrowNew("java/lang/NullPointerException", "");
   JHeader* ha = (JHeader*)a;
-  if (heapKind(ha) == HK_STRING) {
+  if (isJString(ha)) {
     uint32_t h = 0;
-    const uint8_t* p = (const uint8_t*)(ha + 1);
+    const uint8_t* p = (const uint8_t*)jstrData(ha);
     for (int32_t i = 0; i < ha->len; i++)
       h = h * 31u + p[i];
     return (int32_t)h;
@@ -3015,6 +3826,34 @@ static int32_t jvmObjectHashCode(void* a) {
       return jvmUnboxShort(a);
     if (ha->cls == gRt->clsBigInteger)
       return jvmBigIntHashCode(a);
+    if (ha->cls == gRt->clsBigDecimal) {
+      JHeader* iv = nullptr;
+      memcpy(&iv, ha + 1, 8);
+      int32_t sc = *(int32_t*)((uint8_t*)(ha + 1) + 8);
+      return (iv ? jvmBigIntHashCode(iv) : 0) * 31 + sc;
+    }
+    if (ha->cls == gRt->clsPath) {
+      std::string s = pathObjStr(a);
+      uint32_t h = 0;
+      for (char ch : s)
+        h = h * 31u + (uint8_t)ch;
+      return (int32_t)h;
+    }
+    if (ha->cls == gRt->clsInstant || ha->cls == gRt->clsDuration) {
+      int64_t sec = *(int64_t*)(ha + 1);
+      int32_t ns = *(int32_t*)((uint8_t*)(ha + 1) + 8);
+      return (int32_t)(sec ^ (sec >> 32)) + 51 * ns;
+    }
+    if (ha->cls == gRt->clsLocalDate) {
+      int32_t* f = (int32_t*)(ha + 1);
+      return (f[0] & ~0x7ff) ^ ((f[0] << 11) + (f[1] << 6) + f[2]);
+    }
+    if (ha->cls == gRt->clsMapEntry) {
+      void *k = nullptr, *v = nullptr;
+      memcpy(&k, ha + 1, 8);
+      memcpy(&v, (uint8_t*)(ha + 1) + 8, 8);
+      return (k ? jvmObjectHashCode(k) : 0) ^ (v ? jvmObjectHashCode(v) : 0);
+    }
     if (ha->cls == gRt->clsOptional) {
       void* v = nullptr;
       memcpy(&v, ha + 1, sizeof(v));
@@ -3132,7 +3971,7 @@ static int32_t jvmStrCharAt(void* s, int32_t idx) {
   JHeader* h = (JHeader*)s;
   if ((uint32_t)idx >= (uint32_t)h->len)
     jvmThrowNew("java/lang/StringIndexOutOfBoundsException", std::to_string(idx));
-  return ((const uint8_t*)(h + 1))[idx];
+  return ((const uint8_t*)jstrData(h))[idx];
 }
 static void* jvmStrConcat(void* a, void* b) {
   if (!a || !b)
@@ -3144,9 +3983,9 @@ static void* jvmStrConcat(void* a, void* b) {
   r->cls = gRt->clsString;
   char* dst = (char*)(r + 1);
   if (la)
-    memcpy(dst, ha + 1, la);
+    memcpy(dst, jstrData(ha), la);
   if (lb)
-    memcpy(dst + la, hb + 1, lb);
+    memcpy(dst + la, jstrData(hb), lb);
   dst[la + lb] = '\0';
   return r;
 }
@@ -3156,7 +3995,7 @@ static void* jvmStrSub1(void* s, int32_t begin) {
   JHeader* h = (JHeader*)s;
   if (begin < 0 || begin > h->len)
     jvmThrowNew("java/lang/StringIndexOutOfBoundsException", std::to_string(begin));
-  return jvmNewString((const char*)(h + 1) + begin, (size_t)(h->len - begin));
+  return jvmNewString(jstrData(h) + begin, (size_t)(h->len - begin));
 }
 static void* jvmStrSub2(void* s, int32_t begin, int32_t end) {
   if (!s)
@@ -3164,7 +4003,7 @@ static void* jvmStrSub2(void* s, int32_t begin, int32_t end) {
   JHeader* h = (JHeader*)s;
   if (begin < 0 || end > h->len || begin > end)
     jvmThrowNew("java/lang/StringIndexOutOfBoundsException", std::to_string(begin));
-  return jvmNewString((const char*)(h + 1) + begin, (size_t)(end - begin));
+  return jvmNewString(jstrData(h) + begin, (size_t)(end - begin));
 }
 static void* jvmStrValI(int32_t v) {
   std::string s = std::to_string(v);
@@ -3192,7 +4031,7 @@ static int32_t jvmStrIndexOfC(void* s, int32_t ch, int32_t from) {
   if (!s)
     jvmThrowNew("java/lang/NullPointerException", "");
   JHeader* h = (JHeader*)s;
-  const uint8_t* p = (const uint8_t*)(h + 1);
+  const uint8_t* p = (const uint8_t*)jstrData(h);
   if (from < 0)
     from = 0;
   for (int32_t i = from; i < h->len; i++)
@@ -3204,7 +4043,7 @@ static int32_t jvmStrLastIndexOfC(void* s, int32_t ch, int32_t from) {
   if (!s)
     jvmThrowNew("java/lang/NullPointerException", "");
   JHeader* h = (JHeader*)s;
-  const uint8_t* p = (const uint8_t*)(h + 1);
+  const uint8_t* p = (const uint8_t*)jstrData(h);
   if (from >= h->len)
     from = h->len - 1;
   for (int32_t i = from; i >= 0; i--)
@@ -3238,7 +4077,7 @@ static int32_t jvmStrStartsWith(void* s, void* pfx, int32_t off) {
   JHeader *hs = (JHeader*)s, *hp = (JHeader*)pfx;
   if (off < 0 || off + hp->len > hs->len)
     return 0;
-  return memcmp((const char*)(hs + 1) + off, hp + 1, (size_t)hp->len) == 0 ? 1 : 0;
+  return memcmp(jstrData(hs) + off, jstrData(hp), (size_t)hp->len) == 0 ? 1 : 0;
 }
 static int32_t jvmStrEndsWith(void* s, void* sfx) {
   if (!s || !sfx)
@@ -3246,19 +4085,143 @@ static int32_t jvmStrEndsWith(void* s, void* sfx) {
   JHeader *hs = (JHeader*)s, *hp = (JHeader*)sfx;
   if (hp->len > hs->len)
     return 0;
-  return memcmp((const char*)(hs + 1) + (hs->len - hp->len), hp + 1, (size_t)hp->len) == 0 ? 1 : 0;
+  return memcmp(jstrData(hs) + (hs->len - hp->len), jstrData(hp), (size_t)hp->len) == 0 ? 1 : 0;
 }
 static void* jvmStrTrim(void* s) {
   if (!s)
     jvmThrowNew("java/lang/NullPointerException", "");
   JHeader* h = (JHeader*)s;
-  const uint8_t* p = (const uint8_t*)(h + 1);
+  const uint8_t* p = (const uint8_t*)jstrData(h);
   int32_t lo = 0, hi = h->len;
   while (lo < hi && p[lo] <= 0x20)
     lo++;
   while (hi > lo && p[hi - 1] <= 0x20)
     hi--;
   return (lo == 0 && hi == h->len) ? s : jvmNewString((const char*)p + lo, (size_t)(hi - lo));
+}
+static bool isJavaWs(uint32_t cp) {
+  return cp == ' ' || (cp >= 0x09 && cp <= 0x0d) || (cp >= 0x1c && cp <= 0x1f) ||
+         cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a && cp != 0x2007) ||
+         cp == 0x2028 || cp == 0x2029 || cp == 0x205f || cp == 0x3000;
+}
+static size_t utf8LeadWsLen(const uint8_t* p, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    uint8_t c = p[i];
+    if (c < 0x80) {
+      if (!isJavaWs(c))
+        break;
+      i++;
+    } else if ((c & 0xe0) == 0xc0 && i + 1 < n) {
+      uint32_t cp = ((uint32_t)(c & 0x1f) << 6) | (p[i + 1] & 0x3f);
+      if (!isJavaWs(cp))
+        break;
+      i += 2;
+    } else if ((c & 0xf0) == 0xe0 && i + 2 < n) {
+      uint32_t cp = ((uint32_t)(c & 0x0f) << 12) | ((uint32_t)(p[i + 1] & 0x3f) << 6) | (p[i + 2] & 0x3f);
+      if (!isJavaWs(cp))
+        break;
+      i += 3;
+    } else
+      break;
+  }
+  return i;
+}
+static size_t utf8TrailWsPos(const uint8_t* p, size_t lo, size_t hi) {
+  while (hi > lo) {
+    size_t st = hi - 1;
+    while (st > lo && (p[st] & 0xc0) == 0x80)
+      st--;
+    uint8_t c = p[st];
+    size_t clen = hi - st;
+    uint32_t cp = 0;
+    if (clen == 1 && c < 0x80)
+      cp = c;
+    else if (clen == 2 && (c & 0xe0) == 0xc0)
+      cp = ((uint32_t)(c & 0x1f) << 6) | (p[st + 1] & 0x3f);
+    else if (clen == 3 && (c & 0xf0) == 0xe0)
+      cp = ((uint32_t)(c & 0x0f) << 12) | ((uint32_t)(p[st + 1] & 0x3f) << 6) | (p[st + 2] & 0x3f);
+    else
+      break;
+    if (!isJavaWs(cp))
+      break;
+    hi = st;
+  }
+  return hi;
+}
+static void* jvmStrStrip(void* s, int32_t mode) {
+  if (!s)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JHeader* h = (JHeader*)s;
+  const uint8_t* p = (const uint8_t*)jstrData(h);
+  size_t n = (size_t)h->len;
+  size_t lo = (mode == 0 || mode == 1) ? utf8LeadWsLen(p, n) : 0;
+  size_t hi = (mode == 0 || mode == 2) ? utf8TrailWsPos(p, lo, n) : n;
+  return (lo == 0 && hi == n) ? s : jvmNewString((const char*)p + lo, hi - lo);
+}
+static int32_t jvmStrIsBlank(void* s) {
+  if (!s)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JHeader* h = (JHeader*)s;
+  const uint8_t* p = (const uint8_t*)jstrData(h);
+  return utf8LeadWsLen(p, (size_t)h->len) == (size_t)h->len ? 1 : 0;
+}
+static void* jvmStrRepeat(void* s, int32_t count) {
+  if (!s)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  if (count < 0)
+    jvmThrowNew("java/lang/IllegalArgumentException", "count is negative");
+  JHeader* h = (JHeader*)s;
+  if (count == 0 || h->len == 0)
+    return jvmNewString("", 0);
+  if (count == 1)
+    return s;
+  size_t len = (size_t)h->len, total = len * (size_t)count;
+  JHeader* r = (JHeader*)gHeap.allocRaw(sizeof(JHeader) + total + 1, HK_STRING);
+  r->len = (int32_t)total;
+  r->cls = gRt->clsString;
+  const char* src = jstrData(h);
+  char* dst = (char*)(r + 1);
+  for (int32_t i = 0; i < count; i++)
+    memcpy(dst + (size_t)i * len, src, len);
+  dst[total] = '\0';
+  return r;
+}
+static void* jvmStrGetBytes(void* s) {
+  if (!s)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JHeader* h = (JHeader*)s;
+  JHeader* arr = (JHeader*)jvmNewArray(8, h->len);
+  if (h->len > 0)
+    memcpy(arr + 1, jstrData(h), (size_t)h->len);
+  return arr;
+}
+static int32_t jvmStrContains(void* s, void* sub) {
+  if (!s || !sub)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  std::string t = objectToStdString(sub);
+  std::string_view sv(jstrData((JHeader*)s), (size_t)((JHeader*)s)->len);
+  return sv.find(t) != std::string_view::npos ? 1 : 0;
+}
+static int32_t jvmStrEqualsIgnoreCase(void* a, void* b) {
+  if (!a)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  if (!b || !isJString((JHeader*)b))
+    return 0;
+  JHeader *ha = (JHeader*)a, *hb = (JHeader*)b;
+  if (ha->len != hb->len)
+    return 0;
+  const char *pa = jstrData(ha), *pb = jstrData(hb);
+  for (int32_t i = 0; i < ha->len; i++) {
+    char ca = pa[i], cb = pb[i];
+    if (ca >= 'A' && ca <= 'Z')
+      ca = (char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z')
+      cb = (char)(cb - 'A' + 'a');
+    if (ca != cb)
+      return 0;
+  }
+  return 1;
 }
 static void* jvmStrToCase(void* s, int32_t upper) {
   if (!s)
@@ -3349,7 +4312,7 @@ static void* jvmStrToCharArray(void* s) {
   JHeader* h = (JHeader*)s;
   JHeader* arr = (JHeader*)jvmNewArray(5, h->len);
   uint16_t* dst = (uint16_t*)(arr + 1);
-  const uint8_t* src = (const uint8_t*)(h + 1);
+  const uint8_t* src = (const uint8_t*)jstrData(h);
   for (int32_t i = 0; i < h->len; i++)
     dst[i] = src[i];
   return arr;
@@ -3359,7 +4322,7 @@ static int32_t jvmStrCompareTo(void* a, void* b) {
     jvmThrowNew("java/lang/NullPointerException", "");
   JHeader *ha = (JHeader*)a, *hb = (JHeader*)b;
   int32_t n = std::min(ha->len, hb->len);
-  int c = memcmp(ha + 1, hb + 1, (size_t)n);
+  int c = memcmp(jstrData(ha), jstrData(hb), (size_t)n);
   return c != 0 ? c : (ha->len - hb->len);
 }
 
@@ -3410,9 +4373,9 @@ static void* jvmSbInitStr(void* sbPtr, void* strPtr) {
   return sbPtr;
 }
 static void* jvmSbAppendObj(void* sbPtr, void* obj) {
-  if (obj && heapKind((JHeader*)obj) == HK_STRING) {
+  if (obj && isJString((JHeader*)obj)) {
     JHeader* sh = (JHeader*)obj;
-    return jvmSbAppendBytes(sbPtr, (const char*)(sh + 1), (size_t)sh->len);
+    return jvmSbAppendBytes(sbPtr, jstrData(sh), (size_t)sh->len);
   }
   std::string s = objectToStdString(obj);
   return jvmSbAppendBytes(sbPtr, s.data(), s.size());
@@ -4379,6 +5342,27 @@ static uint64_t jvmInvokeMethodRaw(void* clsPtr, void* methodPtr, uint64_t* rawA
 static bool tryBuiltinCall(JvmRuntime& rt, const std::string& cn, const std::string& mn, const std::string& md,
                            const std::vector<JVal>& ca, const std::vector<char>& pRaw, JVal& out);
 
+static bool tryBuiltinCallHierarchy(JvmRuntime& rt, JClass* dynCls, const std::string& mn, const std::string& md,
+                                    const std::vector<JVal>& ca, const std::vector<char>& pRaw, JVal& out) {
+  for (JClass* cur = dynCls; cur; cur = cur->superCls)
+    if (tryBuiltinCall(rt, cur->name, mn, md, ca, pRaw, out))
+      return true;
+  std::vector<JClass*> q;
+  for (JClass* cur = dynCls; cur; cur = cur->superCls)
+    for (JClass* ic : cur->interfaces)
+      q.push_back(ic);
+  for (size_t i = 0; i < q.size(); i++) {
+    JClass* ic = q[i];
+    if (tryBuiltinCall(rt, ic->name, mn, md, ca, pRaw, out))
+      return true;
+    for (JClass* sup : ic->interfaces)
+      q.push_back(sup);
+  }
+  return false;
+}
+
+static bool jvmInvokeAnnoProxy(void* obj, const char* name, const char* desc, JVal& out);
+
 static JVal invokeLambda(JvmRuntime& rt, JHeader* lambdaObj, const std::vector<JVal>& samArgs) {
   JLambdaBody* lb = (JLambdaBody*)(lambdaObj + 1);
   JLambdaInfo* info = lb->info;
@@ -4504,6 +5488,11 @@ static uint64_t jvmInvokeVirtualRaw(void* obj, const char* name, const char* des
   JClass* dynCls = h->cls;
   if (!dynCls)
     jvmThrowNew("java/lang/NullPointerException", "");
+  if (dynCls == gRt->clsAnnoProxy) {
+    JVal aout;
+    if (jvmInvokeAnnoProxy(obj, name, desc, aout))
+      return aout.u;
+  }
   if (dynCls->isArray && std::string_view(name) == "clone")
     return (uint64_t)(uintptr_t)jvmArrayClone(obj);
   if (vtableIdx < dynCls->vtableMethods.size())
@@ -4511,7 +5500,7 @@ static uint64_t jvmInvokeVirtualRaw(void* obj, const char* name, const char* des
       return jvmInvokeMethodRaw(vm->owner, vm, rawArgs, nargs);
   if (JMethod* m = gRt->findVirtualMethod(dynCls, name, desc))
     return jvmInvokeMethodRaw(m->owner, m, rawArgs, nargs);
-  // Check built-in hierarchy (ArrayList, HashMap, HashSet, Iterator, Enum, String, etc.)
+  // Check built-in hierarchy (classes + implemented interfaces)
   std::vector<JType> pty;
   std::vector<char> pRaw;
   JType rty = JT_VOID;
@@ -4521,9 +5510,8 @@ static uint64_t jvmInvokeVirtualRaw(void* obj, const char* name, const char* des
   for (size_t i = 0; i < pty.size() && (int32_t)(i + 1) < nargs; i++)
     ca[i + 1] = JVal{rawArgs[i + 1], pty[i]};
   JVal out;
-  for (JClass* cur = dynCls; cur; cur = cur->superCls)
-    if (tryBuiltinCall(*gRt, cur->name, name, desc, ca, pRaw, out))
-      return out.u;
+  if (tryBuiltinCallHierarchy(*gRt, dynCls, name, desc, ca, pRaw, out))
+    return out.u;
   fprintf(stderr, "jvm: AbstractMethodError: %s.%s%s\n", dynCls->name.c_str(), name, desc);
   exit(1);
 }
@@ -4743,15 +5731,8 @@ static void jvmThreadStart(void* th) {
   f->alive = 1;
 
   // Transition allocator to multi-threaded mode and disable lock-free fastBump before spawning.
+  jvmEnterMultiThreaded();
   pthread_mutex_lock(&gHeapMutex);
-  if (!gMultiThreaded.load(std::memory_order_relaxed)) {
-    gHeap.syncFastBumps();
-    for (auto& fb : gHeap.fastBump) {
-      fb.ptr = nullptr;
-      fb.end = nullptr;
-    }
-    gMultiThreaded.store(true, std::memory_order_release);
-  }
   gThreadRoots.push_back((JHeader*)th);
   pthread_mutex_unlock(&gHeapMutex);
 
@@ -4826,6 +5807,280 @@ static void* jvmThreadCurrent() {
     gCurThread = th;
   }
   return gCurThread;
+}
+
+// --- Annotations Proxy, Java 16+ Record ObjectMethods & Java 21 SwitchBootstraps ---
+
+struct JAnnoProxyFields {
+  int64_t typeCls;
+  int64_t annoPtr;
+};
+
+static JHeader* jvmMakeAnnoProxy(const JAnnotation& a) {
+  JHeader* h = jvmNewObjRaw(gRt->clsAnnoProxy);
+  JAnnoProxyFields* f = (JAnnoProxyFields*)(h + 1);
+  JClass* tc = gRt->resolveClass(a.typeName);
+  if (!tc)
+    tc = gRt->addBuiltin(a.typeName, gRt->clsObject, true);
+  f->typeCls = (int64_t)(uintptr_t)tc;
+  f->annoPtr = (int64_t)(uintptr_t)&a;
+  return h;
+}
+
+static JHeader* jvmAnnoArrayFromVec(const std::vector<JAnnotation>& vec) {
+  JHeader* arr = (JHeader*)jvmNewRefArray(gRt->resolveArrayClass("[Ljava/lang/annotation/Annotation;"), (int32_t)vec.size());
+  JHeader** el = (JHeader**)(arr + 1);
+  for (size_t i = 0; i < vec.size(); i++)
+    el[i] = jvmMakeAnnoProxy(vec[i]);
+  return arr;
+}
+
+static JHeader* jvmFindAnnoInVec(const std::vector<JAnnotation>& vec, JClass* targetCls) {
+  if (!targetCls)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  for (const JAnnotation& a : vec)
+    if (a.typeName == targetCls->name)
+      return jvmMakeAnnoProxy(a);
+  return nullptr;
+}
+
+static JVal jvmAnnoValToJVal(const JAnnoVal& v) {
+  switch (v.tag) {
+  case 'B':
+  case 'C':
+  case 'I':
+  case 'S':
+  case 'Z': return JVal::ofInt((int32_t)v.i64);
+  case 'J': return JVal::ofLong(v.i64);
+  case 'F': return JVal::ofFloat(v.f32);
+  case 'D': return JVal::ofDouble(v.f64);
+  case 's': return JVal::ofRef(jvmNewString(v.str.data(), v.str.size()));
+  case 'c': {
+    size_t pos = 0;
+    return JVal::ofRef(jvmClassObj(descriptorToClass(*gRt, v.str, pos)));
+  }
+  case 'e': {
+    std::string cn = v.str;
+    if (cn.size() >= 2 && cn[0] == 'L' && cn.back() == ';')
+      cn = cn.substr(1, cn.size() - 2);
+    if (JClass* ec = gRt->resolveClass(cn)) {
+      jvmEnsureClinit(*gRt, ec);
+      if (JField* ef = gRt->findField(ec, v.str2))
+        return JVal::ofRef((void*)(uintptr_t)ec->statics[ef->offset]);
+    }
+    return JVal::ofRef(nullptr);
+  }
+  case '[': {
+    JHeader* arr = (JHeader*)jvmNewRefArray(gRt->resolveArrayClass("[Ljava/lang/Object;"), (int32_t)v.arr.size());
+    JHeader** el = (JHeader**)(arr + 1);
+    for (size_t i = 0; i < v.arr.size(); i++) {
+      JVal sub = jvmAnnoValToJVal(v.arr[i]);
+      el[i] = sub.ty == JT_REF ? (JHeader*)sub.p() : (JHeader*)jvmBoxInt(sub.i());
+    }
+    return JVal::ofRef(arr);
+  }
+  default: return JVal::ofRef(nullptr);
+  }
+}
+
+static std::string jvmAnnoProxyToString(void* obj) {
+  JAnnoProxyFields* f = (JAnnoProxyFields*)((JHeader*)obj + 1);
+  JClass* tc = (JClass*)(uintptr_t)f->typeCls;
+  const JAnnotation* a = (const JAnnotation*)(uintptr_t)f->annoPtr;
+  std::string s = "@" + dottedClassName(tc ? tc->name : "Annotation") + "(";
+  if (a) {
+    for (size_t i = 0; i < a->values.size(); i++) {
+      if (i)
+        s += ", ";
+      s += a->values[i].first + "=";
+      const JAnnoVal& v = a->values[i].second;
+      if (v.tag == 's')
+        s += v.str;
+      else if (v.tag == 'I' || v.tag == 'B' || v.tag == 'S' || v.tag == 'C' || v.tag == 'J')
+        s += std::to_string((long long)v.i64);
+      else if (v.tag == 'Z')
+        s += v.i64 ? "true" : "false";
+      else if (v.tag == 'F')
+        s += javaFloatToString(v.f32);
+      else if (v.tag == 'D')
+        s += javaDoubleToString(v.f64);
+      else
+        s += v.str;
+    }
+  }
+  s += ")";
+  return s;
+}
+
+static bool jvmInvokeAnnoProxy(void* obj, const char* name, const char* desc, JVal& out) {
+  JAnnoProxyFields* f = (JAnnoProxyFields*)((JHeader*)obj + 1);
+  JClass* tc = (JClass*)(uintptr_t)f->typeCls;
+  const JAnnotation* a = (const JAnnotation*)(uintptr_t)f->annoPtr;
+  std::string_view mn(name);
+  if (mn == "annotationType")
+    return out = JVal::ofRef(jvmClassObj(tc)), true;
+  if (mn == "toString") {
+    std::string s = jvmAnnoProxyToString(obj);
+    return out = JVal::ofRef(jvmNewString(s.data(), s.size())), true;
+  }
+  if (a) {
+    for (const auto& kv : a->values)
+      if (kv.first == mn)
+        return out = jvmAnnoValToJVal(kv.second), true;
+  }
+  (void)desc;
+  return false;
+}
+
+static JVal readRecordGetter(void* obj, const JRecordGetter& g) {
+  if (g.kind == 1 && g.field) {
+    uint8_t* a = (uint8_t*)obj + g.field->offset;
+    if (g.field->ty == JT_INT)
+      return JVal::ofInt(g.field->size == 1 ? (g.field->isSigned ? *(int8_t*)a : *(uint8_t*)a) : g.field->size == 2 ? (g.field->isSigned ? *(int16_t*)a : *(uint16_t*)a)
+                                                                                                                    : *(int32_t*)a);
+    if (g.field->ty == JT_FLOAT) {
+      float fv = 0;
+      memcpy(&fv, a, 4);
+      return JVal::ofFloat(fv);
+    }
+    uint64_t raw = 0;
+    memcpy(&raw, a, 8);
+    return JVal{raw, g.field->ty};
+  }
+  if (g.method)
+    return invokeMethod(*gRt, *g.method->owner, *g.method, {JVal::ofRef(obj)});
+  return JVal::ofRef(nullptr);
+}
+
+static int32_t jvmRecordEquals(void* infoPtr, void* a, void* b) {
+  if (a == b)
+    return 1;
+  if (!a || !b)
+    return 0;
+  JRecordBsmInfo* info = (JRecordBsmInfo*)infoPtr;
+  if (((JHeader*)b)->cls != info->recordCls)
+    return 0;
+  for (const JRecordGetter& g : info->getters) {
+    JVal va = readRecordGetter(a, g), vb = readRecordGetter(b, g);
+    if (g.rawTy == 'F') {
+      float fa = va.f(), fb = vb.f();
+      if (std::isnan(fa) && std::isnan(fb))
+        continue;
+      if (va.u != vb.u)
+        return 0;
+    } else if (g.rawTy == 'D') {
+      double da = va.d(), db = vb.d();
+      if (std::isnan(da) && std::isnan(db))
+        continue;
+      if (va.u != vb.u)
+        return 0;
+    } else if (g.rawTy == 'L' || g.rawTy == '[') {
+      if (va.p() == vb.p())
+        continue;
+      if (!va.p() || !vb.p() || !jvmObjectEquals(va.p(), vb.p()))
+        return 0;
+    } else if (va.u != vb.u)
+      return 0;
+  }
+  return 1;
+}
+
+static int32_t jvmRecordHashCode(void* infoPtr, void* obj) {
+  if (!obj)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JRecordBsmInfo* info = (JRecordBsmInfo*)infoPtr;
+  uint32_t h = 0;
+  for (const JRecordGetter& g : info->getters) {
+    JVal v = readRecordGetter(obj, g);
+    uint32_t ch = 0;
+    if (g.rawTy == 'Z')
+      ch = v.i() ? 1231u : 1237u;
+    else if (g.rawTy == 'J')
+      ch = (uint32_t)(v.u ^ (v.u >> 32));
+    else if (g.rawTy == 'F') {
+      float fv = v.f();
+      ch = std::isnan(fv) ? 0x7fc00000u : (uint32_t)v.u;
+    } else if (g.rawTy == 'D') {
+      double dv = v.d();
+      uint64_t b = std::isnan(dv) ? 0x7ff8000000000000ULL : v.u;
+      ch = (uint32_t)(b ^ (b >> 32));
+    } else if (g.rawTy == 'L' || g.rawTy == '[')
+      ch = v.p() ? (uint32_t)jvmObjectHashCode(v.p()) : 0u;
+    else
+      ch = (uint32_t)v.i();
+    h = h * 31u + ch;
+  }
+  return (int32_t)h;
+}
+
+static void* jvmRecordToString(void* infoPtr, void* obj) {
+  if (!obj)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JRecordBsmInfo* info = (JRecordBsmInfo*)infoPtr;
+  std::string s = info->recordCls ? info->recordCls->name : "Record";
+  size_t sl = s.find_last_of("/$");
+  if (sl != std::string::npos)
+    s = s.substr(sl + 1);
+  s.push_back('[');
+  for (size_t i = 0; i < info->getters.size(); i++) {
+    if (i)
+      s += ", ";
+    s += (i < info->names.size() ? info->names[i] : ("f" + std::to_string(i))) + "=";
+    const JRecordGetter& g = info->getters[i];
+    JVal v = readRecordGetter(obj, g);
+    if (g.rawTy == 'Z')
+      s += v.i() ? "true" : "false";
+    else if (g.rawTy == 'C')
+      s.push_back((char)v.i());
+    else if (g.rawTy == 'I' || g.rawTy == 'B' || g.rawTy == 'S')
+      s += std::to_string(v.i());
+    else if (g.rawTy == 'J')
+      s += std::to_string((long long)v.l());
+    else if (g.rawTy == 'F')
+      s += javaFloatToString(v.f());
+    else if (g.rawTy == 'D')
+      s += javaDoubleToString(v.d());
+    else
+      s += objectToStdString(v.p());
+  }
+  s.push_back(']');
+  return jvmNewString(s.data(), s.size());
+}
+
+static int32_t jvmSwitchDispatch(void* infoPtr, void* selector, int32_t restartIdx) {
+  if (!selector)
+    return -1;
+  JSwitchBsmInfo* info = (JSwitchBsmInfo*)infoPtr;
+  if (restartIdx < 0)
+    jvmThrowNew("java/lang/IllegalArgumentException", "negative restartIndex");
+  JHeader* sh = (JHeader*)selector;
+  for (size_t i = (size_t)restartIdx; i < info->labels.size(); i++) {
+    const JSwitchLabel& lbl = info->labels[i];
+    if (lbl.kind == 0) {
+      if (lbl.cls && gRt->isAssignableFrom(lbl.cls, sh->cls))
+        return (int32_t)i;
+    } else if (lbl.kind == 1) {
+      if (info->isEnumSwitch) {
+        if (sh->cls && gRt->isAssignableFrom(gRt->clsEnum, sh->cls)) {
+          JHeader* nm = nullptr;
+          memcpy(&nm, (uint8_t*)sh + gRt->clsEnum->fields[0].offset, sizeof(nm));
+          if (nm && isJString(nm) && (size_t)nm->len == lbl.str.size() && memcmp(jstrData(nm), lbl.str.data(), lbl.str.size()) == 0)
+            return (int32_t)i;
+        }
+      } else if (isJString(sh) && (size_t)sh->len == lbl.str.size() && memcmp(jstrData(sh), lbl.str.data(), lbl.str.size()) == 0)
+        return (int32_t)i;
+    } else if (lbl.kind == 2) {
+      if (sh->cls == gRt->clsInteger && jvmUnboxInt(sh) == lbl.iVal)
+        return (int32_t)i;
+      if (sh->cls == gRt->clsByte && jvmUnboxByte(sh) == lbl.iVal)
+        return (int32_t)i;
+      if (sh->cls == gRt->clsShort && jvmUnboxShort(sh) == lbl.iVal)
+        return (int32_t)i;
+      if (sh->cls == gRt->clsCharacter && jvmUnboxChar(sh) == lbl.iVal)
+        return (int32_t)i;
+    }
+  }
+  return (int32_t)info->labels.size();
 }
 
 // --- Core Reflection: java/lang/Class, Method, Field, Constructor ---
@@ -5149,6 +6404,45 @@ static void jvmReflectFieldSetDouble(void* fObj, void* obj, double val) {
   memcpy(addr, &val, 8);
 }
 
+static void* jvmLhmPut(void* m, void* k, void* v);
+static void* jvmLhmGet(void* m, void* k);
+static void* jvmLhmGetOrDefault(void* m, void* k, void* def);
+static int32_t jvmLhmContainsKey(void* m, void* k);
+static void* jvmLhmRemove(void* m, void* k);
+static int32_t jvmLhmSize(void* m);
+static void jvmLhmClear(void* m);
+static void* jvmLhmExtractList(void* m, bool takeVals);
+static int32_t jvmLhsAdd(void* s, void* e);
+static int32_t jvmLhsContains(void* s, void* e);
+static int32_t jvmLhsRemove(void* s, void* e);
+static int32_t jvmLhsSize(void* s);
+static void jvmLhsClear(void* s);
+static void* jvmLhsIterator(void* s);
+static int32_t jvmTsAdd(void* s, void* e);
+static int32_t jvmTsContains(void* s, void* e);
+static int32_t jvmTsRemove(void* s, void* e);
+static int32_t jvmTsSize(void* s);
+static void jvmTsClear(void* s);
+static void* jvmTsIterator(void* s);
+static void* jvmChmPut(void* m, void* k, void* v);
+static void* jvmChmGet(void* m, void* k);
+static void* jvmChmGetOrDefault(void* m, void* k, void* def);
+static int32_t jvmChmContainsKey(void* m, void* k);
+static void* jvmChmRemove(void* m, void* k);
+static int32_t jvmChmSize(void* m);
+static void jvmChmClear(void* m);
+static void* jvmChmKeySet(void* m);
+static void* jvmChmValues(void* m);
+static int32_t jvmBqSize(void* q);
+static int32_t jvmBqOffer(void* q, void* e);
+static int32_t jvmBqContains(void* q, void* e);
+static void jvmBqClear(void* q);
+static void* jvmBqIterator(void* q);
+static int32_t jvmGzipReadByte(void* s);
+static int32_t jvmGzipReadBuf(void* s, uint8_t* dst, int32_t len);
+static void jvmGzipWriteBytes(void* s, const uint8_t* data, size_t len);
+static void jvmGzipFinish(void* s);
+
 // --- java/io/* (File, Streams, Readers, Writers) ---
 
 struct JByteArrInFields {
@@ -5206,6 +6500,8 @@ static int32_t jvmStreamReadByte(void* s) {
       return -1;
     return ((const uint8_t*)(b->buf + 1))[b->pos++];
   }
+  if (h->cls == gRt->clsGZIPInputStream)
+    return jvmGzipReadByte(s);
   return -1;
 }
 
@@ -5236,6 +6532,8 @@ static int32_t jvmStreamReadBuf(void* s, void* arrObj, int32_t off, int32_t len)
     b->pos += n;
     return n;
   }
+  if (h->cls == gRt->clsGZIPInputStream)
+    return jvmGzipReadBuf(s, dst, len);
   return -1;
 }
 
@@ -5276,6 +6574,10 @@ static void jvmStreamWriteBytes(void* s, const uint8_t* data, size_t len) {
   if (h->cls == gRt->clsPrintStream) {
     if (len)
       fwrite(data, 1, len, psStream(s));
+    return;
+  }
+  if (h->cls == gRt->clsGZIPOutputStream) {
+    jvmGzipWriteBytes(s, data, len);
     return;
   }
   if (h->cls == gRt->clsPrintWriter) {
@@ -5327,6 +6629,17 @@ static void jvmStreamClose(void* s) {
     memcpy(&in, h + 1, sizeof(in));
     if (in)
       jvmStreamClose(in);
+  } else if (h->cls == gRt->clsGZIPOutputStream) {
+    jvmGzipFinish(s);
+    JHeader* outS = nullptr;
+    memcpy(&outS, (uint8_t*)(h + 1) + 8, sizeof(outS));
+    if (outS)
+      jvmStreamClose(outS);
+  } else if (h->cls == gRt->clsGZIPInputStream) {
+    JHeader* inS = nullptr;
+    memcpy(&inS, (uint8_t*)(h + 1) + 8, sizeof(inS));
+    if (inS)
+      jvmStreamClose(inS);
   } else if (h->cls == gRt->clsPrintWriter) {
     JPrintWriterFields* pw = (JPrintWriterFields*)(h + 1);
     if (pw->fp) {
@@ -5409,7 +6722,7 @@ static int32_t jvmCompareObjects(void* a, void* b, void* comparator = nullptr) {
   if (a == b)
     return 0;
   JHeader *ha = (JHeader*)a, *hb = (JHeader*)b;
-  if (heapKind(ha) == HK_STRING && heapKind(hb) == HK_STRING)
+  if (isJString(ha) && isJString(hb))
     return jvmStrCompareTo(a, b);
   if (ha->cls == gRt->clsInteger && hb->cls == gRt->clsInteger) {
     int32_t va = jvmUnboxInt(a), vb = jvmUnboxInt(b);
@@ -5441,6 +6754,41 @@ static int32_t jvmCompareObjects(void* a, void* b, void* comparator = nullptr) {
     return jvmUnboxBool(a) - jvmUnboxBool(b);
   if (ha->cls == gRt->clsBigInteger && hb->cls == gRt->clsBigInteger)
     return jvmBigIntCompareTo(a, b);
+  if (ha->cls == gRt->clsBigDecimal && hb->cls == gRt->clsBigDecimal)
+    return jvmBigDecCompareTo(a, b);
+  if ((ha->cls == gRt->clsInstant && hb->cls == gRt->clsInstant) ||
+      (ha->cls == gRt->clsDuration && hb->cls == gRt->clsDuration)) {
+    int64_t sa = *(int64_t*)(ha + 1), sb = *(int64_t*)(hb + 1);
+    if (sa != sb)
+      return sa < sb ? -1 : 1;
+    int32_t na = *(int32_t*)((uint8_t*)(ha + 1) + 8), nb = *(int32_t*)((uint8_t*)(hb + 1) + 8);
+    return na < nb ? -1 : (na > nb ? 1 : 0);
+  }
+  if (ha->cls == gRt->clsLocalDate && hb->cls == gRt->clsLocalDate) {
+    int32_t *fa = (int32_t*)(ha + 1), *fb = (int32_t*)(hb + 1);
+    for (int i = 0; i < 3; i++)
+      if (fa[i] != fb[i])
+        return fa[i] < fb[i] ? -1 : 1;
+    return 0;
+  }
+  if (ha->cls == gRt->clsLocalTime && hb->cls == gRt->clsLocalTime) {
+    int32_t *fa = (int32_t*)(ha + 1), *fb = (int32_t*)(hb + 1);
+    for (int i = 0; i < 4; i++)
+      if (fa[i] != fb[i])
+        return fa[i] < fb[i] ? -1 : 1;
+    return 0;
+  }
+  if (ha->cls == gRt->clsLocalDateTime && hb->cls == gRt->clsLocalDateTime) {
+    int32_t *fa = (int32_t*)(ha + 1), *fb = (int32_t*)(hb + 1);
+    for (int i = 0; i < 7; i++)
+      if (fa[i] != fb[i])
+        return fa[i] < fb[i] ? -1 : 1;
+    return 0;
+  }
+  if (ha->cls == gRt->clsPath && hb->cls == gRt->clsPath) {
+    std::string sa = pathObjStr(a), sb = pathObjStr(b);
+    return sa < sb ? -1 : (sa > sb ? 1 : 0);
+  }
   if (gRt->isAssignableFrom(gRt->clsEnum, ha->cls) && ha->cls == hb->cls)
     return jvmEnumCompareTo(a, b);
   if (!ha->cls->isBuiltin) {
@@ -5938,7 +7286,13 @@ static int32_t jvmListSize(void* c) {
     return pqBody(c)->size;
   if (cls == gRt->clsHashSet)
     return jvmHsSize(c);
-  if (cls == gRt->clsUnmodList)
+  if (cls == gRt->clsLinkedHashSet)
+    return jvmLhsSize(c);
+  if (cls == gRt->clsTreeSet)
+    return jvmTsSize(c);
+  if (cls == gRt->clsArrayBlockingQueue || cls == gRt->clsLinkedBlockingQueue)
+    return jvmBqSize(c);
+  if (cls == gRt->clsUnmodList || cls == gRt->clsUnmodSet)
     return jvmListSize(unmodInner(c));
   return jvmAlSize(c);
 }
@@ -5960,7 +7314,7 @@ static void* jvmListSet(void* c, int32_t idx, void* val) {
   if (!c)
     jvmThrowNew("java/lang/NullPointerException", "");
   JClass* cls = ((JHeader*)c)->cls;
-  if (cls == gRt->clsUnmodList)
+  if (cls == gRt->clsUnmodList || cls == gRt->clsUnmodSet)
     jvmThrowNew("java/lang/UnsupportedOperationException", "");
   if (cls == gRt->clsLinkedList)
     return jvmDqSet(c, idx, val);
@@ -5973,7 +7327,7 @@ static int32_t jvmListAdd(void* c, void* elem) {
   JClass* cls = ((JHeader*)c)->cls;
   if (cls == gRt->clsArrayList)
     return jvmAlAdd(c, elem);
-  if (cls == gRt->clsUnmodList)
+  if (cls == gRt->clsUnmodList || cls == gRt->clsUnmodSet)
     jvmThrowNew("java/lang/UnsupportedOperationException", "");
   if (cls == gRt->clsLinkedList || cls == gRt->clsArrayDeque)
     return jvmDqAddLast(c, elem), 1;
@@ -5981,6 +7335,15 @@ static int32_t jvmListAdd(void* c, void* elem) {
     return jvmPqOffer(c, elem);
   if (cls == gRt->clsHashSet)
     return jvmHsAdd(c, elem);
+  if (cls == gRt->clsLinkedHashSet)
+    return jvmLhsAdd(c, elem);
+  if (cls == gRt->clsTreeSet)
+    return jvmTsAdd(c, elem);
+  if (cls == gRt->clsArrayBlockingQueue || cls == gRt->clsLinkedBlockingQueue) {
+    if (!jvmBqOffer(c, elem))
+      jvmThrowNew("java/lang/IllegalStateException", "Queue full");
+    return 1;
+  }
   return jvmAlAdd(c, elem);
 }
 
@@ -5990,7 +7353,7 @@ static void jvmListAddAt(void* c, int32_t idx, void* elem) {
   JClass* cls = ((JHeader*)c)->cls;
   if (cls == gRt->clsArrayList)
     return jvmAlAddAt(c, idx, elem);
-  if (cls == gRt->clsUnmodList)
+  if (cls == gRt->clsUnmodList || cls == gRt->clsUnmodSet)
     jvmThrowNew("java/lang/UnsupportedOperationException", "");
   if (cls == gRt->clsLinkedList)
     return jvmDqAddAt(c, idx, elem);
@@ -6003,7 +7366,7 @@ static void* jvmListRemoveAt(void* c, int32_t idx) {
   JClass* cls = ((JHeader*)c)->cls;
   if (cls == gRt->clsArrayList)
     return jvmAlRemoveAt(c, idx);
-  if (cls == gRt->clsUnmodList)
+  if (cls == gRt->clsUnmodList || cls == gRt->clsUnmodSet)
     jvmThrowNew("java/lang/UnsupportedOperationException", "");
   if (cls == gRt->clsLinkedList)
     return jvmDqRemoveAt(c, idx);
@@ -6018,7 +7381,11 @@ static int32_t jvmListRemoveObj(void* c, void* elem) {
     return jvmAlRemoveObj(c, elem);
   if (cls == gRt->clsHashSet)
     return jvmHsRemove(c, elem);
-  if (cls == gRt->clsUnmodList)
+  if (cls == gRt->clsLinkedHashSet)
+    return jvmLhsRemove(c, elem);
+  if (cls == gRt->clsTreeSet)
+    return jvmTsRemove(c, elem);
+  if (cls == gRt->clsUnmodList || cls == gRt->clsUnmodSet)
     jvmThrowNew("java/lang/UnsupportedOperationException", "");
   if (cls == gRt->clsLinkedList || cls == gRt->clsArrayDeque) {
     int32_t i = jvmDqIndexOf(c, elem);
@@ -6038,9 +7405,15 @@ static int32_t jvmListContains(void* c, void* elem) {
     return jvmAlContains(c, elem);
   if (cls == gRt->clsHashSet)
     return jvmHsContains(c, elem);
+  if (cls == gRt->clsLinkedHashSet)
+    return jvmLhsContains(c, elem);
+  if (cls == gRt->clsTreeSet)
+    return jvmTsContains(c, elem);
+  if (cls == gRt->clsArrayBlockingQueue || cls == gRt->clsLinkedBlockingQueue)
+    return jvmBqContains(c, elem);
   if (cls == gRt->clsLinkedList || cls == gRt->clsArrayDeque)
     return jvmDqIndexOf(c, elem) >= 0 ? 1 : 0;
-  if (cls == gRt->clsUnmodList)
+  if (cls == gRt->clsUnmodList || cls == gRt->clsUnmodSet)
     return jvmListContains(unmodInner(c), elem);
   if (cls == gRt->clsPriorityQueue) {
     JPqFields* b = pqBody(c);
@@ -6070,10 +7443,16 @@ static void jvmListClear(void* c) {
   if (!c)
     jvmThrowNew("java/lang/NullPointerException", "");
   JClass* cls = ((JHeader*)c)->cls;
-  if (cls == gRt->clsUnmodList)
+  if (cls == gRt->clsUnmodList || cls == gRt->clsUnmodSet)
     jvmThrowNew("java/lang/UnsupportedOperationException", "");
   if (cls == gRt->clsHashSet)
     return jvmHsClear(c);
+  if (cls == gRt->clsLinkedHashSet)
+    return jvmLhsClear(c);
+  if (cls == gRt->clsTreeSet)
+    return jvmTsClear(c);
+  if (cls == gRt->clsArrayBlockingQueue || cls == gRt->clsLinkedBlockingQueue)
+    return jvmBqClear(c);
   if (cls == gRt->clsLinkedList || cls == gRt->clsArrayDeque) {
     JDequeFields* b = dqBody(c);
     b->head = 0;
@@ -6093,13 +7472,19 @@ static void* jvmListIterator(void* c) {
   JClass* cls = ((JHeader*)c)->cls;
   if (cls == gRt->clsHashSet)
     return jvmHsIterator(c);
+  if (cls == gRt->clsLinkedHashSet)
+    return jvmLhsIterator(c);
+  if (cls == gRt->clsTreeSet)
+    return jvmTsIterator(c);
+  if (cls == gRt->clsArrayBlockingQueue || cls == gRt->clsLinkedBlockingQueue)
+    return jvmBqIterator(c);
   if (cls == gRt->clsLinkedList || cls == gRt->clsArrayDeque)
     return jvmDqIterator(c);
   if (cls == gRt->clsPriorityQueue) {
     JPqFields* b = pqBody(c);
     return jvmMakeItr(b->data, b->size);
   }
-  if (cls == gRt->clsUnmodList)
+  if (cls == gRt->clsUnmodList || cls == gRt->clsUnmodSet)
     return jvmListIterator(unmodInner(c));
   return jvmAlIterator(c);
 }
@@ -6107,60 +7492,135 @@ static void* jvmListIterator(void* c) {
 static void* jvmMapPut(void* m, void* k, void* v) {
   if (!m)
     jvmThrowNew("java/lang/NullPointerException", "");
-  return ((JHeader*)m)->cls == gRt->clsTreeMap ? jvmTmPut(m, k, v) : jvmHmPut(m, k, v);
+  JClass* cls = ((JHeader*)m)->cls;
+  if (cls == gRt->clsUnmodMap)
+    jvmThrowNew("java/lang/UnsupportedOperationException", "");
+  if (cls == gRt->clsTreeMap)
+    return jvmTmPut(m, k, v);
+  if (cls == gRt->clsLinkedHashMap)
+    return jvmLhmPut(m, k, v);
+  if (cls == gRt->clsConcurrentHashMap)
+    return jvmChmPut(m, k, v);
+  return jvmHmPut(m, k, v);
 }
 static void* jvmMapGet(void* m, void* k) {
   if (!m)
     jvmThrowNew("java/lang/NullPointerException", "");
-  if (((JHeader*)m)->cls == gRt->clsTreeMap) {
+  JClass* cls = ((JHeader*)m)->cls;
+  if (cls == gRt->clsUnmodMap)
+    return jvmMapGet(unmodInner(m), k);
+  if (cls == gRt->clsTreeMap) {
     JHeader* n = tmFindNode(m, k);
     return n ? (void*)tnBody(n)->val : nullptr;
   }
+  if (cls == gRt->clsLinkedHashMap)
+    return jvmLhmGet(m, k);
+  if (cls == gRt->clsConcurrentHashMap)
+    return jvmChmGet(m, k);
   return jvmHmGet(m, k);
 }
 static void* jvmMapGetOrDefault(void* m, void* k, void* def) {
   if (!m)
     jvmThrowNew("java/lang/NullPointerException", "");
-  if (((JHeader*)m)->cls == gRt->clsTreeMap) {
+  JClass* cls = ((JHeader*)m)->cls;
+  if (cls == gRt->clsUnmodMap)
+    return jvmMapGetOrDefault(unmodInner(m), k, def);
+  if (cls == gRt->clsTreeMap) {
     JHeader* n = tmFindNode(m, k);
     return n ? (void*)tnBody(n)->val : def;
   }
+  if (cls == gRt->clsLinkedHashMap)
+    return jvmLhmGetOrDefault(m, k, def);
+  if (cls == gRt->clsConcurrentHashMap)
+    return jvmChmGetOrDefault(m, k, def);
   return jvmHmGetOrDefault(m, k, def);
 }
 static int32_t jvmMapContainsKey(void* m, void* k) {
   if (!m)
     jvmThrowNew("java/lang/NullPointerException", "");
-  return ((JHeader*)m)->cls == gRt->clsTreeMap ? (tmFindNode(m, k) ? 1 : 0) : jvmHmContainsKey(m, k);
+  JClass* cls = ((JHeader*)m)->cls;
+  if (cls == gRt->clsUnmodMap)
+    return jvmMapContainsKey(unmodInner(m), k);
+  if (cls == gRt->clsTreeMap)
+    return tmFindNode(m, k) ? 1 : 0;
+  if (cls == gRt->clsLinkedHashMap)
+    return jvmLhmContainsKey(m, k);
+  if (cls == gRt->clsConcurrentHashMap)
+    return jvmChmContainsKey(m, k);
+  return jvmHmContainsKey(m, k);
 }
 static void* jvmMapRemove(void* m, void* k) {
   if (!m)
     jvmThrowNew("java/lang/NullPointerException", "");
-  return ((JHeader*)m)->cls == gRt->clsTreeMap ? jvmTmRemove(m, k) : jvmHmRemove(m, k);
+  JClass* cls = ((JHeader*)m)->cls;
+  if (cls == gRt->clsUnmodMap)
+    jvmThrowNew("java/lang/UnsupportedOperationException", "");
+  if (cls == gRt->clsTreeMap)
+    return jvmTmRemove(m, k);
+  if (cls == gRt->clsLinkedHashMap)
+    return jvmLhmRemove(m, k);
+  if (cls == gRt->clsConcurrentHashMap)
+    return jvmChmRemove(m, k);
+  return jvmHmRemove(m, k);
 }
 static int32_t jvmMapSize(void* m) {
   if (!m)
     jvmThrowNew("java/lang/NullPointerException", "");
-  return ((JHeader*)m)->cls == gRt->clsTreeMap ? tmBody(m)->size : jvmHmSize(m);
+  JClass* cls = ((JHeader*)m)->cls;
+  if (cls == gRt->clsUnmodMap)
+    return jvmMapSize(unmodInner(m));
+  if (cls == gRt->clsTreeMap)
+    return tmBody(m)->size;
+  if (cls == gRt->clsLinkedHashMap)
+    return jvmLhmSize(m);
+  if (cls == gRt->clsConcurrentHashMap)
+    return jvmChmSize(m);
+  return jvmHmSize(m);
 }
 static int32_t jvmMapIsEmpty(void* m) { return jvmMapSize(m) == 0 ? 1 : 0; }
 static void jvmMapClear(void* m) {
   if (!m)
     jvmThrowNew("java/lang/NullPointerException", "");
-  if (((JHeader*)m)->cls == gRt->clsTreeMap) {
+  JClass* cls = ((JHeader*)m)->cls;
+  if (cls == gRt->clsUnmodMap)
+    jvmThrowNew("java/lang/UnsupportedOperationException", "");
+  if (cls == gRt->clsTreeMap) {
     tmBody(m)->root = nullptr;
     tmBody(m)->size = 0;
-  } else
+  } else if (cls == gRt->clsLinkedHashMap)
+    jvmLhmClear(m);
+  else if (cls == gRt->clsConcurrentHashMap)
+    jvmChmClear(m);
+  else
     jvmHmClear(m);
 }
 static void* jvmMapKeySet(void* m) {
   if (!m)
     jvmThrowNew("java/lang/NullPointerException", "");
-  return ((JHeader*)m)->cls == gRt->clsTreeMap ? jvmTmExtractList(m, false) : jvmHmKeySet(m);
+  JClass* cls = ((JHeader*)m)->cls;
+  if (cls == gRt->clsUnmodMap)
+    return jvmMapKeySet(unmodInner(m));
+  if (cls == gRt->clsTreeMap)
+    return jvmTmExtractList(m, false);
+  if (cls == gRt->clsLinkedHashMap)
+    return jvmLhmExtractList(m, false);
+  if (cls == gRt->clsConcurrentHashMap)
+    return jvmChmKeySet(m);
+  return jvmHmKeySet(m);
 }
 static void* jvmMapValues(void* m) {
   if (!m)
     jvmThrowNew("java/lang/NullPointerException", "");
-  return ((JHeader*)m)->cls == gRt->clsTreeMap ? jvmTmExtractList(m, true) : jvmHmValues(m);
+  JClass* cls = ((JHeader*)m)->cls;
+  if (cls == gRt->clsUnmodMap)
+    return jvmMapValues(unmodInner(m));
+  if (cls == gRt->clsTreeMap)
+    return jvmTmExtractList(m, true);
+  if (cls == gRt->clsLinkedHashMap)
+    return jvmLhmExtractList(m, true);
+  if (cls == gRt->clsConcurrentHashMap)
+    return jvmChmValues(m);
+  return jvmHmValues(m);
 }
 
 // --- java/util/Collections, Objects, Optional, StringTokenizer ---
@@ -6833,7 +8293,7 @@ static void* jvmPatternMatcher(void* patObj, void* inputObj) {
   JHeader* m = jvmNewObjRaw(gRt->clsMatcher);
   JMatcherFields* mf = (JMatcherFields*)(m + 1);
   mf->pattern = (JHeader*)patObj;
-  mf->input = heapKind((JHeader*)inputObj) == HK_STRING ? (JHeader*)inputObj : jvmNewString(s.data(), s.size());
+  mf->input = isJString((JHeader*)inputObj) ? (JHeader*)inputObj : jvmNewString(s.data(), s.size());
   mf->starts = nullptr;
   mf->ends = nullptr;
   mf->searchPos = 0;
@@ -6951,6 +8411,2784 @@ static void* jvmMatcherReplace(void* mObj, void* replObj, bool all) {
   return jvmNewString(out.data(), out.size());
 }
 
+// --- LinkedHashMap, LinkedHashSet, TreeSet, BitSet, Base64, Scanner ---
+
+struct JLinkedHashMapNodeFields {
+  JHeader* key;
+  JHeader* val;
+  JHeader* prev;
+  JHeader* next;
+};
+struct JLinkedHashMapFields {
+  JHeader* map;
+  JHeader* head;
+  JHeader* tail;
+};
+struct JTreeSetFields {
+  JHeader* map;
+};
+struct JBitSetFields {
+  JHeader* words;
+};
+struct JBase64EncFields {
+  uint8_t isUrl;
+  uint8_t doPad;
+};
+struct JBase64DecFields {
+  uint8_t isUrl;
+};
+struct JScannerFields {
+  JHeader* src;
+  JHeader* delim;
+  int32_t pos;
+};
+static_assert(offsetof(JLinkedHashMapNodeFields, next) == 24 && offsetof(JLinkedHashMapFields, tail) == 16, "LHM");
+static_assert(offsetof(JScannerFields, pos) == 16, "JScannerFields");
+
+static JLinkedHashMapFields* lhmBody(void* m) {
+  if (!m)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JLinkedHashMapFields* b = (JLinkedHashMapFields*)((JHeader*)m + 1);
+  if (!b->map) {
+    b->map = jvmNewObjRaw(gRt->clsHashMap);
+    jvmHmInit(b->map, 16);
+  }
+  return b;
+}
+static void jvmLhmInit(void* m, int32_t cap) {
+  JLinkedHashMapFields* b = (JLinkedHashMapFields*)((JHeader*)m + 1);
+  b->map = jvmNewObjRaw(gRt->clsHashMap);
+  jvmHmInit(b->map, cap > 0 ? cap : 16);
+  b->head = b->tail = nullptr;
+}
+static void* jvmLhmPut(void* m, void* k, void* v) {
+  JLinkedHashMapFields* b = lhmBody(m);
+  JHeader* node = (JHeader*)jvmHmGet(b->map, k);
+  if (node) {
+    JLinkedHashMapNodeFields* nf = (JLinkedHashMapNodeFields*)(node + 1);
+    void* old = nf->val;
+    nf->val = (JHeader*)v;
+    return old;
+  }
+  node = jvmNewObjRaw(gRt->clsLinkedHashMapNode);
+  JLinkedHashMapNodeFields* nf = (JLinkedHashMapNodeFields*)(node + 1);
+  nf->key = (JHeader*)k;
+  nf->val = (JHeader*)v;
+  nf->prev = b->tail;
+  nf->next = nullptr;
+  if (b->tail)
+    ((JLinkedHashMapNodeFields*)(b->tail + 1))->next = node;
+  else
+    b->head = node;
+  b->tail = node;
+  jvmHmPut(b->map, k, node);
+  return nullptr;
+}
+static void* jvmLhmGet(void* m, void* k) {
+  JHeader* node = (JHeader*)jvmHmGet(lhmBody(m)->map, k);
+  return node ? (void*)((JLinkedHashMapNodeFields*)(node + 1))->val : nullptr;
+}
+static void* jvmLhmGetOrDefault(void* m, void* k, void* def) {
+  JHeader* node = (JHeader*)jvmHmGet(lhmBody(m)->map, k);
+  return node ? (void*)((JLinkedHashMapNodeFields*)(node + 1))->val : def;
+}
+static int32_t jvmLhmContainsKey(void* m, void* k) { return jvmHmContainsKey(lhmBody(m)->map, k); }
+static void* jvmLhmRemove(void* m, void* k) {
+  JLinkedHashMapFields* b = lhmBody(m);
+  JHeader* node = (JHeader*)jvmHmRemove(b->map, k);
+  if (!node)
+    return nullptr;
+  JLinkedHashMapNodeFields* nf = (JLinkedHashMapNodeFields*)(node + 1);
+  if (nf->prev)
+    ((JLinkedHashMapNodeFields*)(nf->prev + 1))->next = nf->next;
+  else
+    b->head = nf->next;
+  if (nf->next)
+    ((JLinkedHashMapNodeFields*)(nf->next + 1))->prev = nf->prev;
+  else
+    b->tail = nf->prev;
+  return nf->val;
+}
+static int32_t jvmLhmSize(void* m) { return jvmHmSize(lhmBody(m)->map); }
+static void jvmLhmClear(void* m) {
+  JLinkedHashMapFields* b = lhmBody(m);
+  jvmHmClear(b->map);
+  b->head = b->tail = nullptr;
+}
+static void* jvmLhmExtractList(void* m, bool takeVals) {
+  JLinkedHashMapFields* b = lhmBody(m);
+  JHeader* list = jvmNewObjRaw(gRt->clsArrayList);
+  jvmAlInit(list, jvmHmSize(b->map));
+  for (JHeader* cur = b->head; cur;) {
+    JLinkedHashMapNodeFields* nf = (JLinkedHashMapNodeFields*)(cur + 1);
+    jvmAlAdd(list, takeVals ? nf->val : nf->key);
+    cur = nf->next;
+  }
+  return list;
+}
+
+static JHeader* lhsMap(void* s) {
+  if (!s)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JTreeSetFields* f = (JTreeSetFields*)((JHeader*)s + 1);
+  if (!f->map) {
+    f->map = jvmNewObjRaw(gRt->clsLinkedHashMap);
+    jvmLhmInit(f->map, 16);
+  }
+  return f->map;
+}
+static int32_t jvmLhsAdd(void* s, void* e) {
+  JHeader* m = lhsMap(s);
+  int32_t prev = jvmLhmSize(m);
+  jvmLhmPut(m, e, m);
+  return jvmLhmSize(m) > prev ? 1 : 0;
+}
+static int32_t jvmLhsContains(void* s, void* e) { return jvmLhmContainsKey(lhsMap(s), e); }
+static int32_t jvmLhsRemove(void* s, void* e) {
+  JHeader* m = lhsMap(s);
+  int32_t prev = jvmLhmSize(m);
+  jvmLhmRemove(m, e);
+  return jvmLhmSize(m) < prev ? 1 : 0;
+}
+static int32_t jvmLhsSize(void* s) { return jvmLhmSize(lhsMap(s)); }
+static void jvmLhsClear(void* s) { jvmLhmClear(lhsMap(s)); }
+static void* jvmLhsIterator(void* s) { return jvmAlIterator(jvmLhmExtractList(lhsMap(s), false)); }
+
+static JHeader* tsMap(void* s) {
+  if (!s)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JTreeSetFields* f = (JTreeSetFields*)((JHeader*)s + 1);
+  if (!f->map)
+    f->map = jvmNewObjRaw(gRt->clsTreeMap);
+  return f->map;
+}
+static int32_t jvmTsAdd(void* s, void* e) {
+  JHeader* m = tsMap(s);
+  int32_t prev = tmBody(m)->size;
+  jvmTmPut(m, e, m);
+  return tmBody(m)->size > prev ? 1 : 0;
+}
+static int32_t jvmTsContains(void* s, void* e) { return tmFindNode(tsMap(s), e) ? 1 : 0; }
+static int32_t jvmTsRemove(void* s, void* e) {
+  JHeader* m = tsMap(s);
+  int32_t prev = tmBody(m)->size;
+  jvmTmRemove(m, e);
+  return tmBody(m)->size < prev ? 1 : 0;
+}
+static int32_t jvmTsSize(void* s) { return tmBody(tsMap(s))->size; }
+static void jvmTsClear(void* s) {
+  JHeader* m = tsMap(s);
+  tmBody(m)->root = nullptr;
+  tmBody(m)->size = 0;
+}
+static void* jvmTsIterator(void* s) { return jvmAlIterator(jvmTmExtractList(tsMap(s), false)); }
+
+// BitSet helpers
+static JBitSetFields* bsBody(void* p) {
+  if (!p)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  return (JBitSetFields*)((JHeader*)p + 1);
+}
+static void bsEnsureWords(JBitSetFields* b, int32_t nWords) {
+  int32_t cur = b->words ? b->words->len : 0;
+  if (nWords <= cur)
+    return;
+  int32_t ncap = std::max(nWords, std::max(cur * 2, 1));
+  JHeader* nw = (JHeader*)jvmNewArray(11, ncap);
+  if (cur > 0)
+    memcpy(nw + 1, b->words + 1, (size_t)cur * 8);
+  b->words = nw;
+}
+static int32_t bsGet(void* p, int32_t idx) {
+  if (idx < 0)
+    jvmThrowNew("java/lang/IndexOutOfBoundsException", std::to_string(idx));
+  JBitSetFields* b = bsBody(p);
+  int32_t wi = idx >> 6;
+  if (!b->words || wi >= b->words->len)
+    return 0;
+  return (((const uint64_t*)(b->words + 1))[wi] & (1ULL << (idx& 63))) ? 1 : 0;
+}
+static void bsSet(void* p, int32_t idx, bool val) {
+  if (idx < 0)
+    jvmThrowNew("java/lang/IndexOutOfBoundsException", std::to_string(idx));
+  JBitSetFields* b = bsBody(p);
+  int32_t wi = idx >> 6;
+  if (val) {
+    bsEnsureWords(b, wi + 1);
+    ((uint64_t*)(b->words + 1))[wi] |= 1ULL << (idx & 63);
+  } else if (b->words && wi < b->words->len) {
+    ((uint64_t*)(b->words + 1))[wi] &= ~(1ULL << (idx & 63));
+  }
+}
+static int32_t bsCardinality(void* p) {
+  JBitSetFields* b = bsBody(p);
+  if (!b->words)
+    return 0;
+  const uint64_t* w = (const uint64_t*)(b->words + 1);
+  int32_t c = 0;
+  for (int32_t i = 0; i < b->words->len; i++)
+    c += __builtin_popcountll(w[i]);
+  return c;
+}
+static int32_t bsLength(void* p) {
+  JBitSetFields* b = bsBody(p);
+  if (!b->words)
+    return 0;
+  const uint64_t* w = (const uint64_t*)(b->words + 1);
+  for (int32_t i = b->words->len - 1; i >= 0; i--)
+    if (w[i])
+      return i * 64 + (64 - __builtin_clzll(w[i]));
+  return 0;
+}
+static int32_t bsNextBit(void* p, int32_t from, bool wantSet) {
+  if (from < 0)
+    jvmThrowNew("java/lang/IndexOutOfBoundsException", std::to_string(from));
+  JBitSetFields* b = bsBody(p);
+  int32_t nw = b->words ? b->words->len : 0;
+  const uint64_t* w = b->words ? (const uint64_t*)(b->words + 1) : nullptr;
+  int32_t wi = from >> 6;
+  if (wi >= nw)
+    return wantSet ? -1 : from;
+  uint64_t cur = (wantSet ? w[wi] : ~w[wi]) & (~0ULL << (from & 63));
+  while (true) {
+    if (cur)
+      return wi * 64 + __builtin_ctzll(cur);
+    if (++wi >= nw)
+      return wantSet ? -1 : nw * 64;
+    cur = wantSet ? w[wi] : ~w[wi];
+  }
+}
+static std::string bsToStdString(void* p) {
+  std::string s = "{";
+  bool first = true;
+  for (int32_t i = bsNextBit(p, 0, true); i >= 0; i = bsNextBit(p, i + 1, true)) {
+    if (!first)
+      s += ", ";
+    first = false;
+    s += std::to_string(i);
+  }
+  s.push_back('}');
+  return s;
+}
+static bool bsEquals(void* a, void* b) {
+  int32_t la = bsLength(a), lb = bsLength(b);
+  if (la != lb)
+    return false;
+  int32_t nw = (la + 63) >> 6;
+  const uint64_t* wa = bsBody(a)->words ? (const uint64_t*)(bsBody(a)->words + 1) : nullptr;
+  const uint64_t* wb = bsBody(b)->words ? (const uint64_t*)(bsBody(b)->words + 1) : nullptr;
+  for (int32_t i = 0; i < nw; i++)
+    if (wa[i] != wb[i])
+      return false;
+  return true;
+}
+
+// Base64 (RFC 4648)
+static std::string base64EncodeBytes(const uint8_t* data, size_t n, bool isUrl, bool doPad) {
+  static constexpr char kStd[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  static constexpr char kUrl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const char* tbl = isUrl ? kUrl : kStd;
+  std::string out;
+  out.reserve(((n + 2) / 3) * 4);
+  for (size_t i = 0; i < n; i += 3) {
+    uint32_t b0 = data[i];
+    uint32_t b1 = i + 1 < n ? data[i + 1] : 0;
+    uint32_t b2 = i + 2 < n ? data[i + 2] : 0;
+    uint32_t v = (b0 << 16) | (b1 << 8) | b2;
+    out.push_back(tbl[(v >> 18) & 63]);
+    out.push_back(tbl[(v >> 12) & 63]);
+    if (i + 1 < n)
+      out.push_back(tbl[(v >> 6) & 63]);
+    else if (doPad)
+      out.push_back('=');
+    if (i + 2 < n)
+      out.push_back(tbl[v & 63]);
+    else if (doPad)
+      out.push_back('=');
+  }
+  return out;
+}
+static std::vector<uint8_t> base64DecodeBytes(const uint8_t* data, size_t n, bool isUrl) {
+  auto decChar = [isUrl](uint8_t c) -> int {
+    if (c >= 'A' && c <= 'Z')
+      return c - 'A';
+    if (c >= 'a' && c <= 'z')
+      return c - 'a' + 26;
+    if (c >= '0' && c <= '9')
+      return c - '0' + 52;
+    if (!isUrl && c == '+')
+      return 62;
+    if (!isUrl && c == '/')
+      return 63;
+    if (isUrl && c == '-')
+      return 62;
+    if (isUrl && c == '_')
+      return 63;
+    return -1;
+  };
+  std::vector<uint8_t> out;
+  out.reserve((n * 3) / 4);
+  uint32_t acc = 0;
+  int bits = 0;
+  for (size_t i = 0; i < n; i++) {
+    uint8_t c = data[i];
+    if (c == '=')
+      break;
+    int v = decChar(c);
+    if (v < 0)
+      jvmThrowNew("java/lang/IllegalArgumentException", "Illegal base64 character");
+    acc = (acc << 6) | (uint32_t)v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back((uint8_t)((acc >> bits) & 0xffu));
+    }
+  }
+  return out;
+}
+
+// Scanner helpers
+static JScannerFields* scBody(void* p) {
+  if (!p)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  return (JScannerFields*)((JHeader*)p + 1);
+}
+static bool scIsDefaultWs(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+static bool scNextTokenBounds(JScannerFields* sc, int32_t& tokStart, int32_t& tokEnd, int32_t& nextPos) {
+  if (!sc->src)
+    return false;
+  const char* s = jstrData(sc->src);
+  int32_t n = sc->src->len;
+  int32_t p = sc->pos;
+  if (!sc->delim) {
+    while (p < n && scIsDefaultWs(s[p]))
+      p++;
+    if (p >= n)
+      return false;
+    tokStart = p;
+    while (p < n && !scIsDefaultWs(s[p]))
+      p++;
+    tokEnd = nextPos = p;
+    return true;
+  }
+  // Custom regex delimiter
+  std::string pat = jstrToStd(sc->delim);
+  RxCompiler comp{pat, 0, {}, true};
+  if (!comp.compile(0))
+    jvmThrowNew("java/util/regex/PatternSyntaxException", pat);
+  const RxProg& prog = comp.prog;
+  std::vector<int32_t> slots((size_t)(prog.numGroups + 1) * 2, -1);
+  // Skip leading delimiters
+  while (p < n) {
+    std::fill(slots.begin(), slots.end(), -1);
+    if (rxMatchAt(prog, s, (size_t)n, (size_t)p, false, slots) && slots[1] > p)
+      p = slots[1];
+    else
+      break;
+  }
+  if (p >= n)
+    return false;
+  tokStart = p;
+  for (int32_t i = p; i < n; i++) {
+    std::fill(slots.begin(), slots.end(), -1);
+    if (rxMatchAt(prog, s, (size_t)n, (size_t)i, false, slots) && slots[1] > i) {
+      tokEnd = i;
+      nextPos = slots[1];
+      return true;
+    }
+  }
+  tokEnd = nextPos = n;
+  return true;
+}
+
+// --- java/math/BigDecimal (built on VmBigInt + scale) ---
+
+struct JBigDecFields {
+  JHeader* intVal;
+  int32_t scale;
+};
+static_assert(offsetof(JBigDecFields, intVal) == 0 && offsetof(JBigDecFields, scale) == 8, "JBigDecFields");
+
+static JBigDecFields* bdBody(void* p) {
+  if (!p)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  return (JBigDecFields*)((JHeader*)p + 1);
+}
+static VmBigInt bdPow10(int32_t n) {
+  return n <= 0 ? VmBigInt::fromI64(1) : VmBigInt::pow(VmBigInt::fromI64(10), (uint64_t)n);
+}
+static JHeader* bdMake(const VmBigInt& iv, int32_t scale) {
+  JHeader* h = jvmNewObjRaw(gRt->clsBigDecimal);
+  JBigDecFields* b = (JBigDecFields*)(h + 1);
+  b->intVal = biFromVm(iv);
+  b->scale = scale;
+  return h;
+}
+static VmBigInt bdUnscaled(void* p) {
+  JBigDecFields* b = bdBody(p);
+  return b->intVal ? biToVm(b->intVal) : VmBigInt{};
+}
+static void bdInitFromString(void* obj, const std::string& raw) {
+  if (raw.empty())
+    jvmThrowNew("java/lang/NumberFormatException", "empty BigDecimal");
+  size_t i = 0;
+  bool neg = false;
+  if (raw[i] == '+' || raw[i] == '-') {
+    neg = raw[i] == '-';
+    i++;
+  }
+  std::string digits;
+  int32_t scale = 0;
+  bool seenDot = false, seenDigit = false;
+  while (i < raw.size() && raw[i] != 'e' && raw[i] != 'E') {
+    if (raw[i] == '.') {
+      if (seenDot)
+        jvmThrowNew("java/lang/NumberFormatException", raw);
+      seenDot = true;
+    } else if (raw[i] >= '0' && raw[i] <= '9') {
+      digits.push_back(raw[i]);
+      seenDigit = true;
+      if (seenDot)
+        scale++;
+    } else {
+      jvmThrowNew("java/lang/NumberFormatException", raw);
+    }
+    i++;
+  }
+  if (!seenDigit)
+    jvmThrowNew("java/lang/NumberFormatException", raw);
+  if (i < raw.size() && (raw[i] == 'e' || raw[i] == 'E')) {
+    i++;
+    char* end = nullptr;
+    long exp = strtol(raw.c_str() + i, &end, 10);
+    if (end == raw.c_str() + i || *end != '\0')
+      jvmThrowNew("java/lang/NumberFormatException", raw);
+    scale -= (int32_t)exp;
+  }
+  bool ok = true;
+  VmBigInt iv = VmBigInt::fromStr((neg ? "-" : "") + digits, 10, &ok);
+  if (!ok)
+    jvmThrowNew("java/lang/NumberFormatException", raw);
+  JBigDecFields* b = bdBody(obj);
+  b->intVal = biFromVm(iv);
+  b->scale = scale;
+}
+static VmBigInt bdDivRound(const VmBigInt& num, const VmBigInt& den, int32_t rm) {
+  VmBigInt q, r;
+  if (!VmBigInt::divMod(num, den, q, r))
+    jvmThrowNew("java/lang/ArithmeticException", "Division by zero");
+  if (r.isZero())
+    return q;
+  if (rm == 7)  // UNNECESSARY
+    jvmThrowNew("java/lang/ArithmeticException", "Rounding necessary");
+  bool resNeg = (num.neg != den.neg);
+  bool inc = false;
+  if (rm == 0)  // UP
+    inc = true;
+  else if (rm == 1)  // DOWN
+    inc = false;
+  else if (rm == 2)  // CEILING
+    inc = !resNeg;
+  else if (rm == 3)  // FLOOR
+    inc = resNeg;
+  else {
+    VmBigInt r2 = VmBigInt::mul(VmBigInt::abs(r), VmBigInt::fromI64(2));
+    int cmp = VmBigInt::cmp(r2, VmBigInt::abs(den));
+    if (cmp > 0)
+      inc = true;
+    else if (cmp == 0) {
+      if (rm == 4)  // HALF_UP
+        inc = true;
+      else if (rm == 5)  // HALF_DOWN
+        inc = false;
+      else if (rm == 6)  // HALF_EVEN
+        inc = (!q.d.empty() && (q.d[0] & 1u) != 0);
+    }
+  }
+  if (inc) {
+    VmBigInt one = VmBigInt::fromI64(1);
+    if (resNeg) {
+      q = VmBigInt::sub(q, one);
+      if (!q.isZero())
+        q.neg = true;
+    } else {
+      q = VmBigInt::add(q, one);
+    }
+  }
+  return q;
+}
+static JHeader* bdSetScale(void* p, int32_t newScale, int32_t rm) {
+  JBigDecFields* b = bdBody(p);
+  VmBigInt u = bdUnscaled(p);
+  if (newScale == b->scale)
+    return (JHeader*)p;
+  if (newScale > b->scale)
+    return bdMake(VmBigInt::mul(u, bdPow10(newScale - b->scale)), newScale);
+  return bdMake(bdDivRound(u, bdPow10(b->scale - newScale), rm), newScale);
+}
+static JHeader* bdAddSub(void* a, void* b, bool isSub) {
+  JBigDecFields *ba = bdBody(a), *bb = bdBody(b);
+  VmBigInt ua = bdUnscaled(a), ub = bdUnscaled(b);
+  int32_t sc = std::max(ba->scale, bb->scale);
+  if (ba->scale < sc)
+    ua = VmBigInt::mul(ua, bdPow10(sc - ba->scale));
+  if (bb->scale < sc)
+    ub = VmBigInt::mul(ub, bdPow10(sc - bb->scale));
+  return bdMake(isSub ? VmBigInt::sub(ua, ub) : VmBigInt::add(ua, ub), sc);
+}
+static JHeader* bdDivide(void* a, void* b, int32_t targetScale, int32_t rm) {
+  JBigDecFields *ba = bdBody(a), *bb = bdBody(b);
+  VmBigInt ua = bdUnscaled(a), ub = bdUnscaled(b);
+  int32_t diff = targetScale - (ba->scale - bb->scale);
+  if (diff > 0)
+    ua = VmBigInt::mul(ua, bdPow10(diff));
+  else if (diff < 0)
+    ub = VmBigInt::mul(ub, bdPow10(-diff));
+  return bdMake(bdDivRound(ua, ub, rm), targetScale);
+}
+static int32_t jvmBigDecCompareTo(void* a, void* b) {
+  JBigDecFields *ba = bdBody(a), *bb = bdBody(b);
+  VmBigInt ua = bdUnscaled(a), ub = bdUnscaled(b);
+  int32_t sc = std::max(ba->scale, bb->scale);
+  if (ba->scale < sc)
+    ua = VmBigInt::mul(ua, bdPow10(sc - ba->scale));
+  if (bb->scale < sc)
+    ub = VmBigInt::mul(ub, bdPow10(sc - bb->scale));
+  return VmBigInt::cmp(ua, ub);
+}
+static std::string jvmBigDecToPlainString(void* p) {
+  JBigDecFields* b = bdBody(p);
+  VmBigInt u = bdUnscaled(p);
+  bool neg = u.neg;
+  u.neg = false;
+  std::string s = u.toStr(10);
+  if (b->scale == 0)
+    return (neg && !u.isZero() ? "-" : "") + s;
+  if (b->scale < 0) {
+    if (!u.isZero())
+      s.append((size_t)(-b->scale), '0');
+    return (neg && !u.isZero() ? "-" : "") + s;
+  }
+  if ((int32_t)s.size() <= b->scale)
+    s = "0." + std::string((size_t)(b->scale - (int32_t)s.size()), '0') + s;
+  else
+    s.insert(s.size() - (size_t)b->scale, 1, '.');
+  return (neg && !u.isZero() ? "-" : "") + s;
+}
+static std::string jvmBigDecToString(void* p) {
+  JBigDecFields* b = bdBody(p);
+  VmBigInt u = bdUnscaled(p);
+  bool neg = u.neg;
+  u.neg = false;
+  std::string d = u.toStr(10);
+  int64_t adj = -(int64_t)b->scale + ((int64_t)d.size() - 1);
+  if (b->scale >= 0 && adj >= -6)
+    return jvmBigDecToPlainString(p);
+  std::string out = (neg && !u.isZero() ? "-" : "");
+  out.push_back(d[0]);
+  if (d.size() > 1) {
+    out.push_back('.');
+    out.append(d.substr(1));
+  }
+  if (adj != 0) {
+    out.push_back('E');
+    if (adj > 0)
+      out.push_back('+');
+    out += std::to_string((long long)adj);
+  }
+  return out;
+}
+static double jvmBigDecDoubleValue(void* p) {
+  std::string s = jvmBigDecToString(p);
+  return strtod(s.c_str(), nullptr);
+}
+static int64_t jvmBigDecLongValue(void* p) {
+  JHeader* scaled = bdSetScale(p, 0, 1);  // DOWN (truncate toward zero)
+  return bdUnscaled(scaled).toI64();
+}
+
+// --- java/util/zip (CRC32, Adler32, GZIPInputStream, GZIPOutputStream) ---
+
+static uint32_t crc32Update(uint32_t crc, const uint8_t* data, size_t n) {
+  static const std::array<uint32_t, 256> kTbl = []() {
+    std::array<uint32_t, 256> t{};
+    for (uint32_t i = 0; i < 256; i++) {
+      uint32_t c = i;
+      for (int k = 0; k < 8; k++)
+        c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+      t[i] = c;
+    }
+    return t;
+  }();
+  uint32_t c = ~crc;
+  for (size_t i = 0; i < n; i++)
+    c = kTbl[(c ^ data[i]) & 0xffu] ^ (c >> 8);
+  return ~c;
+}
+static uint32_t adler32Update(uint32_t adler, const uint8_t* data, size_t n) {
+  uint32_t s1 = adler & 0xffffu, s2 = (adler >> 16) & 0xffffu;
+  for (size_t i = 0; i < n; i++) {
+    s1 = (s1 + data[i]) % 65521u;
+    s2 = (s2 + s1) % 65521u;
+  }
+  return (s2 << 16) | s1;
+}
+
+struct JGzipInFields {
+  JHeader* buf;
+  JHeader* in;
+  int32_t pos;
+  int32_t count;
+};
+struct JGzipOutFields {
+  JHeader* buf;
+  JHeader* out;
+  int32_t count;
+  uint8_t finished;
+};
+static_assert(offsetof(JGzipInFields, pos) == 16 && offsetof(JGzipOutFields, count) == 16, "JGzip");
+
+static void jvmGzipInInit(void* gz, void* inStream) {
+  if (!inStream)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JGzipInFields* g = (JGzipInFields*)((JHeader*)gz + 1);
+  g->in = (JHeader*)inStream;
+  std::vector<uint8_t> raw;
+  int32_t ch;
+  while ((ch = jvmStreamReadByte(inStream)) >= 0)
+    raw.push_back((uint8_t)ch);
+  if (raw.size() < 18 || raw[0] != 0x1f || raw[1] != 0x8b || raw[2] != 8)
+    jvmThrowNew("java/io/IOException", "Not in GZIP format");
+  uint8_t flg = raw[3];
+  size_t pos = 10;
+  if (flg & 4) {
+    if (pos + 2 > raw.size())
+      jvmThrowNew("java/io/IOException", "Truncated GZIP FEXTRA");
+    uint16_t xlen = rdLE16(raw.data() + pos);
+    pos += 2 + xlen;
+  }
+  if (flg & 8) {
+    while (pos < raw.size() && raw[pos] != 0)
+      pos++;
+    pos++;
+  }
+  if (flg & 16) {
+    while (pos < raw.size() && raw[pos] != 0)
+      pos++;
+    pos++;
+  }
+  if (flg & 2)
+    pos += 2;
+  if (pos + 8 > raw.size())
+    jvmThrowNew("java/io/IOException", "Truncated GZIP stream");
+  std::vector<uint8_t> plain;
+  if (!inflateRaw(raw.data() + pos, raw.size() - pos - 8, plain))
+    jvmThrowNew("java/io/IOException", "Corrupt GZIP DEFLATE data");
+  uint32_t wantCrc = rdLE32(raw.data() + raw.size() - 8);
+  uint32_t wantSize = rdLE32(raw.data() + raw.size() - 4);
+  if (crc32Update(0, plain.data(), plain.size()) != wantCrc || (uint32_t)plain.size() != wantSize)
+    jvmThrowNew("java/io/IOException", "GZIP CRC32/size mismatch");
+  g->buf = (JHeader*)jvmNewArray(8, (int32_t)plain.size());
+  if (!plain.empty())
+    memcpy(g->buf + 1, plain.data(), plain.size());
+  g->pos = 0;
+  g->count = (int32_t)plain.size();
+}
+static int32_t jvmGzipReadByte(void* s) {
+  JGzipInFields* g = (JGzipInFields*)((JHeader*)s + 1);
+  if (!g->buf || g->pos >= g->count)
+    return -1;
+  return ((const uint8_t*)(g->buf + 1))[g->pos++];
+}
+static int32_t jvmGzipReadBuf(void* s, uint8_t* dst, int32_t len) {
+  JGzipInFields* g = (JGzipInFields*)((JHeader*)s + 1);
+  if (!g->buf || g->pos >= g->count)
+    return -1;
+  int32_t n = std::min(len, g->count - g->pos);
+  memcpy(dst, (const uint8_t*)(g->buf + 1) + g->pos, (size_t)n);
+  g->pos += n;
+  return n;
+}
+
+// RFC 1951 fixed-Huffman + LZ77 DEFLATE encoder for GZIPOutputStream
+static void deflateFixed(const uint8_t* src, size_t n, std::vector<uint8_t>& out) {
+  uint32_t bitBuf = 0;
+  int bitCnt = 0;
+  auto putBits = [&](uint32_t v, int nb) {
+    bitBuf |= v << bitCnt;
+    bitCnt += nb;
+    while (bitCnt >= 8) {
+      out.push_back((uint8_t)(bitBuf & 0xffu));
+      bitBuf >>= 8;
+      bitCnt -= 8;
+    }
+  };
+  auto putHuff = [&](uint32_t code, int nb) {
+    uint32_t rev = 0;
+    for (int i = 0; i < nb; i++)
+      rev = (rev << 1) | ((code >> i) & 1u);
+    putBits(rev, nb);
+  };
+  auto emitLit = [&](int sym) {
+    if (sym <= 143)
+      putHuff((uint32_t)(48 + sym), 8);
+    else if (sym <= 255)
+      putHuff((uint32_t)(400 + (sym - 144)), 9);
+    else if (sym <= 279)
+      putHuff((uint32_t)(sym - 256), 7);
+    else
+      putHuff((uint32_t)(192 + (sym - 280)), 8);
+  };
+  static constexpr uint16_t kLB[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+  static constexpr uint8_t kLE[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+  static constexpr uint16_t kDB[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+  static constexpr uint8_t kDE[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+  putBits(1, 1);  // BFINAL = 1
+  putBits(1, 2);  // BTYPE = 01 (fixed Huffman)
+  std::vector<int32_t> head(4096, -1);
+  for (size_t i = 0; i < n;) {
+    size_t bestLen = 0, bestDist = 0;
+    if (i + 3 <= n) {
+      uint32_t h = (((uint32_t)src[i] << 8) ^ ((uint32_t)src[i + 1] << 4) ^ src[i + 2]) & 4095u;
+      int32_t prev = head[h];
+      head[h] = (int32_t)i;
+      if (prev >= 0 && i - (size_t)prev <= 32768) {
+        size_t maxL = std::min<size_t>(258, n - i);
+        size_t l = 0;
+        while (l < maxL && src[(size_t)prev + l] == src[i + l])
+          l++;
+        if (l >= 3) {
+          bestLen = l;
+          bestDist = i - (size_t)prev;
+        }
+      }
+    }
+    if (bestLen >= 3) {
+      int li = 28;
+      while (li > 0 && kLB[li] > bestLen)
+        li--;
+      emitLit(257 + li);
+      if (kLE[li])
+        putBits((uint32_t)(bestLen - kLB[li]), kLE[li]);
+      int di = 29;
+      while (di > 0 && kDB[di] > bestDist)
+        di--;
+      putHuff((uint32_t)di, 5);
+      if (kDE[di])
+        putBits((uint32_t)(bestDist - kDB[di]), kDE[di]);
+      i += bestLen;
+    } else {
+      emitLit(src[i++]);
+    }
+  }
+  emitLit(256);
+  if (bitCnt > 0)
+    out.push_back((uint8_t)(bitBuf & 0xffu));
+}
+
+static void jvmGzipWriteBytes(void* s, const uint8_t* data, size_t len) {
+  JGzipOutFields* g = (JGzipOutFields*)((JHeader*)s + 1);
+  if (!len)
+    return;
+  int32_t need = g->count + (int32_t)len;
+  int32_t cap = g->buf ? g->buf->len : 0;
+  if (need > cap) {
+    int32_t ncap = std::max(std::max(cap * 2, 64), need);
+    JHeader* nb = (JHeader*)jvmNewArray(8, ncap);
+    if (g->buf && g->count > 0)
+      memcpy(nb + 1, g->buf + 1, (size_t)g->count);
+    g->buf = nb;
+  }
+  memcpy((uint8_t*)(g->buf + 1) + g->count, data, len);
+  g->count += (int32_t)len;
+}
+static void jvmGzipFinish(void* s) {
+  JGzipOutFields* g = (JGzipOutFields*)((JHeader*)s + 1);
+  if (g->finished)
+    return;
+  g->finished = 1;
+  const uint8_t* raw = g->buf ? (const uint8_t*)(g->buf + 1) : nullptr;
+  size_t n = (size_t)g->count;
+  std::vector<uint8_t> out = {0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff};
+  deflateFixed(raw, n, out);
+  uint32_t crc = crc32Update(0, raw, n);
+  uint32_t isz = (uint32_t)n;
+  for (int i = 0; i < 4; i++)
+    out.push_back((uint8_t)((crc >> (8 * i)) & 0xffu));
+  for (int i = 0; i < 4; i++)
+    out.push_back((uint8_t)((isz >> (8 * i)) & 0xffu));
+  if (g->out)
+    jvmStreamWriteBytes(g->out, out.data(), out.size());
+}
+
+// --- java/util/stream (Stream, IntStream, LongStream, DoubleStream, Collectors, SummaryStatistics) ---
+
+enum StreamOp : int32_t {
+  SOP_EMPTY = 0,
+  SOP_ARR_REF,
+  SOP_ARR_INT,
+  SOP_ARR_LONG,
+  SOP_ARR_DBL,
+  SOP_RANGE_INT,
+  SOP_RANGE_LONG,
+  SOP_ITERATE,
+  SOP_GENERATE,
+  SOP_CONCAT,
+  SOP_FILTER,
+  SOP_MAP,
+  SOP_FLATMAP,
+  SOP_DISTINCT,
+  SOP_SORTED,
+  SOP_PEEK,
+  SOP_LIMIT,
+  SOP_SKIP,
+  SOP_MAP_TO_INT,
+  SOP_MAP_TO_LONG,
+  SOP_MAP_TO_DBL,
+  SOP_MAP_TO_OBJ,
+  SOP_BOXED,
+  SOP_AS_LONG,
+  SOP_AS_DBL,
+};
+
+enum StreamElemKind : int32_t {
+  SE_REF = 0,
+  SE_INT = 1,
+  SE_LONG = 2,
+  SE_DBL = 3,
+};
+
+struct JStreamFields {
+  JHeader* prev;
+  JHeader* srcObj;
+  JHeader* fn1;
+  JHeader* fn2;
+  int64_t param1;
+  int64_t param2;
+  int32_t opKind;
+  int32_t elemKind;
+};
+struct JCollectorFields {
+  JHeader* fn1;
+  JHeader* fn2;
+  JHeader* fn3;
+  JHeader* downstream;
+  JHeader* delim;
+  JHeader* prefix;
+  JHeader* suffix;
+  int32_t kind;
+};
+struct JIntSummaryFields {
+  int64_t count;
+  int64_t sum;
+  int32_t min;
+  int32_t max;
+};
+struct JLongSummaryFields {
+  int64_t count;
+  int64_t sum;
+  int64_t min;
+  int64_t max;
+};
+struct JDoubleSummaryFields {
+  int64_t count;
+  double sum;
+  double min;
+  double max;
+};
+struct JOptIntFields {
+  int32_t value;
+  uint8_t present;
+};
+struct JOptLongFields {
+  int64_t value;
+  uint8_t present;
+};
+struct JOptDoubleFields {
+  double value;
+  uint8_t present;
+};
+struct JMapEntryFields {
+  JHeader* key;
+  JHeader* val;
+};
+static_assert(offsetof(JStreamFields, elemKind) == 52 && offsetof(JCollectorFields, kind) == 56, "Stream/Collector");
+static_assert(offsetof(JIntSummaryFields, max) == 20 && offsetof(JDoubleSummaryFields, max) == 24, "SummaryStats");
+static_assert(offsetof(JOptIntFields, present) == 4 && offsetof(JOptDoubleFields, present) == 8, "OptPrim");
+
+static JClass* streamClassForKind(int32_t ek) {
+  return ek == SE_INT ? gRt->clsIntStream : ek == SE_LONG ? gRt->clsLongStream
+                                        : ek == SE_DBL    ? gRt->clsDoubleStream
+                                                          : gRt->clsStream;
+}
+static JHeader* makeStream(int32_t op, int32_t ek, JHeader* prev = nullptr, JHeader* src = nullptr,
+                           JHeader* fn1 = nullptr, JHeader* fn2 = nullptr, int64_t p1 = 0, int64_t p2 = 0) {
+  JHeader* h = jvmNewObjRaw(streamClassForKind(ek));
+  JStreamFields* f = (JStreamFields*)(h + 1);
+  f->prev = prev;
+  f->srcObj = src;
+  f->fn1 = fn1;
+  f->fn2 = fn2;
+  f->param1 = p1;
+  f->param2 = p2;
+  f->opKind = op;
+  f->elemKind = ek;
+  return h;
+}
+static JHeader* jvmStreamFromRefArray(JHeader* arr) {
+  return makeStream(SOP_ARR_REF, SE_REF, nullptr, arr, nullptr, nullptr, 0, arr ? arr->len : 0);
+}
+static JHeader* makeOptRef(void* val) {
+  JHeader* o = jvmNewObjRaw(gRt->clsOptional);
+  memcpy(o + 1, &val, sizeof(val));
+  return o;
+}
+static JHeader* makeOptInt(bool pres, int32_t v) {
+  JHeader* o = jvmNewObjRaw(gRt->clsOptionalInt);
+  JOptIntFields* f = (JOptIntFields*)(o + 1);
+  f->value = v;
+  f->present = pres ? 1 : 0;
+  return o;
+}
+static JHeader* makeOptLong(bool pres, int64_t v) {
+  JHeader* o = jvmNewObjRaw(gRt->clsOptionalLong);
+  JOptLongFields* f = (JOptLongFields*)(o + 1);
+  f->value = v;
+  f->present = pres ? 1 : 0;
+  return o;
+}
+static JHeader* makeOptDouble(bool pres, double v) {
+  JHeader* o = jvmNewObjRaw(gRt->clsOptionalDouble);
+  JOptDoubleFields* f = (JOptDoubleFields*)(o + 1);
+  f->value = v;
+  f->present = pres ? 1 : 0;
+  return o;
+}
+static JHeader* makeMapEntry(void* k, void* v) {
+  JHeader* e = jvmNewObjRaw(gRt->clsMapEntry);
+  JMapEntryFields* f = (JMapEntryFields*)(e + 1);
+  f->key = (JHeader*)k;
+  f->val = (JHeader*)v;
+  return e;
+}
+
+// Functional-interface call helpers for Stream/Collections/Concurrent
+static uint64_t callFn1(void* fn, const char* mn, const char* md, uint64_t a1) {
+  uint64_t args[2] = {(uint64_t)(uintptr_t)fn, a1};
+  return jvmInvokeVirtualRaw(fn, mn, md, args, 2);
+}
+static uint64_t callFn2(void* fn, const char* mn, const char* md, uint64_t a1, uint64_t a2) {
+  uint64_t args[3] = {(uint64_t)(uintptr_t)fn, a1, a2};
+  return jvmInvokeVirtualRaw(fn, mn, md, args, 3);
+}
+static uint64_t callFn0(void* fn, const char* mn, const char* md) {
+  uint64_t a0 = (uint64_t)(uintptr_t)fn;
+  return jvmInvokeVirtualRaw(fn, mn, md, &a0, 1);
+}
+
+// Lazy push-pipeline evaluator with short-circuiting (return false to stop).
+__attribute__((noinline)) static bool evalStreamPipelineRaw(JHeader* streamObj, bool (*sink)(void*, JVal), void* sinkCtx) {
+  std::vector<JStreamFields*> stages;
+  for (JHeader* cur = streamObj; cur;) {
+    JStreamFields* f = (JStreamFields*)(cur + 1);
+    stages.push_back(f);
+    cur = f->prev;
+  }
+  std::reverse(stages.begin(), stages.end());
+  size_t nStages = stages.size();
+
+  struct StageState {
+    int64_t count = 0;
+    std::vector<JVal> buf;
+    std::unordered_set<uint64_t> seenPrim;
+    std::vector<void*> seenRef;
+  };
+  std::vector<StageState> st(nStages);
+
+  auto emit = [&](auto&& self, size_t idx, JVal v) -> bool {
+    if (idx >= nStages)
+      return sink(sinkCtx, v);
+    JStreamFields* f = stages[idx];
+    StageState& s = st[idx];
+    int32_t inKind = idx > 0 ? stages[idx - 1]->elemKind : f->elemKind;
+    switch (f->opKind) {
+    case SOP_FILTER: {
+      bool pass = false;
+      if (inKind == SE_INT)
+        pass = callFn1(f->fn1, "test", "(I)Z", v.u) != 0;
+      else if (inKind == SE_LONG)
+        pass = callFn1(f->fn1, "test", "(J)Z", v.u) != 0;
+      else if (inKind == SE_DBL)
+        pass = callFn1(f->fn1, "test", "(D)Z", v.u) != 0;
+      else
+        pass = callFn1(f->fn1, "test", "(Ljava/lang/Object;)Z", v.u) != 0;
+      return pass ? self(self, idx + 1, v) : true;
+    }
+    case SOP_MAP: {
+      JVal nv;
+      if (inKind == SE_INT)
+        nv = JVal::ofInt((int32_t)callFn1(f->fn1, "applyAsInt", "(I)I", v.u));
+      else if (inKind == SE_LONG)
+        nv = JVal::ofLong((int64_t)callFn1(f->fn1, "applyAsLong", "(J)J", v.u));
+      else if (inKind == SE_DBL)
+        nv = JVal{callFn1(f->fn1, "applyAsDouble", "(D)D", v.u), JT_DOUBLE};
+      else
+        nv = JVal::ofRef((void*)(uintptr_t)callFn1(f->fn1, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", v.u));
+      return self(self, idx + 1, nv);
+    }
+    case SOP_MAP_TO_INT: {
+      int32_t r = inKind == SE_LONG  ? (int32_t)callFn1(f->fn1, "applyAsInt", "(J)I", v.u)
+                  : inKind == SE_DBL ? (int32_t)callFn1(f->fn1, "applyAsInt", "(D)I", v.u)
+                                     : (int32_t)callFn1(f->fn1, "applyAsInt", "(Ljava/lang/Object;)I", v.u);
+      return self(self, idx + 1, JVal::ofInt(r));
+    }
+    case SOP_MAP_TO_LONG: {
+      int64_t r = inKind == SE_INT   ? (int64_t)callFn1(f->fn1, "applyAsLong", "(I)J", v.u)
+                  : inKind == SE_DBL ? (int64_t)callFn1(f->fn1, "applyAsLong", "(D)J", v.u)
+                                     : (int64_t)callFn1(f->fn1, "applyAsLong", "(Ljava/lang/Object;)J", v.u);
+      return self(self, idx + 1, JVal::ofLong(r));
+    }
+    case SOP_MAP_TO_DBL: {
+      uint64_t r = inKind == SE_INT    ? callFn1(f->fn1, "applyAsDouble", "(I)D", v.u)
+                   : inKind == SE_LONG ? callFn1(f->fn1, "applyAsDouble", "(J)D", v.u)
+                                       : callFn1(f->fn1, "applyAsDouble", "(Ljava/lang/Object;)D", v.u);
+      return self(self, idx + 1, JVal{r, JT_DOUBLE});
+    }
+    case SOP_MAP_TO_OBJ: {
+      void* r = inKind == SE_INT    ? (void*)(uintptr_t)callFn1(f->fn1, "apply", "(I)Ljava/lang/Object;", v.u)
+                : inKind == SE_LONG ? (void*)(uintptr_t)callFn1(f->fn1, "apply", "(J)Ljava/lang/Object;", v.u)
+                                    : (void*)(uintptr_t)callFn1(f->fn1, "apply", "(D)Ljava/lang/Object;", v.u);
+      return self(self, idx + 1, JVal::ofRef(r));
+    }
+    case SOP_BOXED: {
+      void* b = inKind == SE_INT    ? jvmBoxInt(v.i())
+                : inKind == SE_LONG ? jvmBoxLong(v.l())
+                                    : jvmBoxDouble(v.d());
+      return self(self, idx + 1, JVal::ofRef(b));
+    }
+    case SOP_AS_LONG:
+      return self(self, idx + 1, JVal::ofLong((int64_t)v.i()));
+    case SOP_AS_DBL:
+      return self(self, idx + 1, JVal::ofDouble(inKind == SE_INT ? (double)v.i() : (double)v.l()));
+    case SOP_PEEK: {
+      if (inKind == SE_INT)
+        callFn1(f->fn1, "accept", "(I)V", v.u);
+      else if (inKind == SE_LONG)
+        callFn1(f->fn1, "accept", "(J)V", v.u);
+      else if (inKind == SE_DBL)
+        callFn1(f->fn1, "accept", "(D)V", v.u);
+      else
+        callFn1(f->fn1, "accept", "(Ljava/lang/Object;)V", v.u);
+      return self(self, idx + 1, v);
+    }
+    case SOP_SKIP:
+      if (s.count < f->param1) {
+        s.count++;
+        return true;
+      }
+      return self(self, idx + 1, v);
+    case SOP_LIMIT:
+      if (s.count >= f->param1)
+        return false;
+      s.count++;
+      if (!self(self, idx + 1, v))
+        return false;
+      return s.count < f->param1;
+    case SOP_DISTINCT:
+      if (inKind == SE_REF) {
+        for (void* e : s.seenRef)
+          if (e == v.p() || (e && v.p() && jvmObjectEquals(e, v.p())))
+            return true;
+        s.seenRef.push_back(v.p());
+      } else {
+        if (!s.seenPrim.insert(v.u).second)
+          return true;
+      }
+      return self(self, idx + 1, v);
+    case SOP_SORTED:
+      s.buf.push_back(v);
+      return true;
+    case SOP_FLATMAP: {
+      JHeader* sub = nullptr;
+      if (inKind == SE_INT)
+        sub = (JHeader*)(uintptr_t)callFn1(f->fn1, "apply", "(I)Ljava/lang/Object;", v.u);
+      else if (inKind == SE_LONG)
+        sub = (JHeader*)(uintptr_t)callFn1(f->fn1, "apply", "(J)Ljava/lang/Object;", v.u);
+      else if (inKind == SE_DBL)
+        sub = (JHeader*)(uintptr_t)callFn1(f->fn1, "apply", "(D)Ljava/lang/Object;", v.u);
+      else
+        sub = (JHeader*)(uintptr_t)callFn1(f->fn1, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", v.u);
+      if (!sub)
+        return true;
+      struct SubCtx {
+        decltype(self)& fn;
+        size_t nextIdx;
+      } sctx{self, idx + 1};
+      return evalStreamPipelineRaw(
+          sub,
+          [](void* p, JVal sv) -> bool {
+            auto* c = (SubCtx*)p;
+            return c->fn(c->fn, c->nextIdx, sv);
+          },
+          &sctx);
+    }
+    default:
+      return self(self, idx + 1, v);
+    }
+  };
+
+  // Pre-check limit(0) right after source
+  bool ok = true;
+  JStreamFields* src = stages[0];
+  switch (src->opKind) {
+  case SOP_EMPTY:
+    break;
+  case SOP_ARR_REF:
+    if (src->srcObj) {
+      JHeader** el = (JHeader**)(src->srcObj + 1);
+      int64_t lo = std::max<int64_t>(0, src->param1), hi = std::min<int64_t>(src->srcObj->len, src->param2);
+      for (int64_t i = lo; i < hi && ok; i++)
+        ok = emit(emit, 1, JVal::ofRef(el[i]));
+    }
+    break;
+  case SOP_ARR_INT:
+    if (src->srcObj) {
+      const int32_t* el = (const int32_t*)(src->srcObj + 1);
+      int64_t lo = std::max<int64_t>(0, src->param1), hi = std::min<int64_t>(src->srcObj->len, src->param2);
+      for (int64_t i = lo; i < hi && ok; i++)
+        ok = emit(emit, 1, JVal::ofInt(el[i]));
+    }
+    break;
+  case SOP_ARR_LONG:
+    if (src->srcObj) {
+      const int64_t* el = (const int64_t*)(src->srcObj + 1);
+      int64_t lo = std::max<int64_t>(0, src->param1), hi = std::min<int64_t>(src->srcObj->len, src->param2);
+      for (int64_t i = lo; i < hi && ok; i++)
+        ok = emit(emit, 1, JVal::ofLong(el[i]));
+    }
+    break;
+  case SOP_ARR_DBL:
+    if (src->srcObj) {
+      const double* el = (const double*)(src->srcObj + 1);
+      int64_t lo = std::max<int64_t>(0, src->param1), hi = std::min<int64_t>(src->srcObj->len, src->param2);
+      for (int64_t i = lo; i < hi && ok; i++)
+        ok = emit(emit, 1, JVal::ofDouble(el[i]));
+    }
+    break;
+  case SOP_RANGE_INT:
+    for (int64_t i = src->param1; i < src->param2 && ok; i++)
+      ok = emit(emit, 1, JVal::ofInt((int32_t)i));
+    break;
+  case SOP_RANGE_LONG: {
+    bool incl = src->fn1 != nullptr;
+    for (int64_t i = src->param1; (incl ? i <= src->param2 : i < src->param2) && ok; i++) {
+      ok = emit(emit, 1, JVal::ofLong(i));
+      if (i == INT64_MAX)
+        break;
+    }
+    break;
+  }
+  case SOP_ITERATE: {
+    JVal cur = src->elemKind == SE_INT    ? JVal::ofInt((int32_t)src->param1)
+               : src->elemKind == SE_LONG ? JVal::ofLong(src->param1)
+               : src->elemKind == SE_DBL  ? JVal{(uint64_t)src->param1, JT_DOUBLE}
+                                          : JVal::ofRef(src->srcObj);
+    bool hasPred = (src->fn2 != nullptr);
+    void* nextFn = hasPred ? src->fn2 : src->fn1;
+    // Check if immediate limit(0)
+    bool zeroLim = false;
+    for (size_t k = 1; k < nStages; k++)
+      if (stages[k]->opKind == SOP_LIMIT && stages[k]->param1 <= 0)
+        zeroLim = true;
+    while (ok && !zeroLim) {
+      if (hasPred) {
+        bool keep = src->elemKind == SE_INT    ? callFn1(src->fn1, "test", "(I)Z", cur.u) != 0
+                    : src->elemKind == SE_LONG ? callFn1(src->fn1, "test", "(J)Z", cur.u) != 0
+                    : src->elemKind == SE_DBL  ? callFn1(src->fn1, "test", "(D)Z", cur.u) != 0
+                                               : callFn1(src->fn1, "test", "(Ljava/lang/Object;)Z", cur.u) != 0;
+        if (!keep)
+          break;
+      }
+      ok = emit(emit, 1, cur);
+      if (!ok)
+        break;
+      if (src->elemKind == SE_INT)
+        cur = JVal::ofInt((int32_t)callFn1(nextFn, "applyAsInt", "(I)I", cur.u));
+      else if (src->elemKind == SE_LONG)
+        cur = JVal::ofLong((int64_t)callFn1(nextFn, "applyAsLong", "(J)J", cur.u));
+      else if (src->elemKind == SE_DBL)
+        cur = JVal{callFn1(nextFn, "applyAsDouble", "(D)D", cur.u), JT_DOUBLE};
+      else
+        cur = JVal::ofRef((void*)(uintptr_t)callFn1(nextFn, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cur.u));
+    }
+    break;
+  }
+  case SOP_GENERATE: {
+    bool zeroLim = false;
+    for (size_t k = 1; k < nStages; k++)
+      if (stages[k]->opKind == SOP_LIMIT && stages[k]->param1 <= 0)
+        zeroLim = true;
+    while (ok && !zeroLim) {
+      JVal cur = src->elemKind == SE_INT    ? JVal::ofInt((int32_t)callFn0(src->fn1, "getAsInt", "()I"))
+                 : src->elemKind == SE_LONG ? JVal::ofLong((int64_t)callFn0(src->fn1, "getAsLong", "()J"))
+                 : src->elemKind == SE_DBL  ? JVal{callFn0(src->fn1, "getAsDouble", "()D"), JT_DOUBLE}
+                                            : JVal::ofRef((void*)(uintptr_t)callFn0(src->fn1, "get", "()Ljava/lang/Object;"));
+      ok = emit(emit, 1, cur);
+    }
+    break;
+  }
+  case SOP_CONCAT: {
+    struct CCtx {
+      decltype(emit)& fn;
+    } cctx{emit};
+    auto cb = [](void* p, JVal v) -> bool {
+      auto* c = (CCtx*)p;
+      return c->fn(c->fn, 1, v);
+    };
+    if (src->fn1)
+      ok = evalStreamPipelineRaw(src->fn1, cb, &cctx);
+    if (ok && src->srcObj)
+      ok = evalStreamPipelineRaw(src->srcObj, cb, &cctx);
+    break;
+  }
+  default:
+    break;
+  }
+
+  // Flush any buffered sorted stages in order.
+  for (size_t idx = 1; idx < nStages; idx++) {
+    if (stages[idx]->opKind != SOP_SORTED)
+      continue;
+    auto& buf = st[idx].buf;
+    int32_t ek = stages[idx]->elemKind;
+    void* cmp = stages[idx]->fn1;
+    if (ek == SE_INT)
+      std::stable_sort(buf.begin(), buf.end(), [](const JVal& a, const JVal& b) { return a.i() < b.i(); });
+    else if (ek == SE_LONG)
+      std::stable_sort(buf.begin(), buf.end(), [](const JVal& a, const JVal& b) { return a.l() < b.l(); });
+    else if (ek == SE_DBL)
+      std::stable_sort(buf.begin(), buf.end(), [](const JVal& a, const JVal& b) { return a.d() < b.d(); });
+    else
+      std::stable_sort(buf.begin(), buf.end(), [&](const JVal& a, const JVal& b) { return jvmCompareObjects(a.p(), b.p(), cmp) < 0; });
+    ok = true;
+    for (const JVal& v : buf) {
+      if (!emit(emit, idx + 1, v)) {
+        ok = false;
+        break;
+      }
+    }
+  }
+  return ok;
+}
+template <typename SinkFn>
+static bool evalStreamPipeline(JHeader* streamObj, SinkFn&& sink) {
+  auto fn = std::forward<SinkFn>(sink);
+  return evalStreamPipelineRaw(
+      streamObj, [](void* p, JVal v) -> bool { return (*(decltype(&fn))p)(v); }, &fn);
+}
+
+// Collector kinds & recursive execution
+enum CollectorKind : int32_t {
+  CK_TO_LIST = 0,
+  CK_TO_UNMOD_LIST,
+  CK_TO_SET,
+  CK_TO_MAP,
+  CK_JOINING,
+  CK_GROUPING_BY,
+  CK_PARTITIONING_BY,
+  CK_COUNTING,
+  CK_SUMMING_INT,
+  CK_SUMMING_LONG,
+  CK_SUMMING_DBL,
+  CK_AVERAGING_INT,
+  CK_AVERAGING_LONG,
+  CK_AVERAGING_DBL,
+  CK_SUMMARIZING_INT,
+  CK_SUMMARIZING_DBL,
+  CK_MAPPING,
+};
+
+static JHeader* makeCollector(int32_t kind, JHeader* fn1 = nullptr, JHeader* fn2 = nullptr, JHeader* fn3 = nullptr,
+                              JHeader* down = nullptr, JHeader* delim = nullptr, JHeader* pfx = nullptr, JHeader* sfx = nullptr) {
+  JHeader* h = jvmNewObjRaw(gRt->clsCollector);
+  JCollectorFields* f = (JCollectorFields*)(h + 1);
+  f->kind = kind;
+  f->fn1 = fn1;
+  f->fn2 = fn2;
+  f->fn3 = fn3;
+  f->downstream = down;
+  f->delim = delim;
+  f->prefix = pfx;
+  f->suffix = sfx;
+  return h;
+}
+
+static void* runCollectorOnElems(JCollectorFields* c, const std::vector<void*>& elems) {
+  switch (c->kind) {
+  case CK_TO_LIST:
+  case CK_TO_UNMOD_LIST: {
+    JHeader* al = jvmNewObjRaw(gRt->clsArrayList);
+    jvmAlInit(al, (int32_t)elems.size());
+    for (void* e : elems)
+      jvmAlAdd(al, e);
+    if (c->kind == CK_TO_UNMOD_LIST) {
+      JHeader* ul = jvmNewObjRaw(gRt->clsUnmodList);
+      memcpy(ul + 1, &al, sizeof(al));
+      return ul;
+    }
+    return al;
+  }
+  case CK_TO_SET: {
+    JHeader* hs = jvmNewObjRaw(gRt->clsHashSet);
+    jvmHsInit(hs, std::max<int32_t>(16, (int32_t)elems.size() * 2));
+    for (void* e : elems)
+      jvmHsAdd(hs, e);
+    return hs;
+  }
+  case CK_TO_MAP: {
+    JHeader* hm = jvmNewObjRaw(gRt->clsHashMap);
+    jvmHmInit(hm, std::max<int32_t>(16, (int32_t)elems.size() * 2));
+    for (void* e : elems) {
+      void* k = (void*)(uintptr_t)callFn1(c->fn1, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", (uint64_t)(uintptr_t)e);
+      void* v = (void*)(uintptr_t)callFn1(c->fn2, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", (uint64_t)(uintptr_t)e);
+      if (jvmHmContainsKey(hm, k)) {
+        if (!c->fn3)
+          jvmThrowNew("java/lang/IllegalStateException", "Duplicate key");
+        void* oldV = jvmHmGet(hm, k);
+        v = (void*)(uintptr_t)callFn2(c->fn3, "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                                      (uint64_t)(uintptr_t)oldV, (uint64_t)(uintptr_t)v);
+      }
+      jvmHmPut(hm, k, v);
+    }
+    return hm;
+  }
+  case CK_JOINING: {
+    std::string res = c->prefix ? jstrToStd(c->prefix) : "";
+    std::string d = c->delim ? jstrToStd(c->delim) : "";
+    for (size_t i = 0; i < elems.size(); i++) {
+      if (i && !d.empty())
+        res += d;
+      res += objectToStdString(elems[i]);
+    }
+    if (c->suffix)
+      res += jstrToStd(c->suffix);
+    return jvmNewString(res.data(), res.size());
+  }
+  case CK_GROUPING_BY: {
+    JHeader* hm = jvmNewObjRaw(gRt->clsHashMap);
+    jvmHmInit(hm, 16);
+    std::vector<void*> groupKeys;
+    std::vector<std::vector<void*>> groupBuckets;
+    for (void* e : elems) {
+      void* k = (void*)(uintptr_t)callFn1(c->fn1, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", (uint64_t)(uintptr_t)e);
+      int32_t found = -1;
+      for (size_t gi = 0; gi < groupKeys.size(); gi++)
+        if (groupKeys[gi] == k || (groupKeys[gi] && k && jvmObjectEquals(groupKeys[gi], k))) {
+          found = (int32_t)gi;
+          break;
+        }
+      if (found < 0) {
+        found = (int32_t)groupKeys.size();
+        groupKeys.push_back(k);
+        groupBuckets.emplace_back();
+      }
+      groupBuckets[(size_t)found].push_back(e);
+    }
+    JCollectorFields* down = c->downstream ? (JCollectorFields*)(c->downstream + 1) : nullptr;
+    JCollectorFields defList{};
+    defList.kind = CK_TO_LIST;
+    for (size_t gi = 0; gi < groupKeys.size(); gi++)
+      jvmHmPut(hm, groupKeys[gi], runCollectorOnElems(down ? down : &defList, groupBuckets[gi]));
+    return hm;
+  }
+  case CK_PARTITIONING_BY: {
+    std::vector<void*> tElems, fElems;
+    for (void* e : elems)
+      if (callFn1(c->fn1, "test", "(Ljava/lang/Object;)Z", (uint64_t)(uintptr_t)e))
+        tElems.push_back(e);
+      else
+        fElems.push_back(e);
+    JCollectorFields* down = c->downstream ? (JCollectorFields*)(c->downstream + 1) : nullptr;
+    JCollectorFields defList{};
+    defList.kind = CK_TO_LIST;
+    JHeader* hm = jvmNewObjRaw(gRt->clsHashMap);
+    jvmHmInit(hm, 4);
+    jvmHmPut(hm, jvmBoxBool(1), runCollectorOnElems(down ? down : &defList, tElems));
+    jvmHmPut(hm, jvmBoxBool(0), runCollectorOnElems(down ? down : &defList, fElems));
+    return hm;
+  }
+  case CK_COUNTING:
+    return jvmBoxLong((int64_t)elems.size());
+  case CK_SUMMING_INT: {
+    int32_t s = 0;
+    for (void* e : elems)
+      s += (int32_t)callFn1(c->fn1, "applyAsInt", "(Ljava/lang/Object;)I", (uint64_t)(uintptr_t)e);
+    return jvmBoxInt(s);
+  }
+  case CK_SUMMING_LONG: {
+    int64_t s = 0;
+    for (void* e : elems)
+      s += (int64_t)callFn1(c->fn1, "applyAsLong", "(Ljava/lang/Object;)J", (uint64_t)(uintptr_t)e);
+    return jvmBoxLong(s);
+  }
+  case CK_SUMMING_DBL: {
+    double s = 0.0;
+    for (void* e : elems)
+      s += vmBitsToF64(callFn1(c->fn1, "applyAsDouble", "(Ljava/lang/Object;)D", (uint64_t)(uintptr_t)e));
+    return jvmBoxDouble(s);
+  }
+  case CK_AVERAGING_INT: {
+    double s = 0.0;
+    for (void* e : elems)
+      s += (double)(int32_t)callFn1(c->fn1, "applyAsInt", "(Ljava/lang/Object;)I", (uint64_t)(uintptr_t)e);
+    return jvmBoxDouble(elems.empty() ? 0.0 : s / (double)elems.size());
+  }
+  case CK_AVERAGING_LONG: {
+    double s = 0.0;
+    for (void* e : elems)
+      s += (double)(int64_t)callFn1(c->fn1, "applyAsLong", "(Ljava/lang/Object;)J", (uint64_t)(uintptr_t)e);
+    return jvmBoxDouble(elems.empty() ? 0.0 : s / (double)elems.size());
+  }
+  case CK_AVERAGING_DBL: {
+    double s = 0.0;
+    for (void* e : elems)
+      s += vmBitsToF64(callFn1(c->fn1, "applyAsDouble", "(Ljava/lang/Object;)D", (uint64_t)(uintptr_t)e));
+    return jvmBoxDouble(elems.empty() ? 0.0 : s / (double)elems.size());
+  }
+  case CK_SUMMARIZING_INT: {
+    JHeader* st = jvmNewObjRaw(gRt->clsIntSummaryStats);
+    JIntSummaryFields* sf = (JIntSummaryFields*)(st + 1);
+    sf->min = INT32_MAX;
+    sf->max = INT32_MIN;
+    for (void* e : elems) {
+      int32_t v = (int32_t)callFn1(c->fn1, "applyAsInt", "(Ljava/lang/Object;)I", (uint64_t)(uintptr_t)e);
+      sf->count++;
+      sf->sum += v;
+      sf->min = std::min(sf->min, v);
+      sf->max = std::max(sf->max, v);
+    }
+    return st;
+  }
+  case CK_SUMMARIZING_DBL: {
+    JHeader* st = jvmNewObjRaw(gRt->clsDoubleSummaryStats);
+    JDoubleSummaryFields* sf = (JDoubleSummaryFields*)(st + 1);
+    sf->min = INFINITY;
+    sf->max = -INFINITY;
+    for (void* e : elems) {
+      double v = vmBitsToF64(callFn1(c->fn1, "applyAsDouble", "(Ljava/lang/Object;)D", (uint64_t)(uintptr_t)e));
+      sf->count++;
+      sf->sum += v;
+      sf->min = jvmMathMinD(sf->min, v);
+      sf->max = jvmMathMaxD(sf->max, v);
+    }
+    return st;
+  }
+  case CK_MAPPING: {
+    std::vector<void*> mapped;
+    mapped.reserve(elems.size());
+    for (void* e : elems)
+      mapped.push_back((void*)(uintptr_t)callFn1(c->fn1, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", (uint64_t)(uintptr_t)e));
+    return runCollectorOnElems((JCollectorFields*)(c->downstream + 1), mapped);
+  }
+  default:
+    return nullptr;
+  }
+}
+
+static JHeader* jvmCollectionToRefArray(void* coll) {
+  std::vector<void*> tmp;
+  void* itr = jvmListIterator(coll);
+  while (jvmItrHasNext(itr))
+    tmp.push_back(jvmItrNext(itr));
+  JHeader* arr = (JHeader*)jvmNewRefArray(gRt->resolveArrayClass("[Ljava/lang/Object;"), (int32_t)tmp.size());
+  JHeader** el = (JHeader**)(arr + 1);
+  for (size_t i = 0; i < tmp.size(); i++)
+    el[i] = (JHeader*)tmp[i];
+  return arr;
+}
+
+static void* jvmMapEntrySet(void* m) {
+  JHeader* keys = (JHeader*)jvmMapKeySet(m);
+  int32_t n = jvmListSize(keys);
+  JHeader* res = jvmNewObjRaw(gRt->clsArrayList);
+  jvmAlInit(res, n);
+  for (int32_t i = 0; i < n; i++) {
+    void* k = jvmListGet(keys, i);
+    jvmAlAdd(res, makeMapEntry(k, jvmMapGet(m, k)));
+  }
+  return res;
+}
+static void* jvmMapPutIfAbsent(void* m, void* k, void* v) {
+  if (!jvmMapContainsKey(m, k) || jvmMapGet(m, k) == nullptr)
+    return jvmMapPut(m, k, v);
+  return jvmMapGet(m, k);
+}
+static void* jvmMapComputeIfAbsent(void* m, void* k, void* fn) {
+  void* cur = jvmMapGet(m, k);
+  if (cur)
+    return cur;
+  void* nv = (void*)(uintptr_t)callFn1(fn, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", (uint64_t)(uintptr_t)k);
+  if (nv)
+    jvmMapPut(m, k, nv);
+  return nv;
+}
+static void* jvmMapMerge(void* m, void* k, void* val, void* fn) {
+  if (!val || !fn)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  void* old = jvmMapGet(m, k);
+  void* nv = !old ? val
+                  : (void*)(uintptr_t)callFn2(fn, "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                                              (uint64_t)(uintptr_t)old, (uint64_t)(uintptr_t)val);
+  if (!nv)
+    jvmMapRemove(m, k);
+  else
+    jvmMapPut(m, k, nv);
+  return nv;
+}
+static void jvmMapForEach(void* m, void* fn) {
+  if (!fn)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JHeader* keys = (JHeader*)jvmMapKeySet(m);
+  int32_t n = jvmListSize(keys);
+  for (int32_t i = 0; i < n; i++) {
+    void* k = jvmListGet(keys, i);
+    callFn2(fn, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", (uint64_t)(uintptr_t)k, (uint64_t)(uintptr_t)jvmMapGet(m, k));
+  }
+}
+static void jvmListForEach(void* c, void* fn) {
+  if (!fn)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  void* itr = jvmListIterator(c);
+  while (jvmItrHasNext(itr))
+    callFn1(fn, "accept", "(Ljava/lang/Object;)V", (uint64_t)(uintptr_t)jvmItrNext(itr));
+}
+static int32_t jvmCollRemoveIf(void* c, void* pred) {
+  if (!pred)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JClass* cls = ((JHeader*)c)->cls;
+  if (cls == gRt->clsUnmodList || cls == gRt->clsUnmodSet)
+    jvmThrowNew("java/lang/UnsupportedOperationException", "");
+  std::vector<void*> toKeep;
+  bool removed = false;
+  void* itr = jvmListIterator(c);
+  while (jvmItrHasNext(itr)) {
+    void* e = jvmItrNext(itr);
+    if (callFn1(pred, "test", "(Ljava/lang/Object;)Z", (uint64_t)(uintptr_t)e))
+      removed = true;
+    else
+      toKeep.push_back(e);
+  }
+  if (removed) {
+    jvmListClear(c);
+    for (void* e : toKeep)
+      jvmListAdd(c, e);
+  }
+  return removed ? 1 : 0;
+}
+static void jvmListReplaceAll(void* c, void* op) {
+  if (!op)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  int32_t n = jvmListSize(c);
+  for (int32_t i = 0; i < n; i++) {
+    void* nv = (void*)(uintptr_t)callFn1(op, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", (uint64_t)(uintptr_t)jvmListGet(c, i));
+    jvmListSet(c, i, nv);
+  }
+}
+
+// --- java/util/concurrent (Atomics, Locks, Synchronizers, ConcurrentHashMap, BlockingQueues, Executors, CompletableFuture) ---
+
+static int64_t timeUnitToNanos(void* unitObj, int64_t duration) {
+  if (!unitObj)
+    return duration * 1000000LL;
+  int32_t ord = jvmEnumOrdinal(unitObj);
+  static constexpr int64_t kMul[7] = {1LL, 1000LL, 1000000LL, 1000000000LL, 60000000000LL, 3600000000000LL, 86400000000000LL};
+  return ord >= 0 && ord < 7 ? duration * kMul[ord] : duration * 1000000LL;
+}
+
+static struct timespec makeAbsDeadlineNanos(int64_t deltaNanos) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  int64_t sec = deltaNanos / 1000000000LL;
+  int64_t nsec = deltaNanos % 1000000000LL;
+  ts.tv_sec += sec;
+  ts.tv_nsec += nsec;
+  if (ts.tv_nsec >= 1000000000L) {
+    ts.tv_sec++;
+    ts.tv_nsec -= 1000000000L;
+  } else if (ts.tv_nsec < 0) {
+    ts.tv_sec--;
+    ts.tv_nsec += 1000000000L;
+  }
+  return ts;
+}
+
+// ReentrantLock & Condition
+struct JReentrantLockState {
+  pthread_mutex_t mtx;
+  pthread_cond_t cv;
+  pthread_t owner{};
+  int32_t holdCount = 0;
+  JReentrantLockState() {
+    pthread_mutex_init(&mtx, nullptr);
+    pthread_cond_init(&cv, nullptr);
+  }
+  ~JReentrantLockState() {
+    pthread_cond_destroy(&cv);
+    pthread_mutex_destroy(&mtx);
+  }
+};
+struct JCondState {
+  pthread_cond_t cv;
+  JCondState() { pthread_cond_init(&cv, nullptr); }
+  ~JCondState() { pthread_cond_destroy(&cv); }
+};
+struct JLatchState {
+  pthread_mutex_t mtx;
+  pthread_cond_t cv;
+  int64_t count = 0;
+  JLatchState(int64_t c) : count(c) {
+    pthread_mutex_init(&mtx, nullptr);
+    pthread_cond_init(&cv, nullptr);
+  }
+  ~JLatchState() {
+    pthread_cond_destroy(&cv);
+    pthread_mutex_destroy(&mtx);
+  }
+};
+struct JSemState {
+  pthread_mutex_t mtx;
+  pthread_cond_t cv;
+  int32_t permits = 0;
+  JSemState(int32_t p) : permits(p) {
+    pthread_mutex_init(&mtx, nullptr);
+    pthread_cond_init(&cv, nullptr);
+  }
+  ~JSemState() {
+    pthread_cond_destroy(&cv);
+    pthread_mutex_destroy(&mtx);
+  }
+};
+struct JConcMapLock {
+  pthread_mutex_t mtx;
+  JConcMapLock() {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&mtx, &attr);
+    pthread_mutexattr_destroy(&attr);
+  }
+  ~JConcMapLock() { pthread_mutex_destroy(&mtx); }
+};
+struct JBlockQueueState {
+  pthread_mutex_t mtx;
+  pthread_cond_t notEmpty;
+  pthread_cond_t notFull;
+  JBlockQueueState() {
+    pthread_mutex_init(&mtx, nullptr);
+    pthread_cond_init(&notEmpty, nullptr);
+    pthread_cond_init(&notFull, nullptr);
+  }
+  ~JBlockQueueState() {
+    pthread_cond_destroy(&notFull);
+    pthread_cond_destroy(&notEmpty);
+    pthread_mutex_destroy(&mtx);
+  }
+};
+struct JBlockQueueFields {
+  JHeader* data;
+  int64_t state;
+  int32_t head;
+  int32_t size;
+  int32_t cap;
+};
+struct JConcMapFields {
+  JHeader* inner;
+  int64_t mtx;
+};
+struct JFutureState {
+  pthread_mutex_t mtx;
+  pthread_cond_t cv;
+  bool done = false;
+  bool hasExc = false;
+  bool cancelled = false;
+  JFutureState() {
+    pthread_mutex_init(&mtx, nullptr);
+    pthread_cond_init(&cv, nullptr);
+  }
+  ~JFutureState() {
+    pthread_cond_destroy(&cv);
+    pthread_mutex_destroy(&mtx);
+  }
+};
+struct JFutureFields {
+  JHeader* result;
+  JHeader* exception;
+  int64_t state;
+};
+static_assert(offsetof(JBlockQueueFields, cap) == 24 && offsetof(JFutureFields, state) == 16, "ConcurrentFields");
+
+template <typename T>
+static void deleteNative(void* p) {
+  delete (T*)p;
+}
+
+static JReentrantLockState* getLockState(void* lockObj) {
+  if (!lockObj)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  int64_t* sp = (int64_t*)((JHeader*)lockObj + 1);
+  if (!*sp) {
+    auto* st = new JReentrantLockState();
+    *sp = (int64_t)(uintptr_t)st;
+    jvmRegisterNative((JHeader*)lockObj, st, &deleteNative<JReentrantLockState>);
+  }
+  return (JReentrantLockState*)(uintptr_t)*sp;
+}
+
+// ConcurrentHashMap (thread-safe via recursive pthread_mutex_t)
+static JConcMapFields* chmBody(void* m, JConcMapLock*& lk) {
+  if (!m)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JConcMapFields* b = (JConcMapFields*)((JHeader*)m + 1);
+  if (!b->mtx) {
+    auto* l = new JConcMapLock();
+    b->mtx = (int64_t)(uintptr_t)l;
+    jvmRegisterNative((JHeader*)m, l, &deleteNative<JConcMapLock>);
+  }
+  lk = (JConcMapLock*)(uintptr_t)b->mtx;
+  pthread_mutex_lock(&lk->mtx);
+  if (!b->inner) {
+    b->inner = jvmNewObjRaw(gRt->clsHashMap);
+    jvmHmInit(b->inner, 16);
+  }
+  return b;
+}
+struct ChmGuard {
+  JConcMapLock* lk;
+  ~ChmGuard() {
+    if (lk)
+      pthread_mutex_unlock(&lk->mtx);
+  }
+};
+static void jvmChmInit(void* m, int32_t cap) {
+  JConcMapFields* b = (JConcMapFields*)((JHeader*)m + 1);
+  auto* l = new JConcMapLock();
+  b->mtx = (int64_t)(uintptr_t)l;
+  jvmRegisterNative((JHeader*)m, l, &deleteNative<JConcMapLock>);
+  b->inner = jvmNewObjRaw(gRt->clsHashMap);
+  jvmHmInit(b->inner, cap > 0 ? cap : 16);
+}
+static void* jvmChmPut(void* m, void* k, void* v) {
+  if (!k || !v)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JConcMapLock* lk = nullptr;
+  JConcMapFields* b = chmBody(m, lk);
+  ChmGuard g{lk};
+  return jvmHmPut(b->inner, k, v);
+}
+static void* jvmChmGet(void* m, void* k) {
+  if (!k)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JConcMapLock* lk = nullptr;
+  JConcMapFields* b = chmBody(m, lk);
+  ChmGuard g{lk};
+  return jvmHmGet(b->inner, k);
+}
+static void* jvmChmGetOrDefault(void* m, void* k, void* def) {
+  if (!k)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JConcMapLock* lk = nullptr;
+  JConcMapFields* b = chmBody(m, lk);
+  ChmGuard g{lk};
+  return jvmHmGetOrDefault(b->inner, k, def);
+}
+static int32_t jvmChmContainsKey(void* m, void* k) {
+  if (!k)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JConcMapLock* lk = nullptr;
+  JConcMapFields* b = chmBody(m, lk);
+  ChmGuard g{lk};
+  return jvmHmContainsKey(b->inner, k);
+}
+static void* jvmChmRemove(void* m, void* k) {
+  if (!k)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JConcMapLock* lk = nullptr;
+  JConcMapFields* b = chmBody(m, lk);
+  ChmGuard g{lk};
+  return jvmHmRemove(b->inner, k);
+}
+static int32_t jvmChmSize(void* m) {
+  JConcMapLock* lk = nullptr;
+  JConcMapFields* b = chmBody(m, lk);
+  ChmGuard g{lk};
+  return jvmHmSize(b->inner);
+}
+static void jvmChmClear(void* m) {
+  JConcMapLock* lk = nullptr;
+  JConcMapFields* b = chmBody(m, lk);
+  ChmGuard g{lk};
+  jvmHmClear(b->inner);
+}
+static void* jvmChmKeySet(void* m) {
+  JConcMapLock* lk = nullptr;
+  JConcMapFields* b = chmBody(m, lk);
+  ChmGuard g{lk};
+  return jvmHmKeySet(b->inner);
+}
+static void* jvmChmValues(void* m) {
+  JConcMapLock* lk = nullptr;
+  JConcMapFields* b = chmBody(m, lk);
+  ChmGuard g{lk};
+  return jvmHmValues(b->inner);
+}
+static void* jvmChmPutIfAbsent(void* m, void* k, void* v) {
+  if (!k || !v)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JConcMapLock* lk = nullptr;
+  JConcMapFields* b = chmBody(m, lk);
+  ChmGuard g{lk};
+  if (jvmHmContainsKey(b->inner, k))
+    return jvmHmGet(b->inner, k);
+  return jvmHmPut(b->inner, k, v);
+}
+static void* jvmChmComputeIfAbsent(void* m, void* k, void* fn) {
+  if (!k || !fn)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JConcMapLock* lk = nullptr;
+  JConcMapFields* b = chmBody(m, lk);
+  ChmGuard g{lk};
+  if (void* cur = jvmHmGet(b->inner, k))
+    return cur;
+  void* nv = (void*)(uintptr_t)callFn1(fn, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", (uint64_t)(uintptr_t)k);
+  if (nv)
+    jvmHmPut(b->inner, k, nv);
+  return nv;
+}
+static void jvmChmForEach(void* m, void* fn) {
+  if (!fn)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JHeader* keys = (JHeader*)jvmChmKeySet(m);
+  int32_t n = jvmListSize(keys);
+  for (int32_t i = 0; i < n; i++) {
+    void* k = jvmListGet(keys, i);
+    void* v = jvmChmGet(m, k);
+    if (v)
+      callFn2(fn, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", (uint64_t)(uintptr_t)k, (uint64_t)(uintptr_t)v);
+  }
+}
+
+// BlockingQueue (ArrayBlockingQueue & LinkedBlockingQueue)
+static JBlockQueueState* bqState(void* q, JBlockQueueFields*& bf) {
+  if (!q)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  bf = (JBlockQueueFields*)((JHeader*)q + 1);
+  if (!bf->state) {
+    auto* st = new JBlockQueueState();
+    bf->state = (int64_t)(uintptr_t)st;
+    jvmRegisterNative((JHeader*)q, st, &deleteNative<JBlockQueueState>);
+  }
+  return (JBlockQueueState*)(uintptr_t)bf->state;
+}
+static void jvmBqInit(void* q, int32_t cap) {
+  if (cap <= 0)
+    jvmThrowNew("java/lang/IllegalArgumentException", "capacity <= 0");
+  JBlockQueueFields* bf = (JBlockQueueFields*)((JHeader*)q + 1);
+  auto* st = new JBlockQueueState();
+  bf->state = (int64_t)(uintptr_t)st;
+  jvmRegisterNative((JHeader*)q, st, &deleteNative<JBlockQueueState>);
+  int32_t initArr = std::min(cap, 16);
+  bf->data = (JHeader*)jvmNewRefArray(gRt->resolveArrayClass("[Ljava/lang/Object;"), initArr);
+  bf->head = 0;
+  bf->size = 0;
+  bf->cap = cap;
+}
+static void bqEnqueueLocked(JBlockQueueFields* bf, void* e) {
+  int32_t arrLen = bf->data ? bf->data->len : 0;
+  if (bf->size >= arrLen) {
+    int32_t newLen = std::min(bf->cap, std::max(16, arrLen * 2));
+    JHeader* na = (JHeader*)jvmNewRefArray(gRt->resolveArrayClass("[Ljava/lang/Object;"), newLen);
+    void** dst = (void**)(na + 1);
+    void** src = bf->data ? (void**)(bf->data + 1) : nullptr;
+    for (int32_t i = 0; i < bf->size; i++)
+      dst[i] = src[(bf->head + i) % arrLen];
+    bf->data = na;
+    bf->head = 0;
+    arrLen = newLen;
+  }
+  ((void**)(bf->data + 1))[(bf->head + bf->size) % arrLen] = e;
+  bf->size++;
+}
+static void* bqDequeueLocked(JBlockQueueFields* bf) {
+  int32_t arrLen = bf->data->len;
+  void** el = (void**)(bf->data + 1);
+  void* res = el[bf->head];
+  el[bf->head] = nullptr;
+  bf->head = (bf->head + 1) % arrLen;
+  bf->size--;
+  return res;
+}
+static void jvmBqPut(void* q, void* e) {
+  if (!e)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JBlockQueueFields* bf = nullptr;
+  JBlockQueueState* st = bqState(q, bf);
+  pthread_mutex_lock(&st->mtx);
+  while (bf->size >= bf->cap)
+    pthread_cond_wait(&st->notFull, &st->mtx);
+  bqEnqueueLocked(bf, e);
+  pthread_cond_signal(&st->notEmpty);
+  pthread_mutex_unlock(&st->mtx);
+}
+static void* jvmBqTake(void* q) {
+  JBlockQueueFields* bf = nullptr;
+  JBlockQueueState* st = bqState(q, bf);
+  pthread_mutex_lock(&st->mtx);
+  while (bf->size == 0)
+    pthread_cond_wait(&st->notEmpty, &st->mtx);
+  void* res = bqDequeueLocked(bf);
+  pthread_cond_signal(&st->notFull);
+  pthread_mutex_unlock(&st->mtx);
+  return res;
+}
+static int32_t jvmBqOffer(void* q, void* e) {
+  if (!e)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JBlockQueueFields* bf = nullptr;
+  JBlockQueueState* st = bqState(q, bf);
+  pthread_mutex_lock(&st->mtx);
+  if (bf->size >= bf->cap) {
+    pthread_mutex_unlock(&st->mtx);
+    return 0;
+  }
+  bqEnqueueLocked(bf, e);
+  pthread_cond_signal(&st->notEmpty);
+  pthread_mutex_unlock(&st->mtx);
+  return 1;
+}
+static int32_t jvmBqOfferTimed(void* q, void* e, int64_t timeout, void* unit) {
+  if (!e)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JBlockQueueFields* bf = nullptr;
+  JBlockQueueState* st = bqState(q, bf);
+  struct timespec ts = makeAbsDeadlineNanos(timeUnitToNanos(unit, timeout));
+  pthread_mutex_lock(&st->mtx);
+  while (bf->size >= bf->cap) {
+    if (pthread_cond_timedwait(&st->notFull, &st->mtx, &ts) == ETIMEDOUT) {
+      pthread_mutex_unlock(&st->mtx);
+      return 0;
+    }
+  }
+  bqEnqueueLocked(bf, e);
+  pthread_cond_signal(&st->notEmpty);
+  pthread_mutex_unlock(&st->mtx);
+  return 1;
+}
+static void* jvmBqPoll(void* q) {
+  JBlockQueueFields* bf = nullptr;
+  JBlockQueueState* st = bqState(q, bf);
+  pthread_mutex_lock(&st->mtx);
+  if (bf->size == 0) {
+    pthread_mutex_unlock(&st->mtx);
+    return nullptr;
+  }
+  void* res = bqDequeueLocked(bf);
+  pthread_cond_signal(&st->notFull);
+  pthread_mutex_unlock(&st->mtx);
+  return res;
+}
+static void* jvmBqPollTimed(void* q, int64_t timeout, void* unit) {
+  JBlockQueueFields* bf = nullptr;
+  JBlockQueueState* st = bqState(q, bf);
+  struct timespec ts = makeAbsDeadlineNanos(timeUnitToNanos(unit, timeout));
+  pthread_mutex_lock(&st->mtx);
+  while (bf->size == 0) {
+    if (pthread_cond_timedwait(&st->notEmpty, &st->mtx, &ts) == ETIMEDOUT) {
+      pthread_mutex_unlock(&st->mtx);
+      return nullptr;
+    }
+  }
+  void* res = bqDequeueLocked(bf);
+  pthread_cond_signal(&st->notFull);
+  pthread_mutex_unlock(&st->mtx);
+  return res;
+}
+static int32_t jvmBqSize(void* q) {
+  JBlockQueueFields* bf = nullptr;
+  JBlockQueueState* st = bqState(q, bf);
+  pthread_mutex_lock(&st->mtx);
+  int32_t sz = bf->size;
+  pthread_mutex_unlock(&st->mtx);
+  return sz;
+}
+static int32_t jvmBqContains(void* q, void* e) {
+  JBlockQueueFields* bf = nullptr;
+  JBlockQueueState* st = bqState(q, bf);
+  pthread_mutex_lock(&st->mtx);
+  int32_t arrLen = bf->data ? bf->data->len : 0;
+  void** el = bf->data ? (void**)(bf->data + 1) : nullptr;
+  int32_t found = 0;
+  for (int32_t i = 0; i < bf->size; i++) {
+    void* cur = el[(bf->head + i) % arrLen];
+    if (cur == e || (cur && e && jvmObjectEquals(cur, e))) {
+      found = 1;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&st->mtx);
+  return found;
+}
+static void jvmBqClear(void* q) {
+  JBlockQueueFields* bf = nullptr;
+  JBlockQueueState* st = bqState(q, bf);
+  pthread_mutex_lock(&st->mtx);
+  bf->head = 0;
+  bf->size = 0;
+  pthread_cond_broadcast(&st->notFull);
+  pthread_mutex_unlock(&st->mtx);
+}
+static void* jvmBqIterator(void* q) {
+  JBlockQueueFields* bf = nullptr;
+  JBlockQueueState* st = bqState(q, bf);
+  pthread_mutex_lock(&st->mtx);
+  JHeader* snap = (JHeader*)jvmNewRefArray(gRt->resolveArrayClass("[Ljava/lang/Object;"), bf->size);
+  void** dst = (void**)(snap + 1);
+  int32_t arrLen = bf->data ? bf->data->len : 0;
+  void** src = bf->data ? (void**)(bf->data + 1) : nullptr;
+  for (int32_t i = 0; i < bf->size; i++)
+    dst[i] = src[(bf->head + i) % arrLen];
+  int32_t sz = bf->size;
+  pthread_mutex_unlock(&st->mtx);
+  return jvmMakeItr(snap, sz);
+}
+
+// ExecutorService, Future & CompletableFuture
+static JHeader* jvmMakeFuture(bool done = false, void* res = nullptr) {
+  JHeader* f = jvmNewObjRaw(gRt->clsCompletableFuture);
+  JFutureFields* ff = (JFutureFields*)(f + 1);
+  auto* st = new JFutureState();
+  st->done = done;
+  ff->result = (JHeader*)res;
+  ff->exception = nullptr;
+  ff->state = (int64_t)(uintptr_t)st;
+  jvmRegisterNative(f, st, &deleteNative<JFutureState>);
+  return f;
+}
+static JFutureState* futureState(void* fObj) {
+  if (!fObj)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JFutureFields* ff = (JFutureFields*)((JHeader*)fObj + 1);
+  if (!ff->state) {
+    auto* st = new JFutureState();
+    ff->state = (int64_t)(uintptr_t)st;
+    jvmRegisterNative((JHeader*)fObj, st, &deleteNative<JFutureState>);
+  }
+  return (JFutureState*)(uintptr_t)ff->state;
+}
+static bool jvmFutureComplete(void* fObj, void* res, void* exc) {
+  JFutureState* st = futureState(fObj);
+  JFutureFields* ff = (JFutureFields*)((JHeader*)fObj + 1);
+  pthread_mutex_lock(&st->mtx);
+  if (st->done) {
+    pthread_mutex_unlock(&st->mtx);
+    return false;
+  }
+  ff->result = (JHeader*)res;
+  ff->exception = (JHeader*)exc;
+  st->hasExc = (exc != nullptr);
+  st->done = true;
+  pthread_cond_broadcast(&st->cv);
+  pthread_mutex_unlock(&st->mtx);
+  return true;
+}
+static void* jvmFutureGet(void* fObj, bool uncheckedJoin) {
+  JFutureState* st = futureState(fObj);
+  JFutureFields* ff = (JFutureFields*)((JHeader*)fObj + 1);
+  pthread_mutex_lock(&st->mtx);
+  while (!st->done)
+    pthread_cond_wait(&st->cv, &st->mtx);
+  bool hasExc = st->hasExc;
+  void* res = ff->result;
+  void* exc = ff->exception;
+  pthread_mutex_unlock(&st->mtx);
+  if (hasExc && exc) {
+    JHeader* wrap = jvmMakeException(uncheckedJoin ? "java/util/concurrent/CompletionException"
+                                                   : "java/util/concurrent/ExecutionException",
+                                     objectToStdString(exc));
+    memcpy((uint8_t*)wrap + gRt->clsThrowable->fields[2].offset, &exc, sizeof(exc));
+    jvmThrowObj(wrap);
+  }
+  return res;
+}
+
+struct JExecTask {
+  std::function<void()> fn;
+};
+struct JExecutorState {
+  pthread_mutex_t mtx;
+  pthread_cond_t cv;
+  pthread_cond_t termCv;
+  std::vector<pthread_t> workers;
+  std::deque<JExecTask> queue;
+  bool shutdown = false;
+  bool joined = false;
+  int32_t aliveWorkers = 0;
+  JExecutorState() {
+    pthread_mutex_init(&mtx, nullptr);
+    pthread_cond_init(&cv, nullptr);
+    pthread_cond_init(&termCv, nullptr);
+  }
+  ~JExecutorState() {
+    pthread_cond_destroy(&termCv);
+    pthread_cond_destroy(&cv);
+    pthread_mutex_destroy(&mtx);
+  }
+};
+static pthread_mutex_t gExecListMtx = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<JExecutorState*> gAllExecutors;
+static JExecutorState* gCommonPool = nullptr;
+
+static void* jvmExecutorWorker(void* arg) {
+  volatile int stackAnchor = 0;
+  gStackBottom = (uintptr_t)&stackAnchor;
+  gInterpTop = nullptr;
+  gExcTop = nullptr;
+  gPendingExc = nullptr;
+  gSyncStack.clear();
+
+  JExecutorState* ex = (JExecutorState*)arg;
+  while (true) {
+    JExecTask task;
+    pthread_mutex_lock(&ex->mtx);
+    while (ex->queue.empty() && !ex->shutdown)
+      pthread_cond_wait(&ex->cv, &ex->mtx);
+    if (ex->queue.empty() && ex->shutdown) {
+      ex->aliveWorkers--;
+      if (ex->aliveWorkers == 0)
+        pthread_cond_broadcast(&ex->termCv);
+      pthread_mutex_unlock(&ex->mtx);
+      break;
+    }
+    task = std::move(ex->queue.front());
+    ex->queue.pop_front();
+    pthread_mutex_unlock(&ex->mtx);
+    task.fn();
+  }
+  gLiveThreads.fetch_sub(1, std::memory_order_release);
+  return nullptr;
+}
+
+static JExecutorState* createExecutorState(int32_t nThreads) {
+  if (nThreads <= 0)
+    jvmThrowNew("java/lang/IllegalArgumentException", "nThreads <= 0");
+  jvmEnterMultiThreaded();
+  auto* ex = new JExecutorState();
+  ex->aliveWorkers = nThreads;
+  ex->workers.resize((size_t)nThreads);
+  pthread_mutex_lock(&gExecListMtx);
+  gAllExecutors.push_back(ex);
+  pthread_mutex_unlock(&gExecListMtx);
+  for (int32_t i = 0; i < nThreads; i++) {
+    gLiveThreads.fetch_add(1, std::memory_order_acq_rel);
+    if (pthread_create(&ex->workers[(size_t)i], nullptr, jvmExecutorWorker, ex) != 0) {
+      gLiveThreads.fetch_sub(1, std::memory_order_release);
+      pthread_mutex_lock(&ex->mtx);
+      ex->aliveWorkers--;
+      pthread_mutex_unlock(&ex->mtx);
+    }
+  }
+  return ex;
+}
+
+static void executorEnqueue(JExecutorState* ex, std::function<void()> fn) {
+  pthread_mutex_lock(&ex->mtx);
+  if (ex->shutdown) {
+    pthread_mutex_unlock(&ex->mtx);
+    jvmThrowNew("java/lang/IllegalStateException", "ExecutorService is shut down");
+  }
+  ex->queue.push_back({std::move(fn)});
+  pthread_cond_signal(&ex->cv);
+  pthread_mutex_unlock(&ex->mtx);
+}
+
+static bool executorShutdownAndJoin(JExecutorState* ex, int64_t timeoutNanos, bool doWait) {
+  pthread_mutex_lock(&ex->mtx);
+  ex->shutdown = true;
+  pthread_cond_broadcast(&ex->cv);
+  if (!doWait) {
+    pthread_mutex_unlock(&ex->mtx);
+    return ex->aliveWorkers == 0;
+  }
+  if (timeoutNanos < 0) {
+    while (ex->aliveWorkers > 0)
+      pthread_cond_wait(&ex->termCv, &ex->mtx);
+  } else {
+    struct timespec ts = makeAbsDeadlineNanos(timeoutNanos);
+    while (ex->aliveWorkers > 0)
+      if (pthread_cond_timedwait(&ex->termCv, &ex->mtx, &ts) == ETIMEDOUT)
+        break;
+  }
+  bool done = ex->aliveWorkers == 0;
+  bool doJoin = done && !ex->joined;
+  if (doJoin)
+    ex->joined = true;
+  pthread_mutex_unlock(&ex->mtx);
+  if (doJoin)
+    for (pthread_t t : ex->workers)
+      pthread_join(t, nullptr);
+  return done;
+}
+
+static JExecutorState* getCommonPool() {
+  pthread_mutex_lock(&gExecListMtx);
+  JExecutorState* p = gCommonPool;
+  pthread_mutex_unlock(&gExecListMtx);
+  if (p)
+    return p;
+  JExecutorState* created = createExecutorState(4);
+  pthread_mutex_lock(&gExecListMtx);
+  if (!gCommonPool)
+    gCommonPool = created;
+  p = gCommonPool;
+  pthread_mutex_unlock(&gExecListMtx);
+  if (p != created)
+    executorShutdownAndJoin(created, -1, true);
+  return p;
+}
+
+static void jvmShutdownAllExecutors() {
+  std::vector<JExecutorState*> list;
+  pthread_mutex_lock(&gExecListMtx);
+  list.swap(gAllExecutors);
+  gCommonPool = nullptr;
+  pthread_mutex_unlock(&gExecListMtx);
+  for (JExecutorState* ex : list) {
+    executorShutdownAndJoin(ex, -1, true);
+    delete ex;
+  }
+}
+
+static void runTaskIntoFuture(JHeader* fut, std::function<void*()> body) {
+  ExcFrame ef;
+  ef.prev = nullptr;
+  ef.savedInterp = nullptr;
+  ef.savedSyncDepth = 0;
+  gExcTop = &ef;
+  if (setjmp(ef.jb) != 0) {
+    gExcTop = nullptr;
+    JHeader* exc = gPendingExc;
+    gPendingExc = nullptr;
+    jvmFutureComplete(fut, nullptr, exc);
+    return;
+  }
+  void* res = body();
+  gExcTop = nullptr;
+  jvmFutureComplete(fut, res, nullptr);
+}
+
+// --- java/nio/file & java/nio/ByteBuffer & StandardCharsets ---
+
+struct JByteBufFields {
+  JHeader* hb;
+  int32_t pos;
+  int32_t lim;
+  int32_t cap;
+  int32_t mark;
+  uint8_t bigEndian;
+};
+static_assert(offsetof(JByteBufFields, pos) == 8 && offsetof(JByteBufFields, bigEndian) == 24, "JByteBufFields");
+
+static JByteBufFields* bbBody(void* p) {
+  if (!p)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  return (JByteBufFields*)((JHeader*)p + 1);
+}
+static void bbCheckRead(JByteBufFields* b, int32_t at, int32_t sz, bool indexed) {
+  if (at < 0 || at + sz > b->lim)
+    jvmThrowNew(indexed ? "java/lang/IndexOutOfBoundsException" : "java/nio/BufferUnderflowException", "");
+}
+static void bbCheckWrite(JByteBufFields* b, int32_t at, int32_t sz, bool indexed) {
+  if (at < 0 || at + sz > b->lim)
+    jvmThrowNew(indexed ? "java/lang/IndexOutOfBoundsException" : "java/nio/BufferOverflowException", "");
+}
+static uint64_t bbReadInt(const uint8_t* p, int sz, bool be) {
+  uint64_t v = 0;
+  if (be)
+    for (int i = 0; i < sz; i++)
+      v = (v << 8) | p[i];
+  else
+    for (int i = sz - 1; i >= 0; i--)
+      v = (v << 8) | p[i];
+  return v;
+}
+static void bbWriteInt(uint8_t* p, int sz, uint64_t v, bool be) {
+  if (be) {
+    for (int i = sz - 1; i >= 0; i--) {
+      p[i] = (uint8_t)(v & 0xffu);
+      v >>= 8;
+    }
+  } else {
+    for (int i = 0; i < sz; i++) {
+      p[i] = (uint8_t)(v & 0xffu);
+      v >>= 8;
+    }
+  }
+}
+
+static JHeader* makePathObj(const std::string& p) {
+  JHeader* h = jvmNewObjRaw(gRt->clsPath);
+  JHeader* ps = jvmNewString(p.data(), p.size());
+  memcpy(h + 1, &ps, sizeof(ps));
+  return h;
+}
+static std::string pathObjStr(void* p) {
+  if (!p)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JHeader* s = nullptr;
+  memcpy(&s, (JHeader*)p + 1, sizeof(s));
+  return s ? jstrToStd(s) : "";
+}
+static std::string normalizePathStr(const std::string& raw) {
+  if (raw.empty())
+    return "";
+  bool abs = raw[0] == '/';
+  std::vector<std::string> parts;
+  size_t i = 0;
+  while (i < raw.size()) {
+    while (i < raw.size() && raw[i] == '/')
+      i++;
+    size_t st = i;
+    while (i < raw.size() && raw[i] != '/')
+      i++;
+    if (i == st)
+      break;
+    std::string seg = raw.substr(st, i - st);
+    if (seg == ".")
+      continue;
+    if (seg == "..") {
+      if (!parts.empty() && parts.back() != "..")
+        parts.pop_back();
+      else if (!abs)
+        parts.push_back("..");
+    } else
+      parts.push_back(std::move(seg));
+  }
+  std::string out = abs ? "/" : "";
+  for (size_t k = 0; k < parts.size(); k++) {
+    if (k)
+      out.push_back('/');
+    out += parts[k];
+  }
+  return out;
+}
+static std::string joinPathStr(const std::string& base, const std::string& other) {
+  if (other.empty())
+    return base;
+  if (other[0] == '/' || base.empty())
+    return other;
+  if (base.back() == '/')
+    return base + other;
+  return base + "/" + other;
+}
+static void mkdirsRecursive(const std::string& p) {
+  if (p.empty())
+    return;
+  struct stat st;
+  if (stat(p.c_str(), &st) == 0) {
+    if (S_ISDIR(st.st_mode))
+      return;
+    jvmThrowNew("java/nio/file/FileAlreadyExistsException", p);
+  }
+  size_t pos = (p[0] == '/') ? 1 : 0;
+  while (pos <= p.size()) {
+    size_t sl = p.find('/', pos);
+    std::string sub = sl == std::string::npos ? p : p.substr(0, sl);
+    if (!sub.empty() && mkdir(sub.c_str(), 0755) != 0 && errno != EEXIST)
+      jvmThrowNew("java/io/IOException", "Failed to create directory: " + sub);
+    if (sl == std::string::npos)
+      break;
+    pos = sl + 1;
+  }
+}
+
+// --- java/time (Howard Hinnant exact Gregorian calendar math + ISO-8601 + DateTimeFormatter) ---
+
+struct JInstantFields {
+  int64_t seconds;
+  int32_t nanos;
+};
+struct JLocalDateFields {
+  int32_t year, month, day;
+};
+struct JLocalTimeFields {
+  int32_t hour, minute, second, nano;
+};
+struct JLocalDateTimeFields {
+  int32_t year, month, day, hour, minute, second, nano;
+};
+struct JPeriodFields {
+  int32_t years, months, days;
+};
+struct JDtfFields {
+  JHeader* pattern;
+  int32_t kind;
+};
+static_assert(offsetof(JInstantFields, nanos) == 8 && offsetof(JLocalDateTimeFields, nano) == 24, "TimeFields");
+
+static bool isLeapYearGreg(int64_t y) { return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0); }
+static int32_t daysInMonthGreg(int64_t y, int32_t m) {
+  static constexpr int8_t kDim[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  return m == 2 && isLeapYearGreg(y) ? 29 : (m >= 1 && m <= 12 ? kDim[m - 1] : 30);
+}
+// Howard Hinnant's exact civil <-> epoch-day (1970-01-01 = 0) algorithms
+static int64_t daysFromCivil(int64_t y, int32_t m, int32_t d) {
+  y -= (m <= 2) ? 1 : 0;
+  int64_t era = (y >= 0 ? y : y - 399) / 400;
+  uint32_t yoe = (uint32_t)(y - era * 400);
+  uint32_t doy = (153u * (uint32_t)(m + (m > 2 ? -3 : 9)) + 2u) / 5u + (uint32_t)d - 1u;
+  uint32_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+  return era * 146097LL + (int64_t)doe - 719468LL;
+}
+static void civilFromDays(int64_t z, int32_t& yOut, int32_t& mOut, int32_t& dOut) {
+  z += 719468LL;
+  int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+  uint32_t doe = (uint32_t)(z - era * 146097LL);
+  uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+  int64_t y = (int64_t)yoe + era * 400LL;
+  uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+  uint32_t mp = (5u * doy + 2u) / 153u;
+  dOut = (int32_t)(doy - (153u * mp + 2u) / 5u + 1u);
+  mOut = (int32_t)(mp + (mp < 10u ? 3u : (uint32_t)-9));
+  yOut = (int32_t)(y + (mOut <= 2 ? 1 : 0));
+}
+static int32_t dayOfWeekFromEpochDay(int64_t ed) {
+  // 1970-01-01 was Thursday (4); returns 1=Mon .. 7=Sun
+  int64_t r = (ed + 3) % 7;
+  if (r < 0)
+    r += 7;
+  return (int32_t)r + 1;
+}
+static JHeader* getDayOfWeekObj(int32_t isoDow) {
+  static constexpr const char* kNames[7] = {"MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"};
+  if (isoDow < 1 || isoDow > 7)
+    jvmThrowNew("java/time/DateTimeException", "Invalid DayOfWeek");
+  JField* f = gRt->findField(gRt->clsDayOfWeek, kNames[isoDow - 1]);
+  return f ? (JHeader*)(uintptr_t)gRt->clsDayOfWeek->statics[f->offset] : nullptr;
+}
+static JHeader* makeInstant(int64_t sec, int64_t nanoAdj) {
+  int64_t q = nanoAdj / 1000000000LL;
+  int64_t r = nanoAdj % 1000000000LL;
+  if (r < 0) {
+    r += 1000000000LL;
+    q--;
+  }
+  JHeader* h = jvmNewObjRaw(gRt->clsInstant);
+  JInstantFields* f = (JInstantFields*)(h + 1);
+  f->seconds = sec + q;
+  f->nanos = (int32_t)r;
+  return h;
+}
+static JHeader* makeDuration(int64_t sec, int64_t nanoAdj) {
+  int64_t q = nanoAdj / 1000000000LL;
+  int64_t r = nanoAdj % 1000000000LL;
+  if (r < 0) {
+    r += 1000000000LL;
+    q--;
+  }
+  JHeader* h = jvmNewObjRaw(gRt->clsDuration);
+  JInstantFields* f = (JInstantFields*)(h + 1);
+  f->seconds = sec + q;
+  f->nanos = (int32_t)r;
+  return h;
+}
+static JHeader* makeLocalDate(int32_t y, int32_t m, int32_t d) {
+  if (m < 1 || m > 12 || d < 1 || d > daysInMonthGreg(y, m))
+    jvmThrowNew("java/time/DateTimeException", "Invalid LocalDate");
+  JHeader* h = jvmNewObjRaw(gRt->clsLocalDate);
+  JLocalDateFields* f = (JLocalDateFields*)(h + 1);
+  f->year = y;
+  f->month = m;
+  f->day = d;
+  return h;
+}
+static JHeader* makeLocalTime(int32_t hh, int32_t mm, int32_t ss, int32_t ns) {
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 || ns < 0 || ns > 999999999)
+    jvmThrowNew("java/time/DateTimeException", "Invalid LocalTime");
+  JHeader* h = jvmNewObjRaw(gRt->clsLocalTime);
+  JLocalTimeFields* f = (JLocalTimeFields*)(h + 1);
+  f->hour = hh;
+  f->minute = mm;
+  f->second = ss;
+  f->nano = ns;
+  return h;
+}
+static JHeader* makeLocalDateTime(int32_t y, int32_t mo, int32_t d, int32_t hh, int32_t mm, int32_t ss, int32_t ns) {
+  if (mo < 1 || mo > 12 || d < 1 || d > daysInMonthGreg(y, mo) || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 || ns < 0 || ns > 999999999)
+    jvmThrowNew("java/time/DateTimeException", "Invalid LocalDateTime");
+  JHeader* h = jvmNewObjRaw(gRt->clsLocalDateTime);
+  JLocalDateTimeFields* f = (JLocalDateTimeFields*)(h + 1);
+  f->year = y;
+  f->month = mo;
+  f->day = d;
+  f->hour = hh;
+  f->minute = mm;
+  f->second = ss;
+  f->nano = ns;
+  return h;
+}
+static JHeader* makePeriod(int32_t y, int32_t m, int32_t d) {
+  JHeader* h = jvmNewObjRaw(gRt->clsPeriod);
+  JPeriodFields* f = (JPeriodFields*)(h + 1);
+  f->years = y;
+  f->months = m;
+  f->days = d;
+  return h;
+}
+static std::string fmtIsoDate(int32_t y, int32_t m, int32_t d) {
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d", y, m, d);
+  return buf;
+}
+static std::string fmtIsoTime(int32_t hh, int32_t mm, int32_t ss, int32_t ns, bool forceSec = false) {
+  char buf[48];
+  if (ns > 0) {
+    int n = snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%09d", hh, mm, ss, ns);
+    while (n > 0 && buf[n - 1] == '0')
+      n--;
+    return std::string(buf, (size_t)n);
+  }
+  if (ss > 0 || forceSec)
+    snprintf(buf, sizeof(buf), "%02d:%02d:%02d", hh, mm, ss);
+  else
+    snprintf(buf, sizeof(buf), "%02d:%02d", hh, mm);
+  return buf;
+}
+static std::string instantToStdString(void* obj) {
+  JInstantFields* f = (JInstantFields*)((JHeader*)obj + 1);
+  int64_t ed = f->seconds >= 0 ? (f->seconds / 86400LL) : ((f->seconds - 86399LL) / 86400LL);
+  int64_t sod = f->seconds - ed * 86400LL;
+  int32_t y, m, d;
+  civilFromDays(ed, y, m, d);
+  return fmtIsoDate(y, m, d) + "T" + fmtIsoTime((int32_t)(sod / 3600), (int32_t)((sod % 3600) / 60), (int32_t)(sod % 60), f->nanos, true) + "Z";
+}
+static std::string durationToStdString(void* obj) {
+  JInstantFields* f = (JInstantFields*)((JHeader*)obj + 1);
+  if (f->seconds == 0 && f->nanos == 0)
+    return "PT0S";
+  int64_t effSec = f->seconds;
+  int32_t effNano = f->nanos;
+  if (effSec < 0 && effNano > 0) {
+    effSec++;
+    effNano = 1000000000 - effNano;
+  }
+  int64_t hrs = effSec / 3600;
+  int32_t mins = (int32_t)((effSec % 3600) / 60);
+  int32_t secs = (int32_t)(effSec % 60);
+  std::string out = "PT";
+  if (hrs != 0)
+    out += std::to_string((long long)hrs) + "H";
+  if (mins != 0)
+    out += std::to_string(mins) + "M";
+  if (secs != 0 || effNano != 0 || out.size() == 2) {
+    if (f->seconds < 0 && effSec == 0 && effNano > 0)
+      out += "-0";
+    else
+      out += std::to_string(secs);
+    if (effNano != 0) {
+      char nb[16];
+      int n = snprintf(nb, sizeof(nb), ".%09d", effNano);
+      while (n > 0 && nb[n - 1] == '0')
+        n--;
+      out.append(nb, (size_t)n);
+    }
+    out.push_back('S');
+  }
+  return out;
+}
+static std::string periodToStdString(void* obj) {
+  JPeriodFields* f = (JPeriodFields*)((JHeader*)obj + 1);
+  if (f->years == 0 && f->months == 0 && f->days == 0)
+    return "P0D";
+  std::string s = "P";
+  if (f->years)
+    s += std::to_string(f->years) + "Y";
+  if (f->months)
+    s += std::to_string(f->months) + "M";
+  if (f->days)
+    s += std::to_string(f->days) + "D";
+  return s;
+}
+static bool parseIsoDateStr(const std::string& s, int32_t& y, int32_t& m, int32_t& d) {
+  return sscanf(s.c_str(), "%d-%d-%d", &y, &m, &d) == 3;
+}
+static bool parseIsoTimeStr(const std::string& s, int32_t& hh, int32_t& mm, int32_t& ss, int32_t& ns) {
+  ss = ns = 0;
+  int n = sscanf(s.c_str(), "%d:%d:%d", &hh, &mm, &ss);
+  if (n < 2)
+    return false;
+  size_t dot = s.find('.');
+  if (dot != std::string::npos) {
+    std::string frac = s.substr(dot + 1);
+    while (frac.size() < 9)
+      frac.push_back('0');
+    ns = (int32_t)strtol(frac.substr(0, 9).c_str(), nullptr, 10);
+  }
+  return true;
+}
+static std::string dtfFormat(void* fmtObj, void* temporalObj) {
+  if (!fmtObj || !temporalObj)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  JDtfFields* df = (JDtfFields*)((JHeader*)fmtObj + 1);
+  JHeader* th = (JHeader*)temporalObj;
+  int32_t y = 0, mo = 0, d = 0, hh = 0, mi = 0, ss = 0, ns = 0;
+  if (th->cls == gRt->clsLocalDate) {
+    auto* f = (JLocalDateFields*)(th + 1);
+    y = f->year;
+    mo = f->month;
+    d = f->day;
+  } else if (th->cls == gRt->clsLocalTime) {
+    auto* f = (JLocalTimeFields*)(th + 1);
+    hh = f->hour;
+    mi = f->minute;
+    ss = f->second;
+    ns = f->nano;
+  } else if (th->cls == gRt->clsLocalDateTime) {
+    auto* f = (JLocalDateTimeFields*)(th + 1);
+    y = f->year;
+    mo = f->month;
+    d = f->day;
+    hh = f->hour;
+    mi = f->minute;
+    ss = f->second;
+    ns = f->nano;
+  }
+  if (df->kind == 1)
+    return fmtIsoDate(y, mo, d);
+  if (df->kind == 2)
+    return fmtIsoTime(hh, mi, ss, ns);
+  if (df->kind == 3)
+    return fmtIsoDate(y, mo, d) + "T" + fmtIsoTime(hh, mi, ss, ns);
+  std::string pat = df->pattern ? jstrToStd(df->pattern) : "";
+  std::string out;
+  for (size_t i = 0; i < pat.size();) {
+    if (pat[i] == '\'') {
+      i++;
+      while (i < pat.size() && pat[i] != '\'')
+        out.push_back(pat[i++]);
+      if (i < pat.size())
+        i++;
+      continue;
+    }
+    char c = pat[i];
+    size_t j = i;
+    while (j < pat.size() && pat[j] == c)
+      j++;
+    size_t cnt = j - i;
+    char buf[32];
+    if (c == 'y') {
+      snprintf(buf, sizeof(buf), cnt == 2 ? "%02d" : "%04d", cnt == 2 ? (y % 100) : y);
+      out += buf;
+    } else if (c == 'M') {
+      snprintf(buf, sizeof(buf), cnt >= 2 ? "%02d" : "%d", mo);
+      out += buf;
+    } else if (c == 'd') {
+      snprintf(buf, sizeof(buf), cnt >= 2 ? "%02d" : "%d", d);
+      out += buf;
+    } else if (c == 'H') {
+      snprintf(buf, sizeof(buf), cnt >= 2 ? "%02d" : "%d", hh);
+      out += buf;
+    } else if (c == 'm') {
+      snprintf(buf, sizeof(buf), cnt >= 2 ? "%02d" : "%d", mi);
+      out += buf;
+    } else if (c == 's') {
+      snprintf(buf, sizeof(buf), cnt >= 2 ? "%02d" : "%d", ss);
+      out += buf;
+    } else if (c == 'S') {
+      snprintf(buf, sizeof(buf), "%09d", ns);
+      out.append(buf, std::min<size_t>(cnt, 9));
+    } else {
+      out.append(pat, i, cnt);
+    }
+    i = j;
+  }
+  return out;
+}
+static bool dtfParseFields(void* fmtObj, const std::string& text,
+                           int32_t& y, int32_t& mo, int32_t& d, int32_t& hh, int32_t& mi, int32_t& ss, int32_t& ns) {
+  JDtfFields* df = (JDtfFields*)((JHeader*)fmtObj + 1);
+  if (df->kind == 1)
+    return parseIsoDateStr(text, y, mo, d);
+  if (df->kind == 2)
+    return parseIsoTimeStr(text, hh, mi, ss, ns);
+  if (df->kind == 3) {
+    size_t tp = text.find('T');
+    return tp != std::string::npos && parseIsoDateStr(text.substr(0, tp), y, mo, d) &&
+           parseIsoTimeStr(text.substr(tp + 1), hh, mi, ss, ns);
+  }
+  std::string pat = df->pattern ? jstrToStd(df->pattern) : "";
+  size_t pi = 0, ti = 0;
+  auto readDigits = [&](size_t maxN) -> int32_t {
+    size_t st = ti;
+    while (ti < text.size() && ti - st < maxN && text[ti] >= '0' && text[ti] <= '9')
+      ti++;
+    if (ti == st)
+      return -1;
+    return (int32_t)strtol(text.substr(st, ti - st).c_str(), nullptr, 10);
+  };
+  while (pi < pat.size()) {
+    if (pat[pi] == '\'') {
+      pi++;
+      while (pi < pat.size() && pat[pi] != '\'') {
+        if (ti >= text.size() || text[ti] != pat[pi])
+          return false;
+        pi++;
+        ti++;
+      }
+      if (pi < pat.size())
+        pi++;
+      continue;
+    }
+    char c = pat[pi];
+    size_t j = pi;
+    while (j < pat.size() && pat[j] == c)
+      j++;
+    size_t cnt = j - pi;
+    if (c == 'y' || c == 'M' || c == 'd' || c == 'H' || c == 'm' || c == 's' || c == 'S') {
+      int32_t v = readDigits(c == 'y' ? (cnt == 2 ? 2 : 4) : (c == 'S' ? cnt : 2));
+      if (v < 0)
+        return false;
+      if (c == 'y')
+        y = cnt == 2 ? (2000 + v) : v;
+      else if (c == 'M')
+        mo = v;
+      else if (c == 'd')
+        d = v;
+      else if (c == 'H')
+        hh = v;
+      else if (c == 'm')
+        mi = v;
+      else if (c == 's')
+        ss = v;
+      else if (c == 'S') {
+        int64_t scaled = v;
+        for (size_t k = cnt; k < 9; k++)
+          scaled *= 10;
+        ns = (int32_t)scaled;
+      }
+    } else {
+      for (size_t k = 0; k < cnt; k++) {
+        if (ti >= text.size() || text[ti] != c)
+          return false;
+        ti++;
+      }
+    }
+    pi = j;
+  }
+  return ti == text.size();
+}
+
 // --- Unified Built-in JDK Host Table (shared by Interpreter & JIT) ---
 
 static int32_t jvmListIsEmpty(void* c) { return jvmListSize(c) == 0 ? 1 : 0; }
@@ -6958,6 +11196,45 @@ static void jvmSbInitEmpty(void* sb) { jvmSbInitStr(sb, nullptr); }
 static void jvmSbInitCap(void* sb, int32_t) { jvmSbInitStr(sb, nullptr); }
 static int32_t jvmStrIsEmpty(void* s) { return jvmStrLen(s) == 0 ? 1 : 0; }
 static void* jvmStrId(void* s) { return s; }
+
+static JHeader* jvmStreamFromRefArray(JHeader* arr);
+static void* jvmStrLines(void* s) {
+  if (!s)
+    jvmThrowNew("java/lang/NullPointerException", "");
+  const char* p = jstrData((JHeader*)s);
+  size_t n = (size_t)((JHeader*)s)->len;
+  std::vector<JHeader*> lines;
+  size_t i = 0;
+  while (i < n) {
+    size_t st = i;
+    while (i < n && p[i] != '\n' && p[i] != '\r')
+      i++;
+    lines.push_back(jvmNewString(p + st, i - st));
+    if (i < n) {
+      if (p[i] == '\r' && i + 1 < n && p[i + 1] == '\n')
+        i += 2;
+      else
+        i++;
+    }
+  }
+  JHeader* arr = (JHeader*)jvmNewRefArray(gRt->resolveArrayClass("[Ljava/lang/String;"), (int32_t)lines.size());
+  JHeader** el = (JHeader**)(arr + 1);
+  for (size_t k = 0; k < lines.size(); k++)
+    el[k] = lines[k];
+  return jvmStreamFromRefArray(arr);
+}
+static void* jvmNewStringBox() {
+  JHeader* h = (JHeader*)gHeap.allocRaw(sizeof(JHeader) + sizeof(JHeader*), HK_STRING_BOX);
+  h->len = 0;
+  h->cls = gRt->clsString;
+  return h;
+}
+static void jvmStrBoxSet(void* boxObj, JHeader* inner) {
+  JHeader* h = (JHeader*)boxObj;
+  h->kind = (h->kind & ~0xffu) | HK_STRING_BOX;
+  h->len = inner ? inner->len : 0;
+  memcpy(h + 1, &inner, sizeof(inner));
+}
 
 struct BuiltinDesc {
   const char* cls;
@@ -7050,6 +11327,16 @@ static const BuiltinDesc kBuiltinDescs[] = {
     {"java/lang/String", "startsWith", "LI", "jvm_str_starts", (void*)&jvmStrStartsWith, "ILLI"},
     {"java/lang/String", "endsWith", nullptr, "jvm_str_ends", (void*)&jvmStrEndsWith, "ILL"},
     {"java/lang/String", "trim", nullptr, "jvm_str_trim", (void*)&jvmStrTrim, "LL"},
+    {"java/lang/String", "strip", nullptr, "jvm_str_strip", (void*)&jvmStrStrip, "LLI", 0, true},
+    {"java/lang/String", "stripLeading", nullptr, "jvm_str_strip", (void*)&jvmStrStrip, "LLI", 1, true},
+    {"java/lang/String", "stripTrailing", nullptr, "jvm_str_strip", (void*)&jvmStrStrip, "LLI", 2, true},
+    {"java/lang/String", "isBlank", nullptr, "jvm_str_blank", (void*)&jvmStrIsBlank, "IL"},
+    {"java/lang/String", "repeat", "I", "jvm_str_repeat", (void*)&jvmStrRepeat, "LLI"},
+    {"java/lang/String", "lines", "", "jvm_str_lines", (void*)&jvmStrLines, "LL"},
+    {"java/lang/String", "formatted", nullptr, "jvm_str_format", (void*)&jvmStringFormat, "LLL"},
+    {"java/lang/String", "contains", nullptr, "jvm_str_contains", (void*)&jvmStrContains, "ILL"},
+    {"java/lang/String", "equalsIgnoreCase", nullptr, "jvm_str_eqic", (void*)&jvmStrEqualsIgnoreCase, "ILL"},
+    {"java/lang/String", "getBytes", "", "jvm_str_bytes", (void*)&jvmStrGetBytes, "LL"},
     {"java/lang/String", "toLowerCase", nullptr, "jvm_str_case", (void*)&jvmStrToCase, "LLI", 0, true},
     {"java/lang/String", "toUpperCase", nullptr, "jvm_str_case", (void*)&jvmStrToCase, "LLI", 1, true},
     {"java/lang/String", "replace", "CC", "jvm_str_repc", (void*)&jvmStrReplaceC, "LLII"},
@@ -7468,12 +11755,2697 @@ static void parseConcatRecipe(const JClass& cls, const BootstrapMethod& bm, cons
 
 // --- Built-in JDK Call Dispatch (Interpreter) ---
 
+__attribute__((noinline)) static bool tryBuiltinStreamAndColl(JvmRuntime& rt, const std::string& cn, const std::string& mn, const std::string& md,
+                                                              const std::vector<JVal>& ca, const std::vector<char>& pRaw, JVal& out) {
+  if (cn == "java/util/Arrays") {
+    if (mn == "stream") {
+      JHeader* arr = (JHeader*)ca[0].p();
+      if (!arr)
+        jvmThrowNew("java/lang/NullPointerException", "");
+      int64_t lo = pRaw.size() >= 3 ? ca[1].i() : 0;
+      int64_t hi = pRaw.size() >= 3 ? ca[2].i() : arr->len;
+      uint32_t hk = heapKind(arr);
+      if (hk == 10)
+        return out = JVal::ofRef(makeStream(SOP_ARR_INT, SE_INT, nullptr, arr, nullptr, nullptr, lo, hi)), true;
+      if (hk == 11)
+        return out = JVal::ofRef(makeStream(SOP_ARR_LONG, SE_LONG, nullptr, arr, nullptr, nullptr, lo, hi)), true;
+      if (hk == 7)
+        return out = JVal::ofRef(makeStream(SOP_ARR_DBL, SE_DBL, nullptr, arr, nullptr, nullptr, lo, hi)), true;
+      return out = JVal::ofRef(makeStream(SOP_ARR_REF, SE_REF, nullptr, arr, nullptr, nullptr, lo, hi)), true;
+    }
+    if (mn == "asList") {
+      JHeader* arr = (JHeader*)ca[0].p();
+      if (!arr)
+        jvmThrowNew("java/lang/NullPointerException", "");
+      JHeader* al = jvmNewObjRaw(rt.clsArrayList);
+      jvmAlInit(al, arr->len);
+      void** el = (void**)(arr + 1);
+      for (int32_t i = 0; i < arr->len; i++)
+        jvmAlAdd(al, el[i]);
+      return out = JVal::ofRef(al), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/List" || cn == "java/util/Set" || cn == "java/util/Collection" || cn == "java/lang/Iterable" ||
+      cn == "java/util/ArrayList" || cn == "java/util/Collections$UnmodifiableList" || cn == "java/util/Collections$UnmodifiableSet" ||
+      cn == "java/util/HashSet") {
+    if (mn == "of" && (cn == "java/util/List" || cn == "java/util/Set")) {
+      std::vector<void*> items;
+      if (pRaw.size() == 1 && pRaw[0] == '[') {
+        JHeader* arr = (JHeader*)ca[0].p();
+        if (!arr)
+          jvmThrowNew("java/lang/NullPointerException", "");
+        void** el = (void**)(arr + 1);
+        for (int32_t i = 0; i < arr->len; i++) {
+          if (!el[i])
+            jvmThrowNew("java/lang/NullPointerException", "null element");
+          items.push_back(el[i]);
+        }
+      } else {
+        for (size_t i = 0; i < ca.size(); i++) {
+          if (!ca[i].p())
+            jvmThrowNew("java/lang/NullPointerException", "null element");
+          items.push_back(ca[i].p());
+        }
+      }
+      if (cn == "java/util/List") {
+        JHeader* al = jvmNewObjRaw(rt.clsArrayList);
+        jvmAlInit(al, (int32_t)items.size());
+        for (void* e : items)
+          jvmAlAdd(al, e);
+        JHeader* ul = jvmNewObjRaw(rt.clsUnmodList);
+        memcpy(ul + 1, &al, sizeof(al));
+        return out = JVal::ofRef(ul), true;
+      }
+      JHeader* hs = jvmNewObjRaw(rt.clsHashSet);
+      jvmHsInit(hs, std::max<int32_t>(16, (int32_t)items.size() * 2));
+      for (void* e : items)
+        if (!jvmHsAdd(hs, e))
+          jvmThrowNew("java/lang/IllegalArgumentException", "duplicate element");
+      JHeader* us = jvmNewObjRaw(rt.clsUnmodSet);
+      memcpy(us + 1, &hs, sizeof(hs));
+      return out = JVal::ofRef(us), true;
+    }
+    if (mn == "stream")
+      return out = JVal::ofRef(jvmStreamFromRefArray(jvmCollectionToRefArray(ca[0].p()))), true;
+    if (mn == "sort" && pRaw.size() == 1)
+      return jvmCollectionsSort(ca[0].p(), ca[1].p()), true;
+    if (mn == "forEach" && pRaw.size() == 1)
+      return jvmListForEach(ca[0].p(), ca[1].p()), true;
+    if (mn == "removeIf" && pRaw.size() == 1)
+      return out = JVal::ofInt(jvmCollRemoveIf(ca[0].p(), ca[1].p())), true;
+    if (mn == "replaceAll" && pRaw.size() == 1)
+      return jvmListReplaceAll(ca[0].p(), ca[1].p()), true;
+    if (mn == "toArray") {
+      JHeader* arr = jvmCollectionToRefArray(ca[0].p());
+      if (pRaw.size() == 1) {
+        JHeader* target = (JHeader*)ca[1].p();
+        JClass* ac = target && target->cls ? target->cls : rt.resolveArrayClass("[Ljava/lang/Object;");
+        JHeader* dst = (target && target->len >= arr->len) ? target : (JHeader*)jvmNewRefArray(ac, arr->len);
+        if (arr->len > 0)
+          memcpy(dst + 1, arr + 1, (size_t)arr->len * sizeof(void*));
+        if (dst->len > arr->len)
+          ((void**)(dst + 1))[arr->len] = nullptr;
+        return out = JVal::ofRef(dst), true;
+      }
+      return out = JVal::ofRef(arr), true;
+    }
+    if (mn == "addAll" && pRaw.size() == 1) {
+      void* itr = jvmListIterator(ca[1].p());
+      int32_t chg = 0;
+      while (jvmItrHasNext(itr))
+        chg |= jvmListAdd(ca[0].p(), jvmItrNext(itr));
+      return out = JVal::ofInt(chg), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/Map" || cn == "java/util/HashMap" || cn == "java/util/Collections$UnmodifiableMap") {
+    if (mn == "entry" && pRaw.size() == 2) {
+      if (!ca[0].p() || !ca[1].p())
+        jvmThrowNew("java/lang/NullPointerException", "");
+      return out = JVal::ofRef(makeMapEntry(ca[0].p(), ca[1].p())), true;
+    }
+    if (mn == "of") {
+      JHeader* hm = jvmNewObjRaw(rt.clsHashMap);
+      jvmHmInit(hm, std::max<int32_t>(16, (int32_t)ca.size()));
+      for (size_t i = 0; i + 1 < ca.size(); i += 2) {
+        if (!ca[i].p() || !ca[i + 1].p())
+          jvmThrowNew("java/lang/NullPointerException", "");
+        if (jvmHmContainsKey(hm, ca[i].p()))
+          jvmThrowNew("java/lang/IllegalArgumentException", "duplicate key");
+        jvmHmPut(hm, ca[i].p(), ca[i + 1].p());
+      }
+      JHeader* um = jvmNewObjRaw(rt.clsUnmodMap);
+      memcpy(um + 1, &hm, sizeof(hm));
+      return out = JVal::ofRef(um), true;
+    }
+    if (mn == "ofEntries" && pRaw.size() == 1) {
+      JHeader* arr = (JHeader*)ca[0].p();
+      if (!arr)
+        jvmThrowNew("java/lang/NullPointerException", "");
+      JHeader* hm = jvmNewObjRaw(rt.clsHashMap);
+      jvmHmInit(hm, std::max<int32_t>(16, arr->len * 2));
+      JHeader** el = (JHeader**)(arr + 1);
+      for (int32_t i = 0; i < arr->len; i++) {
+        if (!el[i])
+          jvmThrowNew("java/lang/NullPointerException", "");
+        JMapEntryFields* ef = (JMapEntryFields*)(el[i] + 1);
+        if (!ef->key || !ef->val)
+          jvmThrowNew("java/lang/NullPointerException", "");
+        if (jvmHmContainsKey(hm, ef->key))
+          jvmThrowNew("java/lang/IllegalArgumentException", "duplicate key");
+        jvmHmPut(hm, ef->key, ef->val);
+      }
+      JHeader* um = jvmNewObjRaw(rt.clsUnmodMap);
+      memcpy(um + 1, &hm, sizeof(hm));
+      return out = JVal::ofRef(um), true;
+    }
+    if (mn == "putIfAbsent")
+      return out = JVal::ofRef(jvmMapPutIfAbsent(ca[0].p(), ca[1].p(), ca[2].p())), true;
+    if (mn == "computeIfAbsent")
+      return out = JVal::ofRef(jvmMapComputeIfAbsent(ca[0].p(), ca[1].p(), ca[2].p())), true;
+    if (mn == "merge")
+      return out = JVal::ofRef(jvmMapMerge(ca[0].p(), ca[1].p(), ca[2].p(), ca[3].p())), true;
+    if (mn == "forEach")
+      return jvmMapForEach(ca[0].p(), ca[1].p()), true;
+    if (mn == "entrySet")
+      return out = JVal::ofRef(jvmMapEntrySet(ca[0].p())), true;
+    if (mn == "containsValue") {
+      JHeader* vals = (JHeader*)jvmMapValues(ca[0].p());
+      return out = JVal::ofInt(jvmListContains(vals, ca[1].p())), true;
+    }
+    if (cn == "java/util/Collections$UnmodifiableMap") {
+      if (mn == "get")
+        return out = JVal::ofRef(jvmMapGet(ca[0].p(), ca[1].p())), true;
+      if (mn == "getOrDefault")
+        return out = JVal::ofRef(jvmMapGetOrDefault(ca[0].p(), ca[1].p(), ca[2].p())), true;
+      if (mn == "containsKey")
+        return out = JVal::ofInt(jvmMapContainsKey(ca[0].p(), ca[1].p())), true;
+      if (mn == "size")
+        return out = JVal::ofInt(jvmMapSize(ca[0].p())), true;
+      if (mn == "isEmpty")
+        return out = JVal::ofInt(jvmMapIsEmpty(ca[0].p())), true;
+      if (mn == "keySet")
+        return out = JVal::ofRef(jvmMapKeySet(ca[0].p())), true;
+      if (mn == "values")
+        return out = JVal::ofRef(jvmMapValues(ca[0].p())), true;
+      if (mn == "put" || mn == "remove" || mn == "clear")
+        jvmThrowNew("java/lang/UnsupportedOperationException", "");
+    }
+    return false;
+  }
+  if (cn == "java/util/Map$Entry") {
+    JMapEntryFields* ef = (JMapEntryFields*)((JHeader*)ca[0].p() + 1);
+    if (mn == "getKey")
+      return out = JVal::ofRef(ef->key), true;
+    if (mn == "getValue")
+      return out = JVal::ofRef(ef->val), true;
+    if (mn == "setValue")
+      jvmThrowNew("java/lang/UnsupportedOperationException", "");
+    return false;
+  }
+  if (cn == "java/util/LinkedHashMap") {
+    if (mn == "<init>")
+      return jvmLhmInit(ca[0].p(), pRaw.size() >= 1 && pRaw[0] == 'I' ? ca[1].i() : 16), true;
+    if (mn == "put")
+      return out = JVal::ofRef(jvmLhmPut(ca[0].p(), ca[1].p(), ca[2].p())), true;
+    if (mn == "get")
+      return out = JVal::ofRef(jvmLhmGet(ca[0].p(), ca[1].p())), true;
+    if (mn == "getOrDefault")
+      return out = JVal::ofRef(jvmLhmGetOrDefault(ca[0].p(), ca[1].p(), ca[2].p())), true;
+    if (mn == "containsKey")
+      return out = JVal::ofInt(jvmLhmContainsKey(ca[0].p(), ca[1].p())), true;
+    if (mn == "remove")
+      return out = JVal::ofRef(jvmLhmRemove(ca[0].p(), ca[1].p())), true;
+    if (mn == "size")
+      return out = JVal::ofInt(jvmLhmSize(ca[0].p())), true;
+    if (mn == "isEmpty")
+      return out = JVal::ofInt(jvmLhmSize(ca[0].p()) == 0 ? 1 : 0), true;
+    if (mn == "clear")
+      return jvmLhmClear(ca[0].p()), true;
+    if (mn == "keySet")
+      return out = JVal::ofRef(jvmLhmExtractList(ca[0].p(), false)), true;
+    if (mn == "values")
+      return out = JVal::ofRef(jvmLhmExtractList(ca[0].p(), true)), true;
+    return false;
+  }
+  if (cn == "java/util/LinkedHashSet") {
+    if (mn == "<init>") {
+      JTreeSetFields* f = (JTreeSetFields*)((JHeader*)ca[0].p() + 1);
+      f->map = jvmNewObjRaw(rt.clsLinkedHashMap);
+      jvmLhmInit(f->map, pRaw.size() >= 1 && pRaw[0] == 'I' ? ca[1].i() : 16);
+      return true;
+    }
+    if (mn == "add")
+      return out = JVal::ofInt(jvmLhsAdd(ca[0].p(), ca[1].p())), true;
+    if (mn == "contains")
+      return out = JVal::ofInt(jvmLhsContains(ca[0].p(), ca[1].p())), true;
+    if (mn == "remove")
+      return out = JVal::ofInt(jvmLhsRemove(ca[0].p(), ca[1].p())), true;
+    if (mn == "size")
+      return out = JVal::ofInt(jvmLhsSize(ca[0].p())), true;
+    if (mn == "isEmpty")
+      return out = JVal::ofInt(jvmLhsSize(ca[0].p()) == 0 ? 1 : 0), true;
+    if (mn == "clear")
+      return jvmLhsClear(ca[0].p()), true;
+    if (mn == "iterator")
+      return out = JVal::ofRef(jvmLhsIterator(ca[0].p())), true;
+    return false;
+  }
+  if (cn == "java/util/TreeSet") {
+    if (mn == "<init>") {
+      JTreeSetFields* f = (JTreeSetFields*)((JHeader*)ca[0].p() + 1);
+      f->map = jvmNewObjRaw(rt.clsTreeMap);
+      if (pRaw.size() == 1)
+        tmBody(f->map)->comparator = (JHeader*)ca[1].p();
+      return true;
+    }
+    if (mn == "add")
+      return out = JVal::ofInt(jvmTsAdd(ca[0].p(), ca[1].p())), true;
+    if (mn == "contains")
+      return out = JVal::ofInt(jvmTsContains(ca[0].p(), ca[1].p())), true;
+    if (mn == "remove")
+      return out = JVal::ofInt(jvmTsRemove(ca[0].p(), ca[1].p())), true;
+    if (mn == "size")
+      return out = JVal::ofInt(jvmTsSize(ca[0].p())), true;
+    if (mn == "isEmpty")
+      return out = JVal::ofInt(jvmTsSize(ca[0].p()) == 0 ? 1 : 0), true;
+    if (mn == "clear")
+      return jvmTsClear(ca[0].p()), true;
+    if (mn == "iterator")
+      return out = JVal::ofRef(jvmTsIterator(ca[0].p())), true;
+    if (mn == "first")
+      return out = JVal::ofRef(jvmTmFirstKey(tsMap(ca[0].p()))), true;
+    if (mn == "last")
+      return out = JVal::ofRef(jvmTmLastKey(tsMap(ca[0].p()))), true;
+    return false;
+  }
+  if (cn == "java/util/BitSet") {
+    if (mn == "<init>") {
+      int32_t nb = pRaw.size() == 1 ? ca[1].i() : 64;
+      if (nb < 0)
+        jvmThrowNew("java/lang/NegativeArraySizeException", std::to_string(nb));
+      bsEnsureWords(bsBody(ca[0].p()), std::max(1, (nb + 63) >> 6));
+      return true;
+    }
+    if (mn == "set") {
+      if (pRaw.size() == 1)
+        bsSet(ca[0].p(), ca[1].i(), true);
+      else if (pRaw[1] == 'Z')
+        bsSet(ca[0].p(), ca[1].i(), ca[2].i() != 0);
+      else
+        for (int32_t i = ca[1].i(); i < ca[2].i(); i++)
+          bsSet(ca[0].p(), i, true);
+      return true;
+    }
+    if (mn == "clear") {
+      if (pRaw.empty()) {
+        JBitSetFields* b = bsBody(ca[0].p());
+        if (b->words)
+          memset(b->words + 1, 0, (size_t)b->words->len * 8);
+      } else if (pRaw.size() == 1)
+        bsSet(ca[0].p(), ca[1].i(), false);
+      else
+        for (int32_t i = ca[1].i(); i < ca[2].i(); i++)
+          bsSet(ca[0].p(), i, false);
+      return true;
+    }
+    if (mn == "flip") {
+      int32_t lo = ca[1].i(), hi = pRaw.size() == 2 ? ca[2].i() : (lo + 1);
+      for (int32_t i = lo; i < hi; i++)
+        bsSet(ca[0].p(), i, !bsGet(ca[0].p(), i));
+      return true;
+    }
+    if (mn == "get")
+      return out = JVal::ofInt(bsGet(ca[0].p(), ca[1].i())), true;
+    if (mn == "cardinality")
+      return out = JVal::ofInt(bsCardinality(ca[0].p())), true;
+    if (mn == "length")
+      return out = JVal::ofInt(bsLength(ca[0].p())), true;
+    if (mn == "size") {
+      JBitSetFields* b = bsBody(ca[0].p());
+      return out = JVal::ofInt(b->words ? b->words->len * 64 : 0), true;
+    }
+    if (mn == "isEmpty")
+      return out = JVal::ofInt(bsLength(ca[0].p()) == 0 ? 1 : 0), true;
+    if (mn == "nextSetBit")
+      return out = JVal::ofInt(bsNextBit(ca[0].p(), ca[1].i(), true)), true;
+    if (mn == "nextClearBit")
+      return out = JVal::ofInt(bsNextBit(ca[0].p(), ca[1].i(), false)), true;
+    if (mn == "and" || mn == "or" || mn == "xor" || mn == "andNot") {
+      JBitSetFields *a = bsBody(ca[0].p()), *b = bsBody(ca[1].p());
+      int32_t na = a->words ? a->words->len : 0, nb = b->words ? b->words->len : 0;
+      if (mn == "or" || mn == "xor") {
+        bsEnsureWords(a, nb);
+        na = a->words ? a->words->len : 0;
+      }
+      uint64_t* wa = a->words ? (uint64_t*)(a->words + 1) : nullptr;
+      const uint64_t* wb = b->words ? (const uint64_t*)(b->words + 1) : nullptr;
+      int32_t common = std::min(na, nb);
+      for (int32_t i = 0; i < common; i++)
+        if (mn == "and")
+          wa[i] &= wb[i];
+        else if (mn == "or")
+          wa[i] |= wb[i];
+        else if (mn == "xor")
+          wa[i] ^= wb[i];
+        else
+          wa[i] &= ~wb[i];
+      if (mn == "and")
+        for (int32_t i = common; i < na; i++)
+          wa[i] = 0;
+      return true;
+    }
+    if (mn == "intersects") {
+      JBitSetFields *a = bsBody(ca[0].p()), *b = bsBody(ca[1].p());
+      int32_t common = std::min(a->words ? a->words->len : 0, b->words ? b->words->len : 0);
+      const uint64_t* wa = a->words ? (const uint64_t*)(a->words + 1) : nullptr;
+      const uint64_t* wb = b->words ? (const uint64_t*)(b->words + 1) : nullptr;
+      for (int32_t i = 0; i < common; i++)
+        if (wa[i] & wb[i])
+          return out = JVal::ofInt(1), true;
+      return out = JVal::ofInt(0), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/Base64") {
+    if (mn == "getEncoder" || mn == "getUrlEncoder" || mn == "getMimeEncoder") {
+      JHeader* e = jvmNewObjRaw(rt.clsBase64Encoder);
+      JBase64EncFields* ef = (JBase64EncFields*)(e + 1);
+      ef->isUrl = (mn == "getUrlEncoder") ? 1 : 0;
+      ef->doPad = 1;
+      return out = JVal::ofRef(e), true;
+    }
+    if (mn == "getDecoder" || mn == "getUrlDecoder" || mn == "getMimeDecoder") {
+      JHeader* d = jvmNewObjRaw(rt.clsBase64Decoder);
+      ((JBase64DecFields*)(d + 1))->isUrl = (mn == "getUrlDecoder") ? 1 : 0;
+      return out = JVal::ofRef(d), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/Base64$Encoder") {
+    JBase64EncFields* ef = (JBase64EncFields*)((JHeader*)ca[0].p() + 1);
+    if (mn == "withoutPadding") {
+      JHeader* e = jvmNewObjRaw(rt.clsBase64Encoder);
+      JBase64EncFields* nf = (JBase64EncFields*)(e + 1);
+      nf->isUrl = ef->isUrl;
+      nf->doPad = 0;
+      return out = JVal::ofRef(e), true;
+    }
+    if (mn == "encodeToString" || mn == "encode") {
+      JHeader* arr = (JHeader*)ca[1].p();
+      if (!arr)
+        jvmThrowNew("java/lang/NullPointerException", "");
+      std::string enc = base64EncodeBytes((const uint8_t*)(arr + 1), (size_t)arr->len, ef->isUrl != 0, ef->doPad != 0);
+      if (mn == "encodeToString")
+        return out = JVal::ofRef(jvmNewString(enc.data(), enc.size())), true;
+      JHeader* res = (JHeader*)jvmNewArray(8, (int32_t)enc.size());
+      if (!enc.empty())
+        memcpy(res + 1, enc.data(), enc.size());
+      return out = JVal::ofRef(res), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/Base64$Decoder") {
+    JBase64DecFields* df = (JBase64DecFields*)((JHeader*)ca[0].p() + 1);
+    if (mn == "decode") {
+      std::vector<uint8_t> dec;
+      JHeader* arg = (JHeader*)ca[1].p();
+      if (!arg)
+        jvmThrowNew("java/lang/NullPointerException", "");
+      if (isJString(arg))
+        dec = base64DecodeBytes((const uint8_t*)jstrData(arg), (size_t)arg->len, df->isUrl != 0);
+      else
+        dec = base64DecodeBytes((const uint8_t*)(arg + 1), (size_t)arg->len, df->isUrl != 0);
+      JHeader* res = (JHeader*)jvmNewArray(8, (int32_t)dec.size());
+      if (!dec.empty())
+        memcpy(res + 1, dec.data(), dec.size());
+      return out = JVal::ofRef(res), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/Scanner") {
+    JScannerFields* sc = scBody(ca[0].p());
+    if (mn == "<init>") {
+      JHeader* arg = (JHeader*)ca[1].p();
+      if (!arg)
+        jvmThrowNew("java/lang/NullPointerException", "");
+      if (isJString(arg)) {
+        sc->src = arg;
+      } else if (arg->cls == rt.clsFile || arg->cls == rt.clsPath) {
+        std::string p = arg->cls == rt.clsFile ? fileObjPath(arg) : pathObjStr(arg);
+        FILE* fp = fopen(p.c_str(), "rb");
+        if (!fp)
+          jvmThrowNew("java/io/FileNotFoundException", p);
+        std::string data;
+        char buf[1024];
+        size_t got;
+        while ((got = fread(buf, 1, sizeof(buf), fp)) > 0)
+          data.append(buf, got);
+        fclose(fp);
+        sc->src = jvmNewString(data.data(), data.size());
+      } else {
+        std::string data;
+        int32_t ch;
+        while ((ch = jvmStreamReadByte(arg)) >= 0)
+          data.push_back((char)ch);
+        sc->src = jvmNewString(data.data(), data.size());
+      }
+      sc->delim = nullptr;
+      sc->pos = 0;
+      return true;
+    }
+    if (mn == "useDelimiter") {
+      JHeader* arg = (JHeader*)ca[1].p();
+      if (!arg)
+        sc->delim = nullptr;
+      else if (arg->cls == rt.clsPattern)
+        sc->delim = ((JPatternFields*)(arg + 1))->regex;
+      else
+        sc->delim = arg;
+      return out = ca[0], true;
+    }
+    if (mn == "hasNext") {
+      int32_t a, b, np;
+      return out = JVal::ofInt(scNextTokenBounds(sc, a, b, np) ? 1 : 0), true;
+    }
+    if (mn == "next") {
+      int32_t a, b, np;
+      if (!scNextTokenBounds(sc, a, b, np))
+        jvmThrowNew("java/util/NoSuchElementException", "");
+      sc->pos = np;
+      return out = JVal::ofRef(jvmNewString(jstrData(sc->src) + a, (size_t)(b - a))), true;
+    }
+    if (mn == "hasNextInt" || mn == "hasNextLong" || mn == "hasNextDouble") {
+      int32_t a, b, np;
+      if (!scNextTokenBounds(sc, a, b, np))
+        return out = JVal::ofInt(0), true;
+      std::string tok(jstrData(sc->src) + a, (size_t)(b - a));
+      char* end = nullptr;
+      if (mn == "hasNextDouble")
+        (void)strtod(tok.c_str(), &end);
+      else
+        (void)strtoll(tok.c_str(), &end, 10);
+      return out = JVal::ofInt(end != tok.c_str() && *end == '\0' ? 1 : 0), true;
+    }
+    if (mn == "nextInt" || mn == "nextLong" || mn == "nextDouble") {
+      int32_t a, b, np;
+      if (!scNextTokenBounds(sc, a, b, np))
+        jvmThrowNew("java/util/NoSuchElementException", "");
+      std::string tok(jstrData(sc->src) + a, (size_t)(b - a));
+      sc->pos = np;
+      char* end = nullptr;
+      if (mn == "nextDouble") {
+        double v = strtod(tok.c_str(), &end);
+        if (end == tok.c_str() || *end != '\0')
+          jvmThrowNew("java/util/InputMismatchException", tok);
+        return out = JVal::ofDouble(v), true;
+      }
+      long long v = strtoll(tok.c_str(), &end, 10);
+      if (end == tok.c_str() || *end != '\0')
+        jvmThrowNew("java/util/InputMismatchException", tok);
+      return out = (mn == "nextLong" ? JVal::ofLong((int64_t)v) : JVal::ofInt((int32_t)v)), true;
+    }
+    if (mn == "hasNextLine")
+      return out = JVal::ofInt(sc->src && sc->pos < sc->src->len ? 1 : 0), true;
+    if (mn == "nextLine") {
+      if (!sc->src || sc->pos >= sc->src->len)
+        jvmThrowNew("java/util/NoSuchElementException", "");
+      const char* s = jstrData(sc->src);
+      int32_t st = sc->pos, n = sc->src->len;
+      while (sc->pos < n && s[sc->pos] != '\n' && s[sc->pos] != '\r')
+        sc->pos++;
+      int32_t en = sc->pos;
+      if (sc->pos < n) {
+        if (s[sc->pos] == '\r' && sc->pos + 1 < n && s[sc->pos + 1] == '\n')
+          sc->pos += 2;
+        else
+          sc->pos++;
+      }
+      return out = JVal::ofRef(jvmNewString(s + st, (size_t)(en - st))), true;
+    }
+    if (mn == "close")
+      return true;
+    return false;
+  }
+  if (cn == "java/util/OptionalInt" || cn == "java/util/OptionalLong" || cn == "java/util/OptionalDouble") {
+    if (mn == "of")
+      return out = JVal::ofRef(cn == "java/util/OptionalInt"    ? makeOptInt(true, ca[0].i())
+                               : cn == "java/util/OptionalLong" ? makeOptLong(true, ca[0].l())
+                                                                : makeOptDouble(true, ca[0].d())),
+             true;
+    if (mn == "empty")
+      return out = JVal::ofRef(cn == "java/util/OptionalInt"    ? makeOptInt(false, 0)
+                               : cn == "java/util/OptionalLong" ? makeOptLong(false, 0)
+                                                                : makeOptDouble(false, 0.0)),
+             true;
+    if (cn == "java/util/OptionalInt") {
+      auto* f = (JOptIntFields*)((JHeader*)ca[0].p() + 1);
+      if (mn == "isPresent")
+        return out = JVal::ofInt(f->present), true;
+      if (mn == "isEmpty")
+        return out = JVal::ofInt(!f->present), true;
+      if (mn == "getAsInt") {
+        if (!f->present)
+          jvmThrowNew("java/util/NoSuchElementException", "No value present");
+        return out = JVal::ofInt(f->value), true;
+      }
+      if (mn == "orElse")
+        return out = JVal::ofInt(f->present ? f->value : ca[1].i()), true;
+      if (mn == "orElseGet")
+        return out = JVal::ofInt(f->present ? f->value : (int32_t)callFn0(ca[1].p(), "getAsInt", "()I")), true;
+      if (mn == "ifPresent")
+        return (void)(f->present && (callFn1(ca[1].p(), "accept", "(I)V", (uint64_t)(int64_t)f->value), true)), true;
+    } else if (cn == "java/util/OptionalLong") {
+      auto* f = (JOptLongFields*)((JHeader*)ca[0].p() + 1);
+      if (mn == "isPresent")
+        return out = JVal::ofInt(f->present), true;
+      if (mn == "isEmpty")
+        return out = JVal::ofInt(!f->present), true;
+      if (mn == "getAsLong") {
+        if (!f->present)
+          jvmThrowNew("java/util/NoSuchElementException", "No value present");
+        return out = JVal::ofLong(f->value), true;
+      }
+      if (mn == "orElse")
+        return out = JVal::ofLong(f->present ? f->value : ca[1].l()), true;
+      if (mn == "orElseGet")
+        return out = JVal::ofLong(f->present ? f->value : (int64_t)callFn0(ca[1].p(), "getAsLong", "()J")), true;
+      if (mn == "ifPresent")
+        return (void)(f->present && (callFn1(ca[1].p(), "accept", "(J)V", (uint64_t)f->value), true)), true;
+    } else {
+      auto* f = (JOptDoubleFields*)((JHeader*)ca[0].p() + 1);
+      if (mn == "isPresent")
+        return out = JVal::ofInt(f->present), true;
+      if (mn == "isEmpty")
+        return out = JVal::ofInt(!f->present), true;
+      if (mn == "getAsDouble") {
+        if (!f->present)
+          jvmThrowNew("java/util/NoSuchElementException", "No value present");
+        return out = JVal::ofDouble(f->value), true;
+      }
+      if (mn == "orElse")
+        return out = JVal::ofDouble(f->present ? f->value : ca[1].d()), true;
+      if (mn == "orElseGet")
+        return out = JVal::ofDouble(f->present ? f->value : vmBitsToF64(callFn0(ca[1].p(), "getAsDouble", "()D"))), true;
+      if (mn == "ifPresent")
+        return (void)(f->present && (callFn1(ca[1].p(), "accept", "(D)V", vmF64Bits(f->value)), true)), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/IntSummaryStatistics" || cn == "java/util/LongSummaryStatistics" || cn == "java/util/DoubleSummaryStatistics") {
+    if (cn == "java/util/IntSummaryStatistics") {
+      auto* f = (JIntSummaryFields*)((JHeader*)ca[0].p() + 1);
+      if (mn == "<init>")
+        return f->count = 0, f->sum = 0, f->min = INT32_MAX, f->max = INT32_MIN, true;
+      if (mn == "accept") {
+        int32_t v = ca[1].i();
+        f->count++;
+        f->sum += v;
+        f->min = std::min(f->min, v);
+        f->max = std::max(f->max, v);
+        return true;
+      }
+      if (mn == "combine") {
+        auto* o = (JIntSummaryFields*)((JHeader*)ca[1].p() + 1);
+        f->count += o->count;
+        f->sum += o->sum;
+        f->min = std::min(f->min, o->min);
+        f->max = std::max(f->max, o->max);
+        return true;
+      }
+      if (mn == "getCount")
+        return out = JVal::ofLong(f->count), true;
+      if (mn == "getSum")
+        return out = JVal::ofLong(f->sum), true;
+      if (mn == "getMin")
+        return out = JVal::ofInt(f->min), true;
+      if (mn == "getMax")
+        return out = JVal::ofInt(f->max), true;
+      if (mn == "getAverage")
+        return out = JVal::ofDouble(f->count > 0 ? (double)f->sum / (double)f->count : 0.0), true;
+    } else if (cn == "java/util/LongSummaryStatistics") {
+      auto* f = (JLongSummaryFields*)((JHeader*)ca[0].p() + 1);
+      if (mn == "<init>")
+        return f->count = 0, f->sum = 0, f->min = INT64_MAX, f->max = INT64_MIN, true;
+      if (mn == "accept") {
+        int64_t v = ca[1].l();
+        f->count++;
+        f->sum += v;
+        f->min = std::min(f->min, v);
+        f->max = std::max(f->max, v);
+        return true;
+      }
+      if (mn == "getCount")
+        return out = JVal::ofLong(f->count), true;
+      if (mn == "getSum")
+        return out = JVal::ofLong(f->sum), true;
+      if (mn == "getMin")
+        return out = JVal::ofLong(f->min), true;
+      if (mn == "getMax")
+        return out = JVal::ofLong(f->max), true;
+      if (mn == "getAverage")
+        return out = JVal::ofDouble(f->count > 0 ? (double)f->sum / (double)f->count : 0.0), true;
+    } else {
+      auto* f = (JDoubleSummaryFields*)((JHeader*)ca[0].p() + 1);
+      if (mn == "<init>")
+        return f->count = 0, f->sum = 0.0, f->min = INFINITY, f->max = -INFINITY, true;
+      if (mn == "accept") {
+        double v = ca[1].d();
+        f->count++;
+        f->sum += v;
+        f->min = jvmMathMinD(f->min, v);
+        f->max = jvmMathMaxD(f->max, v);
+        return true;
+      }
+      if (mn == "combine") {
+        auto* o = (JDoubleSummaryFields*)((JHeader*)ca[1].p() + 1);
+        f->count += o->count;
+        f->sum += o->sum;
+        f->min = jvmMathMinD(f->min, o->min);
+        f->max = jvmMathMaxD(f->max, o->max);
+        return true;
+      }
+      if (mn == "getCount")
+        return out = JVal::ofLong(f->count), true;
+      if (mn == "getSum")
+        return out = JVal::ofDouble(f->sum), true;
+      if (mn == "getMin")
+        return out = JVal::ofDouble(f->min), true;
+      if (mn == "getMax")
+        return out = JVal::ofDouble(f->max), true;
+      if (mn == "getAverage")
+        return out = JVal::ofDouble(f->count > 0 ? f->sum / (double)f->count : 0.0), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/stream/Collectors") {
+    if (mn == "toList")
+      return out = JVal::ofRef(makeCollector(CK_TO_LIST)), true;
+    if (mn == "toUnmodifiableList")
+      return out = JVal::ofRef(makeCollector(CK_TO_UNMOD_LIST)), true;
+    if (mn == "toSet")
+      return out = JVal::ofRef(makeCollector(CK_TO_SET)), true;
+    if (mn == "toMap")
+      return out = JVal::ofRef(makeCollector(CK_TO_MAP, (JHeader*)ca[0].p(), (JHeader*)ca[1].p(), pRaw.size() >= 3 ? (JHeader*)ca[2].p() : nullptr)), true;
+    if (mn == "joining")
+      return out = JVal::ofRef(makeCollector(CK_JOINING, nullptr, nullptr, nullptr, nullptr,
+                                             pRaw.size() >= 1 ? (JHeader*)ca[0].p() : nullptr,
+                                             pRaw.size() >= 3 ? (JHeader*)ca[1].p() : nullptr,
+                                             pRaw.size() >= 3 ? (JHeader*)ca[2].p() : nullptr)),
+             true;
+    if (mn == "groupingBy")
+      return out = JVal::ofRef(makeCollector(CK_GROUPING_BY, (JHeader*)ca[0].p(), nullptr, nullptr,
+                                             pRaw.size() >= 2 ? (JHeader*)ca[1].p() : nullptr)),
+             true;
+    if (mn == "partitioningBy")
+      return out = JVal::ofRef(makeCollector(CK_PARTITIONING_BY, (JHeader*)ca[0].p(), nullptr, nullptr,
+                                             pRaw.size() >= 2 ? (JHeader*)ca[1].p() : nullptr)),
+             true;
+    if (mn == "counting")
+      return out = JVal::ofRef(makeCollector(CK_COUNTING)), true;
+    if (mn == "summingInt")
+      return out = JVal::ofRef(makeCollector(CK_SUMMING_INT, (JHeader*)ca[0].p())), true;
+    if (mn == "summingLong")
+      return out = JVal::ofRef(makeCollector(CK_SUMMING_LONG, (JHeader*)ca[0].p())), true;
+    if (mn == "summingDouble")
+      return out = JVal::ofRef(makeCollector(CK_SUMMING_DBL, (JHeader*)ca[0].p())), true;
+    if (mn == "averagingInt")
+      return out = JVal::ofRef(makeCollector(CK_AVERAGING_INT, (JHeader*)ca[0].p())), true;
+    if (mn == "averagingLong")
+      return out = JVal::ofRef(makeCollector(CK_AVERAGING_LONG, (JHeader*)ca[0].p())), true;
+    if (mn == "averagingDouble")
+      return out = JVal::ofRef(makeCollector(CK_AVERAGING_DBL, (JHeader*)ca[0].p())), true;
+    if (mn == "summarizingInt")
+      return out = JVal::ofRef(makeCollector(CK_SUMMARIZING_INT, (JHeader*)ca[0].p())), true;
+    if (mn == "summarizingDouble")
+      return out = JVal::ofRef(makeCollector(CK_SUMMARIZING_DBL, (JHeader*)ca[0].p())), true;
+    if (mn == "mapping")
+      return out = JVal::ofRef(makeCollector(CK_MAPPING, (JHeader*)ca[0].p(), nullptr, nullptr, (JHeader*)ca[1].p())), true;
+    return false;
+  }
+  if (cn == "java/util/stream/Stream" || cn == "java/util/stream/IntStream" ||
+      cn == "java/util/stream/LongStream" || cn == "java/util/stream/DoubleStream" ||
+      cn == "java/util/stream/BaseStream") {
+    int32_t staticEk = cn == "java/util/stream/IntStream"      ? SE_INT
+                       : cn == "java/util/stream/LongStream"   ? SE_LONG
+                       : cn == "java/util/stream/DoubleStream" ? SE_DBL
+                                                               : SE_REF;
+    // Static factories
+    if (mn == "empty")
+      return out = JVal::ofRef(makeStream(SOP_EMPTY, staticEk)), true;
+    if (mn == "of") {
+      if (pRaw.size() == 1 && pRaw[0] == '[') {
+        JHeader* arr = (JHeader*)ca[0].p();
+        int32_t op = staticEk == SE_INT ? SOP_ARR_INT : staticEk == SE_LONG ? SOP_ARR_LONG
+                                                    : staticEk == SE_DBL    ? SOP_ARR_DBL
+                                                                            : SOP_ARR_REF;
+        return out = JVal::ofRef(makeStream(op, staticEk, nullptr, arr, nullptr, nullptr, 0, arr ? arr->len : 0)), true;
+      }
+      if (staticEk == SE_INT) {
+        JHeader* arr = (JHeader*)jvmNewArray(10, 1);
+        ((int32_t*)(arr + 1))[0] = ca[0].i();
+        return out = JVal::ofRef(makeStream(SOP_ARR_INT, SE_INT, nullptr, arr, nullptr, nullptr, 0, 1)), true;
+      }
+      if (staticEk == SE_LONG) {
+        JHeader* arr = (JHeader*)jvmNewArray(11, 1);
+        ((int64_t*)(arr + 1))[0] = ca[0].l();
+        return out = JVal::ofRef(makeStream(SOP_ARR_LONG, SE_LONG, nullptr, arr, nullptr, nullptr, 0, 1)), true;
+      }
+      if (staticEk == SE_DBL) {
+        JHeader* arr = (JHeader*)jvmNewArray(7, 1);
+        ((double*)(arr + 1))[0] = ca[0].d();
+        return out = JVal::ofRef(makeStream(SOP_ARR_DBL, SE_DBL, nullptr, arr, nullptr, nullptr, 0, 1)), true;
+      }
+      JHeader* arr = (JHeader*)jvmNewRefArray(rt.resolveArrayClass("[Ljava/lang/Object;"), 1);
+      ((void**)(arr + 1))[0] = ca[0].p();
+      return out = JVal::ofRef(makeStream(SOP_ARR_REF, SE_REF, nullptr, arr, nullptr, nullptr, 0, 1)), true;
+    }
+    if (mn == "range" || mn == "rangeClosed") {
+      bool closed = (mn == "rangeClosed");
+      if (staticEk == SE_INT) {
+        int64_t a = ca[0].i(), b = (int64_t)ca[1].i() + (closed ? 1 : 0);
+        return out = JVal::ofRef(makeStream(SOP_RANGE_INT, SE_INT, nullptr, nullptr, nullptr, nullptr, a, b)), true;
+      }
+      return out = JVal::ofRef(makeStream(SOP_RANGE_LONG, SE_LONG, nullptr, nullptr, closed ? (JHeader*)jvmBoxBool(1) : nullptr, nullptr, ca[0].l(), ca[1].l())), true;
+    }
+    if (mn == "concat")
+      return out = JVal::ofRef(makeStream(SOP_CONCAT, staticEk, nullptr, (JHeader*)ca[1].p(), (JHeader*)ca[0].p())), true;
+    if (mn == "iterate") {
+      JHeader* fn1 = (JHeader*)ca[1].p();
+      JHeader* fn2 = pRaw.size() >= 3 ? (JHeader*)ca[2].p() : nullptr;
+      if (staticEk == SE_REF)
+        return out = JVal::ofRef(makeStream(SOP_ITERATE, SE_REF, nullptr, (JHeader*)ca[0].p(), fn1, fn2)), true;
+      return out = JVal::ofRef(makeStream(SOP_ITERATE, staticEk, nullptr, nullptr, fn1, fn2, (int64_t)ca[0].u)), true;
+    }
+    if (mn == "generate")
+      return out = JVal::ofRef(makeStream(SOP_GENERATE, staticEk, nullptr, nullptr, (JHeader*)ca[0].p())), true;
+
+    // Instance methods
+    JHeader* sh = (JHeader*)ca[0].p();
+    if (!sh)
+      jvmThrowNew("java/lang/NullPointerException", "");
+    int32_t ek = ((JStreamFields*)(sh + 1))->elemKind;
+    if (mn == "close" || mn == "sequential" || mn == "parallel" || mn == "unordered")
+      return (mn == "close" ? (void)0 : (void)(out = ca[0])), true;
+    if (mn == "filter")
+      return out = JVal::ofRef(makeStream(SOP_FILTER, ek, sh, nullptr, (JHeader*)ca[1].p())), true;
+    if (mn == "map")
+      return out = JVal::ofRef(makeStream(SOP_MAP, ek, sh, nullptr, (JHeader*)ca[1].p())), true;
+    if (mn == "flatMap")
+      return out = JVal::ofRef(makeStream(SOP_FLATMAP, ek, sh, nullptr, (JHeader*)ca[1].p())), true;
+    if (mn == "distinct")
+      return out = JVal::ofRef(makeStream(SOP_DISTINCT, ek, sh)), true;
+    if (mn == "sorted")
+      return out = JVal::ofRef(makeStream(SOP_SORTED, ek, sh, nullptr, pRaw.size() == 1 ? (JHeader*)ca[1].p() : nullptr)), true;
+    if (mn == "peek")
+      return out = JVal::ofRef(makeStream(SOP_PEEK, ek, sh, nullptr, (JHeader*)ca[1].p())), true;
+    if (mn == "limit") {
+      if (ca[1].l() < 0)
+        jvmThrowNew("java/lang/IllegalArgumentException", "limit < 0");
+      return out = JVal::ofRef(makeStream(SOP_LIMIT, ek, sh, nullptr, nullptr, nullptr, ca[1].l())), true;
+    }
+    if (mn == "skip") {
+      if (ca[1].l() < 0)
+        jvmThrowNew("java/lang/IllegalArgumentException", "skip < 0");
+      return out = JVal::ofRef(makeStream(SOP_SKIP, ek, sh, nullptr, nullptr, nullptr, ca[1].l())), true;
+    }
+    if (mn == "mapToInt")
+      return out = JVal::ofRef(makeStream(SOP_MAP_TO_INT, SE_INT, sh, nullptr, (JHeader*)ca[1].p())), true;
+    if (mn == "mapToLong")
+      return out = JVal::ofRef(makeStream(SOP_MAP_TO_LONG, SE_LONG, sh, nullptr, (JHeader*)ca[1].p())), true;
+    if (mn == "mapToDouble")
+      return out = JVal::ofRef(makeStream(SOP_MAP_TO_DBL, SE_DBL, sh, nullptr, (JHeader*)ca[1].p())), true;
+    if (mn == "mapToObj")
+      return out = JVal::ofRef(makeStream(SOP_MAP_TO_OBJ, SE_REF, sh, nullptr, (JHeader*)ca[1].p())), true;
+    if (mn == "boxed")
+      return out = JVal::ofRef(makeStream(SOP_BOXED, SE_REF, sh)), true;
+    if (mn == "asLongStream")
+      return out = JVal::ofRef(makeStream(SOP_AS_LONG, SE_LONG, sh)), true;
+    if (mn == "asDoubleStream")
+      return out = JVal::ofRef(makeStream(SOP_AS_DBL, SE_DBL, sh)), true;
+
+    // Terminal operations
+    if (mn == "collect") {
+      if (pRaw.size() == 1) {
+        std::vector<void*> elems;
+        evalStreamPipeline(sh, [&](JVal v) { return elems.push_back(v.p()), true; });
+        return out = JVal::ofRef(runCollectorOnElems((JCollectorFields*)((JHeader*)ca[1].p() + 1), elems)), true;
+      }
+      // 3-arg collect(Supplier, BiConsumer/Obj*Consumer, BiConsumer)
+      void* acc = (void*)(uintptr_t)callFn0(ca[1].p(), "get", "()Ljava/lang/Object;");
+      evalStreamPipeline(sh, [&](JVal v) {
+        if (ek == SE_INT)
+          callFn2(ca[2].p(), "accept", "(Ljava/lang/Object;I)V", (uint64_t)(uintptr_t)acc, v.u);
+        else if (ek == SE_LONG)
+          callFn2(ca[2].p(), "accept", "(Ljava/lang/Object;J)V", (uint64_t)(uintptr_t)acc, v.u);
+        else if (ek == SE_DBL)
+          callFn2(ca[2].p(), "accept", "(Ljava/lang/Object;D)V", (uint64_t)(uintptr_t)acc, v.u);
+        else
+          callFn2(ca[2].p(), "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", (uint64_t)(uintptr_t)acc, v.u);
+        return true;
+      });
+      return out = JVal::ofRef(acc), true;
+    }
+    if (mn == "toList") {
+      JHeader* al = jvmNewObjRaw(rt.clsArrayList);
+      jvmAlInit(al, 16);
+      evalStreamPipeline(sh, [&](JVal v) { return jvmAlAdd(al, v.p()), true; });
+      JHeader* ul = jvmNewObjRaw(rt.clsUnmodList);
+      memcpy(ul + 1, &al, sizeof(al));
+      return out = JVal::ofRef(ul), true;
+    }
+    if (mn == "forEach" || mn == "forEachOrdered") {
+      evalStreamPipeline(sh, [&](JVal v) {
+        if (ek == SE_INT)
+          callFn1(ca[1].p(), "accept", "(I)V", v.u);
+        else if (ek == SE_LONG)
+          callFn1(ca[1].p(), "accept", "(J)V", v.u);
+        else if (ek == SE_DBL)
+          callFn1(ca[1].p(), "accept", "(D)V", v.u);
+        else
+          callFn1(ca[1].p(), "accept", "(Ljava/lang/Object;)V", v.u);
+        return true;
+      });
+      return true;
+    }
+    if (mn == "count") {
+      int64_t cnt = 0;
+      evalStreamPipeline(sh, [&](JVal) { return cnt++, true; });
+      return out = JVal::ofLong(cnt), true;
+    }
+    if (mn == "sum") {
+      if (ek == SE_INT) {
+        int32_t s = 0;
+        evalStreamPipeline(sh, [&](JVal v) { return s += v.i(), true; });
+        return out = JVal::ofInt(s), true;
+      }
+      if (ek == SE_LONG) {
+        int64_t s = 0;
+        evalStreamPipeline(sh, [&](JVal v) { return s += v.l(), true; });
+        return out = JVal::ofLong(s), true;
+      }
+      double s = 0.0;
+      evalStreamPipeline(sh, [&](JVal v) { return s += v.d(), true; });
+      return out = JVal::ofDouble(s), true;
+    }
+    if (mn == "average") {
+      int64_t cnt = 0;
+      double s = 0.0;
+      evalStreamPipeline(sh, [&](JVal v) {
+        cnt++;
+        s += ek == SE_INT ? (double)v.i() : ek == SE_LONG ? (double)v.l()
+                                                          : v.d();
+        return true;
+      });
+      return out = JVal::ofRef(makeOptDouble(cnt > 0, cnt > 0 ? s / (double)cnt : 0.0)), true;
+    }
+    if (mn == "summaryStatistics") {
+      if (ek == SE_INT) {
+        JHeader* st = jvmNewObjRaw(rt.clsIntSummaryStats);
+        auto* f = (JIntSummaryFields*)(st + 1);
+        f->min = INT32_MAX;
+        f->max = INT32_MIN;
+        evalStreamPipeline(sh, [&](JVal v) {
+          f->count++;
+          f->sum += v.i();
+          f->min = std::min(f->min, v.i());
+          f->max = std::max(f->max, v.i());
+          return true;
+        });
+        return out = JVal::ofRef(st), true;
+      }
+      if (ek == SE_LONG) {
+        JHeader* st = jvmNewObjRaw(rt.clsLongSummaryStats);
+        auto* f = (JLongSummaryFields*)(st + 1);
+        f->min = INT64_MAX;
+        f->max = INT64_MIN;
+        evalStreamPipeline(sh, [&](JVal v) {
+          f->count++;
+          f->sum += v.l();
+          f->min = std::min(f->min, v.l());
+          f->max = std::max(f->max, v.l());
+          return true;
+        });
+        return out = JVal::ofRef(st), true;
+      }
+      JHeader* st = jvmNewObjRaw(rt.clsDoubleSummaryStats);
+      auto* f = (JDoubleSummaryFields*)(st + 1);
+      f->min = INFINITY;
+      f->max = -INFINITY;
+      evalStreamPipeline(sh, [&](JVal v) {
+        f->count++;
+        f->sum += v.d();
+        f->min = jvmMathMinD(f->min, v.d());
+        f->max = jvmMathMaxD(f->max, v.d());
+        return true;
+      });
+      return out = JVal::ofRef(st), true;
+    }
+    if (mn == "reduce") {
+      if (pRaw.size() == 1) {
+        bool any = false;
+        JVal acc;
+        evalStreamPipeline(sh, [&](JVal v) {
+          if (!any) {
+            acc = v;
+            any = true;
+          } else if (ek == SE_INT)
+            acc = JVal::ofInt((int32_t)callFn2(ca[1].p(), "applyAsInt", "(II)I", acc.u, v.u));
+          else if (ek == SE_LONG)
+            acc = JVal::ofLong((int64_t)callFn2(ca[1].p(), "applyAsLong", "(JJ)J", acc.u, v.u));
+          else if (ek == SE_DBL)
+            acc = JVal{callFn2(ca[1].p(), "applyAsDouble", "(DD)D", acc.u, v.u), JT_DOUBLE};
+          else
+            acc = JVal::ofRef((void*)(uintptr_t)callFn2(ca[1].p(), "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", acc.u, v.u));
+          return true;
+        });
+        if (ek == SE_INT)
+          return out = JVal::ofRef(makeOptInt(any, any ? acc.i() : 0)), true;
+        if (ek == SE_LONG)
+          return out = JVal::ofRef(makeOptLong(any, any ? acc.l() : 0)), true;
+        if (ek == SE_DBL)
+          return out = JVal::ofRef(makeOptDouble(any, any ? acc.d() : 0.0)), true;
+        return out = JVal::ofRef(makeOptRef(any ? acc.p() : nullptr)), true;
+      }
+      JVal acc = ca[1];
+      void* op = ca[2].p();
+      evalStreamPipeline(sh, [&](JVal v) {
+        if (ek == SE_INT)
+          acc = JVal::ofInt((int32_t)callFn2(op, "applyAsInt", "(II)I", acc.u, v.u));
+        else if (ek == SE_LONG)
+          acc = JVal::ofLong((int64_t)callFn2(op, "applyAsLong", "(JJ)J", acc.u, v.u));
+        else if (ek == SE_DBL)
+          acc = JVal{callFn2(op, "applyAsDouble", "(DD)D", acc.u, v.u), JT_DOUBLE};
+        else
+          acc = JVal::ofRef((void*)(uintptr_t)callFn2(op, "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", acc.u, v.u));
+        return true;
+      });
+      return out = acc, true;
+    }
+    if (mn == "min" || mn == "max") {
+      bool isMax = (mn == "max");
+      bool any = false;
+      JVal best;
+      void* cmp = pRaw.size() == 1 ? ca[1].p() : nullptr;
+      evalStreamPipeline(sh, [&](JVal v) {
+        if (!any) {
+          best = v;
+          any = true;
+        } else {
+          bool better = ek == SE_INT    ? (isMax ? v.i() > best.i() : v.i() < best.i())
+                        : ek == SE_LONG ? (isMax ? v.l() > best.l() : v.l() < best.l())
+                        : ek == SE_DBL  ? (isMax ? v.d() > best.d() : v.d() < best.d())
+                                        : (isMax ? jvmCompareObjects(v.p(), best.p(), cmp) > 0 : jvmCompareObjects(v.p(), best.p(), cmp) < 0);
+          if (better)
+            best = v;
+        }
+        return true;
+      });
+      if (ek == SE_INT)
+        return out = JVal::ofRef(makeOptInt(any, any ? best.i() : 0)), true;
+      if (ek == SE_LONG)
+        return out = JVal::ofRef(makeOptLong(any, any ? best.l() : 0)), true;
+      if (ek == SE_DBL)
+        return out = JVal::ofRef(makeOptDouble(any, any ? best.d() : 0.0)), true;
+      return out = JVal::ofRef(makeOptRef(any ? best.p() : nullptr)), true;
+    }
+    if (mn == "findFirst" || mn == "findAny") {
+      bool any = false;
+      JVal first;
+      evalStreamPipeline(sh, [&](JVal v) {
+        first = v;
+        any = true;
+        return false;
+      });
+      if (ek == SE_INT)
+        return out = JVal::ofRef(makeOptInt(any, any ? first.i() : 0)), true;
+      if (ek == SE_LONG)
+        return out = JVal::ofRef(makeOptLong(any, any ? first.l() : 0)), true;
+      if (ek == SE_DBL)
+        return out = JVal::ofRef(makeOptDouble(any, any ? first.d() : 0.0)), true;
+      return out = JVal::ofRef(makeOptRef(any ? first.p() : nullptr)), true;
+    }
+    if (mn == "anyMatch" || mn == "allMatch" || mn == "noneMatch") {
+      bool isAny = (mn == "anyMatch"), isAll = (mn == "allMatch");
+      bool res = !isAny;
+      evalStreamPipeline(sh, [&](JVal v) {
+        bool m = ek == SE_INT    ? callFn1(ca[1].p(), "test", "(I)Z", v.u) != 0
+                 : ek == SE_LONG ? callFn1(ca[1].p(), "test", "(J)Z", v.u) != 0
+                 : ek == SE_DBL  ? callFn1(ca[1].p(), "test", "(D)Z", v.u) != 0
+                                 : callFn1(ca[1].p(), "test", "(Ljava/lang/Object;)Z", v.u) != 0;
+        if (isAny && m)
+          return res = true, false;
+        if (isAll && !m)
+          return res = false, false;
+        if (!isAny && !isAll && m)
+          return res = false, false;
+        return true;
+      });
+      return out = JVal::ofInt(res ? 1 : 0), true;
+    }
+    if (mn == "toArray") {
+      std::vector<JVal> items;
+      evalStreamPipeline(sh, [&](JVal v) { return items.push_back(v), true; });
+      if (ek == SE_INT) {
+        JHeader* a = (JHeader*)jvmNewArray(10, (int32_t)items.size());
+        for (size_t i = 0; i < items.size(); i++)
+          ((int32_t*)(a + 1))[i] = items[i].i();
+        return out = JVal::ofRef(a), true;
+      }
+      if (ek == SE_LONG) {
+        JHeader* a = (JHeader*)jvmNewArray(11, (int32_t)items.size());
+        for (size_t i = 0; i < items.size(); i++)
+          ((int64_t*)(a + 1))[i] = items[i].l();
+        return out = JVal::ofRef(a), true;
+      }
+      if (ek == SE_DBL) {
+        JHeader* a = (JHeader*)jvmNewArray(7, (int32_t)items.size());
+        for (size_t i = 0; i < items.size(); i++)
+          ((double*)(a + 1))[i] = items[i].d();
+        return out = JVal::ofRef(a), true;
+      }
+      JHeader* a = pRaw.size() == 1
+                       ? (JHeader*)(uintptr_t)callFn1(ca[1].p(), "apply", "(I)Ljava/lang/Object;", (uint64_t)(int64_t)(int32_t)items.size())
+                       : (JHeader*)jvmNewRefArray(rt.resolveArrayClass("[Ljava/lang/Object;"), (int32_t)items.size());
+      for (size_t i = 0; i < items.size(); i++)
+        ((void**)(a + 1))[i] = items[i].p();
+      return out = JVal::ofRef(a), true;
+    }
+  }
+  (void)md;
+  return false;
+}
+
+__attribute__((noinline)) static bool tryBuiltinConcurrent(JvmRuntime& rt, const std::string& cn, const std::string& mn, const std::string& md,
+                                                           const std::vector<JVal>& ca, const std::vector<char>& pRaw, JVal& out) {
+  if (cn == "java/util/concurrent/atomic/AtomicInteger") {
+    int32_t* vp = (int32_t*)((JHeader*)ca[0].p() + 1);
+    if (mn == "<init>")
+      return __atomic_store_n(vp, pRaw.size() == 1 ? ca[1].i() : 0, __ATOMIC_SEQ_CST), true;
+    if (mn == "get" || mn == "intValue")
+      return out = JVal::ofInt(__atomic_load_n(vp, __ATOMIC_SEQ_CST)), true;
+    if (mn == "longValue")
+      return out = JVal::ofLong(__atomic_load_n(vp, __ATOMIC_SEQ_CST)), true;
+    if (mn == "doubleValue")
+      return out = JVal::ofDouble((double)__atomic_load_n(vp, __ATOMIC_SEQ_CST)), true;
+    if (mn == "set" || mn == "lazySet")
+      return __atomic_store_n(vp, ca[1].i(), __ATOMIC_SEQ_CST), true;
+    if (mn == "getAndIncrement")
+      return out = JVal::ofInt(__atomic_fetch_add(vp, 1, __ATOMIC_SEQ_CST)), true;
+    if (mn == "incrementAndGet")
+      return out = JVal::ofInt(__atomic_add_fetch(vp, 1, __ATOMIC_SEQ_CST)), true;
+    if (mn == "getAndDecrement")
+      return out = JVal::ofInt(__atomic_fetch_sub(vp, 1, __ATOMIC_SEQ_CST)), true;
+    if (mn == "decrementAndGet")
+      return out = JVal::ofInt(__atomic_sub_fetch(vp, 1, __ATOMIC_SEQ_CST)), true;
+    if (mn == "getAndAdd")
+      return out = JVal::ofInt(__atomic_fetch_add(vp, ca[1].i(), __ATOMIC_SEQ_CST)), true;
+    if (mn == "addAndGet")
+      return out = JVal::ofInt(__atomic_add_fetch(vp, ca[1].i(), __ATOMIC_SEQ_CST)), true;
+    if (mn == "getAndSet")
+      return out = JVal::ofInt(__atomic_exchange_n(vp, ca[1].i(), __ATOMIC_SEQ_CST)), true;
+    if (mn == "compareAndSet") {
+      int32_t exp = ca[1].i();
+      return out = JVal::ofInt(__atomic_compare_exchange_n(vp, &exp, ca[2].i(), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0), true;
+    }
+    if (mn == "updateAndGet" || mn == "getAndUpdate") {
+      int32_t prev, next;
+      do {
+        prev = __atomic_load_n(vp, __ATOMIC_SEQ_CST);
+        next = (int32_t)callFn1(ca[1].p(), "applyAsInt", "(I)I", (uint64_t)(int64_t)prev);
+      } while (!__atomic_compare_exchange_n(vp, &prev, next, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+      return out = JVal::ofInt(mn == "updateAndGet" ? next : prev), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/concurrent/atomic/AtomicLong") {
+    int64_t* vp = (int64_t*)((JHeader*)ca[0].p() + 1);
+    if (mn == "<init>")
+      return __atomic_store_n(vp, pRaw.size() == 1 ? ca[1].l() : 0, __ATOMIC_SEQ_CST), true;
+    if (mn == "get" || mn == "longValue")
+      return out = JVal::ofLong(__atomic_load_n(vp, __ATOMIC_SEQ_CST)), true;
+    if (mn == "intValue")
+      return out = JVal::ofInt((int32_t)__atomic_load_n(vp, __ATOMIC_SEQ_CST)), true;
+    if (mn == "set" || mn == "lazySet")
+      return __atomic_store_n(vp, ca[1].l(), __ATOMIC_SEQ_CST), true;
+    if (mn == "getAndIncrement")
+      return out = JVal::ofLong(__atomic_fetch_add(vp, 1LL, __ATOMIC_SEQ_CST)), true;
+    if (mn == "incrementAndGet")
+      return out = JVal::ofLong(__atomic_add_fetch(vp, 1LL, __ATOMIC_SEQ_CST)), true;
+    if (mn == "getAndDecrement")
+      return out = JVal::ofLong(__atomic_fetch_sub(vp, 1LL, __ATOMIC_SEQ_CST)), true;
+    if (mn == "decrementAndGet")
+      return out = JVal::ofLong(__atomic_sub_fetch(vp, 1LL, __ATOMIC_SEQ_CST)), true;
+    if (mn == "getAndAdd")
+      return out = JVal::ofLong(__atomic_fetch_add(vp, ca[1].l(), __ATOMIC_SEQ_CST)), true;
+    if (mn == "addAndGet")
+      return out = JVal::ofLong(__atomic_add_fetch(vp, ca[1].l(), __ATOMIC_SEQ_CST)), true;
+    if (mn == "getAndSet")
+      return out = JVal::ofLong(__atomic_exchange_n(vp, ca[1].l(), __ATOMIC_SEQ_CST)), true;
+    if (mn == "compareAndSet") {
+      int64_t exp = ca[1].l();
+      return out = JVal::ofInt(__atomic_compare_exchange_n(vp, &exp, ca[2].l(), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0), true;
+    }
+    if (mn == "updateAndGet" || mn == "getAndUpdate") {
+      int64_t prev, next;
+      do {
+        prev = __atomic_load_n(vp, __ATOMIC_SEQ_CST);
+        next = (int64_t)callFn1(ca[1].p(), "applyAsLong", "(J)J", (uint64_t)prev);
+      } while (!__atomic_compare_exchange_n(vp, &prev, next, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+      return out = JVal::ofLong(mn == "updateAndGet" ? next : prev), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/concurrent/atomic/AtomicBoolean") {
+    int32_t* vp = (int32_t*)((JHeader*)ca[0].p() + 1);
+    if (mn == "<init>")
+      return __atomic_store_n(vp, pRaw.size() == 1 && ca[1].i() ? 1 : 0, __ATOMIC_SEQ_CST), true;
+    if (mn == "get")
+      return out = JVal::ofInt(__atomic_load_n(vp, __ATOMIC_SEQ_CST) ? 1 : 0), true;
+    if (mn == "set" || mn == "lazySet")
+      return __atomic_store_n(vp, ca[1].i() ? 1 : 0, __ATOMIC_SEQ_CST), true;
+    if (mn == "getAndSet")
+      return out = JVal::ofInt(__atomic_exchange_n(vp, ca[1].i() ? 1 : 0, __ATOMIC_SEQ_CST) ? 1 : 0), true;
+    if (mn == "compareAndSet") {
+      int32_t exp = ca[1].i() ? 1 : 0;
+      return out = JVal::ofInt(__atomic_compare_exchange_n(vp, &exp, ca[2].i() ? 1 : 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/concurrent/atomic/AtomicReference") {
+    void** vp = (void**)((JHeader*)ca[0].p() + 1);
+    if (mn == "<init>")
+      return __atomic_store_n(vp, pRaw.size() == 1 ? ca[1].p() : nullptr, __ATOMIC_SEQ_CST), true;
+    if (mn == "get")
+      return out = JVal::ofRef(__atomic_load_n(vp, __ATOMIC_SEQ_CST)), true;
+    if (mn == "set" || mn == "lazySet")
+      return __atomic_store_n(vp, ca[1].p(), __ATOMIC_SEQ_CST), true;
+    if (mn == "getAndSet")
+      return out = JVal::ofRef(__atomic_exchange_n(vp, ca[1].p(), __ATOMIC_SEQ_CST)), true;
+    if (mn == "compareAndSet") {
+      void* exp = ca[1].p();
+      return out = JVal::ofInt(__atomic_compare_exchange_n(vp, &exp, ca[2].p(), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0), true;
+    }
+    if (mn == "updateAndGet" || mn == "getAndUpdate") {
+      void *prev, *next;
+      do {
+        prev = __atomic_load_n(vp, __ATOMIC_SEQ_CST);
+        next = (void*)(uintptr_t)callFn1(ca[1].p(), "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", (uint64_t)(uintptr_t)prev);
+      } while (!__atomic_compare_exchange_n(vp, &prev, next, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+      return out = JVal::ofRef(mn == "updateAndGet" ? next : prev), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/concurrent/locks/ReentrantLock" || cn == "java/util/concurrent/locks/Lock") {
+    if (mn == "<init>")
+      return (void)getLockState(ca[0].p()), true;
+    JReentrantLockState* st = getLockState(ca[0].p());
+    pthread_t self = pthread_self();
+    if (mn == "lock") {
+      pthread_mutex_lock(&st->mtx);
+      while (st->holdCount > 0 && !pthread_equal(st->owner, self))
+        pthread_cond_wait(&st->cv, &st->mtx);
+      st->owner = self;
+      st->holdCount++;
+      pthread_mutex_unlock(&st->mtx);
+      return true;
+    }
+    if (mn == "unlock") {
+      pthread_mutex_lock(&st->mtx);
+      if (st->holdCount <= 0 || !pthread_equal(st->owner, self)) {
+        pthread_mutex_unlock(&st->mtx);
+        jvmThrowNew("java/lang/IllegalMonitorStateException", "");
+      }
+      st->holdCount--;
+      if (st->holdCount == 0)
+        pthread_cond_signal(&st->cv);
+      pthread_mutex_unlock(&st->mtx);
+      return true;
+    }
+    if (mn == "tryLock") {
+      pthread_mutex_lock(&st->mtx);
+      bool ok = false;
+      if (st->holdCount == 0 || pthread_equal(st->owner, self)) {
+        st->owner = self;
+        st->holdCount++;
+        ok = true;
+      } else if (pRaw.size() == 2) {
+        struct timespec ts = makeAbsDeadlineNanos(timeUnitToNanos(ca[2].p(), ca[1].l()));
+        while (st->holdCount > 0 && !pthread_equal(st->owner, self))
+          if (pthread_cond_timedwait(&st->cv, &st->mtx, &ts) == ETIMEDOUT)
+            break;
+        if (st->holdCount == 0 || pthread_equal(st->owner, self)) {
+          st->owner = self;
+          st->holdCount++;
+          ok = true;
+        }
+      }
+      pthread_mutex_unlock(&st->mtx);
+      return out = JVal::ofInt(ok ? 1 : 0), true;
+    }
+    if (mn == "isHeldByCurrentThread") {
+      pthread_mutex_lock(&st->mtx);
+      bool h = st->holdCount > 0 && pthread_equal(st->owner, self);
+      pthread_mutex_unlock(&st->mtx);
+      return out = JVal::ofInt(h ? 1 : 0), true;
+    }
+    if (mn == "isLocked") {
+      pthread_mutex_lock(&st->mtx);
+      bool l = st->holdCount > 0;
+      pthread_mutex_unlock(&st->mtx);
+      return out = JVal::ofInt(l ? 1 : 0), true;
+    }
+    if (mn == "getHoldCount") {
+      pthread_mutex_lock(&st->mtx);
+      int32_t c = pthread_equal(st->owner, self) ? st->holdCount : 0;
+      pthread_mutex_unlock(&st->mtx);
+      return out = JVal::ofInt(c), true;
+    }
+    if (mn == "newCondition") {
+      JHeader* cond = jvmNewObjRaw(rt.clsCondition);
+      auto* cs = new JCondState();
+      void* lk = ca[0].p();
+      memcpy(cond + 1, &lk, 8);
+      int64_t ch = (int64_t)(uintptr_t)cs;
+      memcpy((uint8_t*)(cond + 1) + 8, &ch, 8);
+      jvmRegisterNative(cond, cs, &deleteNative<JCondState>);
+      return out = JVal::ofRef(cond), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/concurrent/locks/Condition") {
+    void* lkObj = nullptr;
+    int64_t ch = 0;
+    memcpy(&lkObj, (JHeader*)ca[0].p() + 1, 8);
+    memcpy(&ch, (uint8_t*)((JHeader*)ca[0].p() + 1) + 8, 8);
+    JReentrantLockState* lst = getLockState(lkObj);
+    JCondState* cst = (JCondState*)(uintptr_t)ch;
+    pthread_t self = pthread_self();
+    if (mn == "await") {
+      pthread_mutex_lock(&lst->mtx);
+      if (lst->holdCount <= 0 || !pthread_equal(lst->owner, self)) {
+        pthread_mutex_unlock(&lst->mtx);
+        jvmThrowNew("java/lang/IllegalMonitorStateException", "");
+      }
+      int32_t saved = lst->holdCount;
+      lst->holdCount = 0;
+      pthread_cond_signal(&lst->cv);
+      bool timedOut = false;
+      if (pRaw.empty()) {
+        pthread_cond_wait(&cst->cv, &lst->mtx);
+      } else {
+        struct timespec ts = makeAbsDeadlineNanos(timeUnitToNanos(ca[2].p(), ca[1].l()));
+        timedOut = (pthread_cond_timedwait(&cst->cv, &lst->mtx, &ts) == ETIMEDOUT);
+      }
+      while (lst->holdCount > 0 && !pthread_equal(lst->owner, self))
+        pthread_cond_wait(&lst->cv, &lst->mtx);
+      lst->owner = self;
+      lst->holdCount = saved;
+      pthread_mutex_unlock(&lst->mtx);
+      if (!pRaw.empty())
+        out = JVal::ofInt(timedOut ? 0 : 1);
+      return true;
+    }
+    if (mn == "signal" || mn == "signalAll") {
+      pthread_mutex_lock(&lst->mtx);
+      if (lst->holdCount <= 0 || !pthread_equal(lst->owner, self)) {
+        pthread_mutex_unlock(&lst->mtx);
+        jvmThrowNew("java/lang/IllegalMonitorStateException", "");
+      }
+      if (mn == "signalAll")
+        pthread_cond_broadcast(&cst->cv);
+      else
+        pthread_cond_signal(&cst->cv);
+      pthread_mutex_unlock(&lst->mtx);
+      return true;
+    }
+    return false;
+  }
+  if (cn == "java/util/concurrent/CountDownLatch") {
+    int64_t* sp = (int64_t*)((JHeader*)ca[0].p() + 1);
+    if (mn == "<init>") {
+      if (ca[1].i() < 0)
+        jvmThrowNew("java/lang/IllegalArgumentException", "count < 0");
+      auto* st = new JLatchState(ca[1].i());
+      *sp = (int64_t)(uintptr_t)st;
+      jvmRegisterNative((JHeader*)ca[0].p(), st, &deleteNative<JLatchState>);
+      return true;
+    }
+    JLatchState* st = (JLatchState*)(uintptr_t)*sp;
+    if (mn == "countDown") {
+      pthread_mutex_lock(&st->mtx);
+      if (st->count > 0 && --st->count == 0)
+        pthread_cond_broadcast(&st->cv);
+      pthread_mutex_unlock(&st->mtx);
+      return true;
+    }
+    if (mn == "await") {
+      pthread_mutex_lock(&st->mtx);
+      bool ok = true;
+      if (pRaw.empty()) {
+        while (st->count > 0)
+          pthread_cond_wait(&st->cv, &st->mtx);
+      } else {
+        struct timespec ts = makeAbsDeadlineNanos(timeUnitToNanos(ca[2].p(), ca[1].l()));
+        while (st->count > 0) {
+          if (pthread_cond_timedwait(&st->cv, &st->mtx, &ts) == ETIMEDOUT) {
+            ok = false;
+            break;
+          }
+        }
+      }
+      pthread_mutex_unlock(&st->mtx);
+      if (!pRaw.empty())
+        out = JVal::ofInt(ok ? 1 : 0);
+      return true;
+    }
+    if (mn == "getCount") {
+      pthread_mutex_lock(&st->mtx);
+      int64_t c = st->count;
+      pthread_mutex_unlock(&st->mtx);
+      return out = JVal::ofLong(c), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/concurrent/Semaphore") {
+    int64_t* sp = (int64_t*)((JHeader*)ca[0].p() + 1);
+    if (mn == "<init>") {
+      auto* st = new JSemState(ca[1].i());
+      *sp = (int64_t)(uintptr_t)st;
+      jvmRegisterNative((JHeader*)ca[0].p(), st, &deleteNative<JSemState>);
+      return true;
+    }
+    JSemState* st = (JSemState*)(uintptr_t)*sp;
+    if (mn == "acquire") {
+      int32_t n = pRaw.size() == 1 ? ca[1].i() : 1;
+      pthread_mutex_lock(&st->mtx);
+      while (st->permits < n)
+        pthread_cond_wait(&st->cv, &st->mtx);
+      st->permits -= n;
+      pthread_mutex_unlock(&st->mtx);
+      return true;
+    }
+    if (mn == "release") {
+      int32_t n = pRaw.size() == 1 ? ca[1].i() : 1;
+      pthread_mutex_lock(&st->mtx);
+      st->permits += n;
+      pthread_cond_broadcast(&st->cv);
+      pthread_mutex_unlock(&st->mtx);
+      return true;
+    }
+    if (mn == "tryAcquire") {
+      int32_t n = (pRaw.size() == 1 && pRaw[0] == 'I') ? ca[1].i() : 1;
+      pthread_mutex_lock(&st->mtx);
+      bool ok = false;
+      if (st->permits >= n) {
+        st->permits -= n;
+        ok = true;
+      }
+      pthread_mutex_unlock(&st->mtx);
+      return out = JVal::ofInt(ok ? 1 : 0), true;
+    }
+    if (mn == "availablePermits") {
+      pthread_mutex_lock(&st->mtx);
+      int32_t p = st->permits;
+      pthread_mutex_unlock(&st->mtx);
+      return out = JVal::ofInt(p), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/concurrent/TimeUnit") {
+    if (mn == "toNanos")
+      return out = JVal::ofLong(timeUnitToNanos(ca[0].p(), ca[1].l())), true;
+    if (mn == "toMillis")
+      return out = JVal::ofLong(timeUnitToNanos(ca[0].p(), ca[1].l()) / 1000000LL), true;
+    if (mn == "toSeconds")
+      return out = JVal::ofLong(timeUnitToNanos(ca[0].p(), ca[1].l()) / 1000000000LL), true;
+    if (mn == "sleep")
+      return jvmThreadSleep(timeUnitToNanos(ca[0].p(), ca[1].l()) / 1000000LL), true;
+    return false;
+  }
+  if (cn == "java/util/concurrent/ConcurrentHashMap" || cn == "java/util/concurrent/ConcurrentMap") {
+    if (mn == "<init>")
+      return jvmChmInit(ca[0].p(), pRaw.size() >= 1 && pRaw[0] == 'I' ? ca[1].i() : 16), true;
+    if (mn == "put")
+      return out = JVal::ofRef(jvmChmPut(ca[0].p(), ca[1].p(), ca[2].p())), true;
+    if (mn == "get")
+      return out = JVal::ofRef(jvmChmGet(ca[0].p(), ca[1].p())), true;
+    if (mn == "getOrDefault")
+      return out = JVal::ofRef(jvmChmGetOrDefault(ca[0].p(), ca[1].p(), ca[2].p())), true;
+    if (mn == "remove")
+      return out = JVal::ofRef(jvmChmRemove(ca[0].p(), ca[1].p())), true;
+    if (mn == "putIfAbsent")
+      return out = JVal::ofRef(jvmChmPutIfAbsent(ca[0].p(), ca[1].p(), ca[2].p())), true;
+    if (mn == "computeIfAbsent")
+      return out = JVal::ofRef(jvmChmComputeIfAbsent(ca[0].p(), ca[1].p(), ca[2].p())), true;
+    if (mn == "size")
+      return out = JVal::ofInt(jvmChmSize(ca[0].p())), true;
+    if (mn == "isEmpty")
+      return out = JVal::ofInt(jvmChmSize(ca[0].p()) == 0 ? 1 : 0), true;
+    if (mn == "clear")
+      return jvmChmClear(ca[0].p()), true;
+    if (mn == "containsKey")
+      return out = JVal::ofInt(jvmChmContainsKey(ca[0].p(), ca[1].p())), true;
+    if (mn == "keySet")
+      return out = JVal::ofRef(jvmChmKeySet(ca[0].p())), true;
+    if (mn == "values")
+      return out = JVal::ofRef(jvmChmValues(ca[0].p())), true;
+    if (mn == "forEach")
+      return jvmChmForEach(ca[0].p(), ca[1].p()), true;
+    return false;
+  }
+  if (cn == "java/util/concurrent/ArrayBlockingQueue" || cn == "java/util/concurrent/LinkedBlockingQueue" ||
+      cn == "java/util/concurrent/BlockingQueue") {
+    if (mn == "<init>")
+      return jvmBqInit(ca[0].p(), pRaw.size() >= 1 && pRaw[0] == 'I' ? ca[1].i() : INT32_MAX), true;
+    if (mn == "put")
+      return jvmBqPut(ca[0].p(), ca[1].p()), true;
+    if (mn == "take")
+      return out = JVal::ofRef(jvmBqTake(ca[0].p())), true;
+    if (mn == "offer")
+      return out = JVal::ofInt(pRaw.size() == 3 ? jvmBqOfferTimed(ca[0].p(), ca[1].p(), ca[2].l(), ca[3].p())
+                                                : jvmBqOffer(ca[0].p(), ca[1].p())),
+             true;
+    if (mn == "poll")
+      return out = JVal::ofRef(pRaw.size() == 2 ? jvmBqPollTimed(ca[0].p(), ca[1].l(), ca[2].p())
+                                                : jvmBqPoll(ca[0].p())),
+             true;
+    if (mn == "peek") {
+      JBlockQueueFields* bf = nullptr;
+      JBlockQueueState* st = bqState(ca[0].p(), bf);
+      pthread_mutex_lock(&st->mtx);
+      void* r = bf->size > 0 ? ((void**)(bf->data + 1))[bf->head] : nullptr;
+      pthread_mutex_unlock(&st->mtx);
+      return out = JVal::ofRef(r), true;
+    }
+    if (mn == "size")
+      return out = JVal::ofInt(jvmBqSize(ca[0].p())), true;
+    if (mn == "isEmpty")
+      return out = JVal::ofInt(jvmBqSize(ca[0].p()) == 0 ? 1 : 0), true;
+    if (mn == "remainingCapacity") {
+      JBlockQueueFields* bf = nullptr;
+      JBlockQueueState* st = bqState(ca[0].p(), bf);
+      pthread_mutex_lock(&st->mtx);
+      int32_t rem = bf->cap - bf->size;
+      pthread_mutex_unlock(&st->mtx);
+      return out = JVal::ofInt(rem), true;
+    }
+    if (mn == "clear")
+      return jvmBqClear(ca[0].p()), true;
+    if (mn == "contains")
+      return out = JVal::ofInt(jvmBqContains(ca[0].p(), ca[1].p())), true;
+    if (mn == "iterator")
+      return out = JVal::ofRef(jvmBqIterator(ca[0].p())), true;
+    return false;
+  }
+  if (cn == "java/util/concurrent/Executors") {
+    if (mn == "newFixedThreadPool" || mn == "newSingleThreadExecutor" || mn == "newCachedThreadPool") {
+      int32_t nt = mn == "newFixedThreadPool" ? ca[0].i() : (mn == "newSingleThreadExecutor" ? 1 : 4);
+      JHeader* exObj = jvmNewObjRaw(rt.clsThreadPoolExec);
+      JExecutorState* st = createExecutorState(nt);
+      int64_t h = (int64_t)(uintptr_t)st;
+      memcpy(exObj + 1, &h, 8);
+      return out = JVal::ofRef(exObj), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/concurrent/ThreadPoolExecutor" || cn == "java/util/concurrent/ExecutorService" ||
+      cn == "java/util/concurrent/Executor") {
+    int64_t eh = 0;
+    memcpy(&eh, (JHeader*)ca[0].p() + 1, 8);
+    JExecutorState* ex = (JExecutorState*)(uintptr_t)eh;
+    if (mn == "execute") {
+      JHeader* r = (JHeader*)ca[1].p();
+      if (!r)
+        jvmThrowNew("java/lang/NullPointerException", "");
+      executorEnqueue(ex, [r]() {
+        ExcFrame ef;
+        ef.prev = nullptr;
+        ef.savedInterp = nullptr;
+        ef.savedSyncDepth = 0;
+        gExcTop = &ef;
+        if (setjmp(ef.jb) != 0) {
+          gExcTop = nullptr;
+          gPendingExc = nullptr;
+          return;
+        }
+        callFn0(r, "run", "()V");
+        gExcTop = nullptr;
+      });
+      return true;
+    }
+    if (mn == "submit") {
+      JHeader* task = (JHeader*)ca[1].p();
+      if (!task)
+        jvmThrowNew("java/lang/NullPointerException", "");
+      JHeader* fut = jvmMakeFuture(false, nullptr);
+      bool isCall = md.find("Callable") != std::string::npos;
+      JHeader* fixedRes = pRaw.size() == 2 ? (JHeader*)ca[2].p() : nullptr;
+      executorEnqueue(ex, [task, fut, isCall, fixedRes]() {
+        runTaskIntoFuture(fut, [&]() -> void* {
+          if (isCall)
+            return (void*)(uintptr_t)callFn0(task, "call", "()Ljava/lang/Object;");
+          callFn0(task, "run", "()V");
+          return fixedRes;
+        });
+      });
+      return out = JVal::ofRef(fut), true;
+    }
+    if (mn == "shutdown" || mn == "shutdownNow") {
+      executorShutdownAndJoin(ex, 0, false);
+      if (mn == "shutdownNow") {
+        JHeader* al = jvmNewObjRaw(rt.clsArrayList);
+        jvmAlInit(al, 0);
+        out = JVal::ofRef(al);
+      }
+      return true;
+    }
+    if (mn == "isShutdown") {
+      pthread_mutex_lock(&ex->mtx);
+      bool s = ex->shutdown;
+      pthread_mutex_unlock(&ex->mtx);
+      return out = JVal::ofInt(s ? 1 : 0), true;
+    }
+    if (mn == "isTerminated") {
+      pthread_mutex_lock(&ex->mtx);
+      bool t = ex->shutdown && ex->aliveWorkers == 0;
+      pthread_mutex_unlock(&ex->mtx);
+      return out = JVal::ofInt(t ? 1 : 0), true;
+    }
+    if (mn == "awaitTermination") {
+      int64_t ns = timeUnitToNanos(ca[2].p(), ca[1].l());
+      return out = JVal::ofInt(executorShutdownAndJoin(ex, ns, true) ? 1 : 0), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/concurrent/CompletableFuture" || cn == "java/util/concurrent/Future" ||
+      cn == "java/util/concurrent/CompletionStage") {
+    if (mn == "<init>")
+      return (void)futureState(ca[0].p()), true;
+    if (mn == "completedFuture")
+      return out = JVal::ofRef(jvmMakeFuture(true, ca[0].p())), true;
+    if (mn == "supplyAsync" || mn == "runAsync") {
+      bool isSupply = (mn == "supplyAsync");
+      JHeader* fn = (JHeader*)ca[0].p();
+      JHeader* fut = jvmMakeFuture(false, nullptr);
+      JExecutorState* pool = nullptr;
+      if (pRaw.size() >= 2 && ca[1].p()) {
+        int64_t eh = 0;
+        memcpy(&eh, (JHeader*)ca[1].p() + 1, 8);
+        pool = (JExecutorState*)(uintptr_t)eh;
+      }
+      if (!pool)
+        pool = getCommonPool();
+      executorEnqueue(pool, [fn, fut, isSupply]() {
+        runTaskIntoFuture(fut, [&]() -> void* {
+          if (isSupply)
+            return (void*)(uintptr_t)callFn0(fn, "get", "()Ljava/lang/Object;");
+          callFn0(fn, "run", "()V");
+          return nullptr;
+        });
+      });
+      return out = JVal::ofRef(fut), true;
+    }
+    if (mn == "allOf") {
+      JHeader* arr = (JHeader*)ca[0].p();
+      JHeader* fut = jvmMakeFuture(false, nullptr);
+      std::vector<JHeader*> futs;
+      if (arr) {
+        JHeader** el = (JHeader**)(arr + 1);
+        for (int32_t i = 0; i < arr->len; i++)
+          if (el[i])
+            futs.push_back(el[i]);
+      }
+      bool allDone = true;
+      for (JHeader* f : futs) {
+        JFutureState* st = futureState(f);
+        pthread_mutex_lock(&st->mtx);
+        if (!st->done)
+          allDone = false;
+        pthread_mutex_unlock(&st->mtx);
+      }
+      if (allDone)
+        runTaskIntoFuture(fut, [&]() -> void* {
+          for (JHeader* f : futs)
+            jvmFutureGet(f, true);
+          return nullptr;
+        });
+      else
+        executorEnqueue(getCommonPool(), [futs, fut]() {
+          runTaskIntoFuture(fut, [&]() -> void* {
+            for (JHeader* f : futs)
+              jvmFutureGet(f, true);
+            return nullptr;
+          });
+        });
+      return out = JVal::ofRef(fut), true;
+    }
+    if (mn == "get")
+      return out = JVal::ofRef(jvmFutureGet(ca[0].p(), false)), true;
+    if (mn == "join")
+      return out = JVal::ofRef(jvmFutureGet(ca[0].p(), true)), true;
+    if (mn == "isDone") {
+      JFutureState* st = futureState(ca[0].p());
+      pthread_mutex_lock(&st->mtx);
+      bool d = st->done;
+      pthread_mutex_unlock(&st->mtx);
+      return out = JVal::ofInt(d ? 1 : 0), true;
+    }
+    if (mn == "isCancelled") {
+      JFutureState* st = futureState(ca[0].p());
+      pthread_mutex_lock(&st->mtx);
+      bool c = st->cancelled;
+      pthread_mutex_unlock(&st->mtx);
+      return out = JVal::ofInt(c ? 1 : 0), true;
+    }
+    if (mn == "cancel") {
+      JFutureState* st = futureState(ca[0].p());
+      pthread_mutex_lock(&st->mtx);
+      bool ok = !st->done;
+      if (ok) {
+        st->cancelled = true;
+        st->done = true;
+        pthread_cond_broadcast(&st->cv);
+      }
+      pthread_mutex_unlock(&st->mtx);
+      return out = JVal::ofInt(ok ? 1 : 0), true;
+    }
+    if (mn == "complete")
+      return out = JVal::ofInt(jvmFutureComplete(ca[0].p(), ca[1].p(), nullptr) ? 1 : 0), true;
+    if (mn == "completeExceptionally")
+      return out = JVal::ofInt(jvmFutureComplete(ca[0].p(), nullptr, ca[1].p()) ? 1 : 0), true;
+    if (mn == "thenApply" || mn == "thenCompose" || mn == "thenAccept" || mn == "thenRun" || mn == "exceptionally") {
+      JHeader* src = (JHeader*)ca[0].p();
+      JHeader* fn = (JHeader*)ca[1].p();
+      JHeader* dst = jvmMakeFuture(false, nullptr);
+      auto work = [src, fn, dst, mn]() {
+        if (mn == "exceptionally") {
+          JFutureState* st = futureState(src);
+          JFutureFields* ff = (JFutureFields*)(src + 1);
+          pthread_mutex_lock(&st->mtx);
+          while (!st->done)
+            pthread_cond_wait(&st->cv, &st->mtx);
+          bool he = st->hasExc;
+          void *r = ff->result, *ex = ff->exception;
+          pthread_mutex_unlock(&st->mtx);
+          if (!he) {
+            jvmFutureComplete(dst, r, nullptr);
+            return;
+          }
+          runTaskIntoFuture(dst, [&]() -> void* {
+            return (void*)(uintptr_t)callFn1(fn, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", (uint64_t)(uintptr_t)ex);
+          });
+          return;
+        }
+        runTaskIntoFuture(dst, [&]() -> void* {
+          void* r = jvmFutureGet(src, true);
+          if (mn == "thenApply")
+            return (void*)(uintptr_t)callFn1(fn, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", (uint64_t)(uintptr_t)r);
+          if (mn == "thenCompose") {
+            void* nextF = (void*)(uintptr_t)callFn1(fn, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", (uint64_t)(uintptr_t)r);
+            return jvmFutureGet(nextF, true);
+          }
+          if (mn == "thenAccept") {
+            callFn1(fn, "accept", "(Ljava/lang/Object;)V", (uint64_t)(uintptr_t)r);
+            return nullptr;
+          }
+          callFn0(fn, "run", "()V");
+          return nullptr;
+        });
+      };
+      JFutureState* st = futureState(src);
+      pthread_mutex_lock(&st->mtx);
+      bool ready = st->done;
+      pthread_mutex_unlock(&st->mtx);
+      if (ready)
+        work();
+      else
+        executorEnqueue(getCommonPool(), std::move(work));
+      return out = JVal::ofRef(dst), true;
+    }
+    if (mn == "thenCombine") {
+      JHeader* s1 = (JHeader*)ca[0].p();
+      JHeader* s2 = (JHeader*)ca[1].p();
+      JHeader* fn = (JHeader*)ca[2].p();
+      JHeader* dst = jvmMakeFuture(false, nullptr);
+      auto work = [s1, s2, fn, dst]() {
+        runTaskIntoFuture(dst, [&]() -> void* {
+          void* r1 = jvmFutureGet(s1, true);
+          void* r2 = jvmFutureGet(s2, true);
+          return (void*)(uintptr_t)callFn2(fn, "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                                           (uint64_t)(uintptr_t)r1, (uint64_t)(uintptr_t)r2);
+        });
+      };
+      JFutureState *st1 = futureState(s1), *st2 = futureState(s2);
+      pthread_mutex_lock(&st1->mtx);
+      bool d1 = st1->done;
+      pthread_mutex_unlock(&st1->mtx);
+      pthread_mutex_lock(&st2->mtx);
+      bool d2 = st2->done;
+      pthread_mutex_unlock(&st2->mtx);
+      if (d1 && d2)
+        work();
+      else
+        executorEnqueue(getCommonPool(), std::move(work));
+      return out = JVal::ofRef(dst), true;
+    }
+  }
+  (void)md;
+  return false;
+}
+
+__attribute__((noinline)) static bool tryBuiltinNioAndTime(JvmRuntime& rt, const std::string& cn, const std::string& mn, const std::string& md,
+                                                           const std::vector<JVal>& ca, const std::vector<char>& pRaw, JVal& out) {
+  if (cn == "java/nio/charset/Charset") {
+    if (mn == "forName") {
+      JHeader* cs = jvmNewObjRaw(rt.clsCharset);
+      void* s = ca[0].p();
+      memcpy(cs + 1, &s, 8);
+      return out = JVal::ofRef(cs), true;
+    }
+    if (mn == "defaultCharset")
+      return out = JVal::ofRef((void*)(uintptr_t)rt.clsStandardCharsets->statics[0]), true;
+    if (mn == "name" || mn == "displayName") {
+      void* s = nullptr;
+      memcpy(&s, (JHeader*)ca[0].p() + 1, 8);
+      return out = JVal::ofRef(s), true;
+    }
+    return false;
+  }
+  if (cn == "java/nio/file/Paths" || cn == "java/nio/file/Path") {
+    if ((cn == "java/nio/file/Paths" && mn == "get") || (cn == "java/nio/file/Path" && mn == "of")) {
+      std::string p = jstrToStd(ca[0].p());
+      if (pRaw.size() >= 2 && ca[1].p()) {
+        JHeader* arr = (JHeader*)ca[1].p();
+        JHeader** el = (JHeader**)(arr + 1);
+        for (int32_t i = 0; i < arr->len; i++)
+          if (el[i])
+            p = joinPathStr(p, jstrToStd(el[i]));
+      }
+      return out = JVal::ofRef(makePathObj(p)), true;
+    }
+    std::string p = pathObjStr(ca[0].p());
+    if (mn == "resolve") {
+      JHeader* arg = (JHeader*)ca[1].p();
+      std::string other = arg->cls == rt.clsPath ? pathObjStr(arg) : jstrToStd(arg);
+      return out = JVal::ofRef(makePathObj(joinPathStr(p, other))), true;
+    }
+    if (mn == "getParent") {
+      while (p.size() > 1 && p.back() == '/')
+        p.pop_back();
+      size_t sl = p.find_last_of('/');
+      if (sl == std::string::npos)
+        return out = JVal::ofRef(nullptr), true;
+      if (sl == 0)
+        return out = JVal::ofRef(p == "/" ? nullptr : makePathObj("/")), true;
+      return out = JVal::ofRef(makePathObj(p.substr(0, sl))), true;
+    }
+    if (mn == "getFileName") {
+      while (p.size() > 1 && p.back() == '/')
+        p.pop_back();
+      if (p.empty() || p == "/")
+        return out = JVal::ofRef(nullptr), true;
+      size_t sl = p.find_last_of('/');
+      return out = JVal::ofRef(makePathObj(sl == std::string::npos ? p : p.substr(sl + 1))), true;
+    }
+    if (mn == "toAbsolutePath") {
+      if (!p.empty() && p[0] == '/')
+        return out = ca[0], true;
+      char cwd[4096];
+      std::string base = getcwd(cwd, sizeof(cwd)) ? cwd : "";
+      return out = JVal::ofRef(makePathObj(joinPathStr(base, p))), true;
+    }
+    if (mn == "normalize")
+      return out = JVal::ofRef(makePathObj(normalizePathStr(p))), true;
+    if (mn == "toFile") {
+      JHeader* f = jvmNewObjRaw(rt.clsFile);
+      JHeader* ps = jvmNewString(p.data(), p.size());
+      memcpy(f + 1, &ps, 8);
+      return out = JVal::ofRef(f), true;
+    }
+    if (mn == "toString")
+      return out = JVal::ofRef(jvmNewString(p.data(), p.size())), true;
+    return false;
+  }
+  if (cn == "java/nio/file/Files") {
+    std::string p = pathObjStr(ca[0].p());
+    if (mn == "readString" || mn == "readAllBytes" || mn == "readAllLines" || mn == "lines") {
+      FILE* fp = fopen(p.c_str(), "rb");
+      if (!fp)
+        jvmThrowNew("java/nio/file/NoSuchFileException", p);
+      std::string data;
+      char buf[4096];
+      size_t got;
+      while ((got = fread(buf, 1, sizeof(buf), fp)) > 0)
+        data.append(buf, got);
+      fclose(fp);
+      if (mn == "readString")
+        return out = JVal::ofRef(jvmNewString(data.data(), data.size())), true;
+      if (mn == "readAllBytes") {
+        JHeader* arr = (JHeader*)jvmNewArray(8, (int32_t)data.size());
+        if (!data.empty())
+          memcpy(arr + 1, data.data(), data.size());
+        return out = JVal::ofRef(arr), true;
+      }
+      JHeader* al = jvmNewObjRaw(rt.clsArrayList);
+      jvmAlInit(al, 16);
+      size_t i = 0;
+      while (i < data.size()) {
+        size_t st = i;
+        while (i < data.size() && data[i] != '\n' && data[i] != '\r')
+          i++;
+        jvmAlAdd(al, jvmNewString(data.data() + st, i - st));
+        if (i < data.size()) {
+          if (data[i] == '\r' && i + 1 < data.size() && data[i + 1] == '\n')
+            i += 2;
+          else
+            i++;
+        }
+      }
+      if (mn == "lines")
+        return out = JVal::ofRef(jvmStreamFromRefArray(jvmCollectionToRefArray(al))), true;
+      return out = JVal::ofRef(al), true;
+    }
+    if (mn == "writeString") {
+      std::string s = objectToStdString(ca[1].p());
+      FILE* fp = fopen(p.c_str(), "wb");
+      if (!fp)
+        jvmThrowNew("java/io/IOException", "Cannot write " + p);
+      if (!s.empty())
+        fwrite(s.data(), 1, s.size(), fp);
+      fclose(fp);
+      return out = ca[0], true;
+    }
+    if (mn == "write") {
+      FILE* fp = fopen(p.c_str(), "wb");
+      if (!fp)
+        jvmThrowNew("java/io/IOException", "Cannot write " + p);
+      JHeader* arg = (JHeader*)ca[1].p();
+      if (arg && heapKind(arg) == 8) {
+        if (arg->len > 0)
+          fwrite(arg + 1, 1, (size_t)arg->len, fp);
+      } else if (arg) {
+        void* itr = jvmListIterator(arg);
+        while (jvmItrHasNext(itr)) {
+          std::string line = objectToStdString(jvmItrNext(itr)) + "\n";
+          fwrite(line.data(), 1, line.size(), fp);
+        }
+      }
+      fclose(fp);
+      return out = ca[0], true;
+    }
+    if (mn == "exists") {
+      struct stat st;
+      return out = JVal::ofInt(stat(p.c_str(), &st) == 0 ? 1 : 0), true;
+    }
+    if (mn == "isDirectory") {
+      struct stat st;
+      return out = JVal::ofInt(stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode) ? 1 : 0), true;
+    }
+    if (mn == "isRegularFile") {
+      struct stat st;
+      return out = JVal::ofInt(stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) ? 1 : 0), true;
+    }
+    if (mn == "createDirectory") {
+      if (mkdir(p.c_str(), 0755) != 0)
+        jvmThrowNew(errno == EEXIST ? "java/nio/file/FileAlreadyExistsException" : "java/io/IOException", p);
+      return out = ca[0], true;
+    }
+    if (mn == "createDirectories")
+      return mkdirsRecursive(p), out = ca[0], true;
+    if (mn == "delete") {
+      if (unlink(p.c_str()) != 0 && rmdir(p.c_str()) != 0)
+        jvmThrowNew(errno == ENOENT ? "java/nio/file/NoSuchFileException" : "java/io/IOException", p);
+      return true;
+    }
+    if (mn == "deleteIfExists")
+      return out = JVal::ofInt(unlink(p.c_str()) == 0 || rmdir(p.c_str()) == 0 ? 1 : 0), true;
+    if (mn == "copy") {
+      std::string dst = pathObjStr(ca[1].p());
+      FILE* in = fopen(p.c_str(), "rb");
+      if (!in)
+        jvmThrowNew("java/nio/file/NoSuchFileException", p);
+      FILE* fo = fopen(dst.c_str(), "wb");
+      if (!fo) {
+        fclose(in);
+        jvmThrowNew("java/io/IOException", dst);
+      }
+      char buf[4096];
+      size_t got;
+      while ((got = fread(buf, 1, sizeof(buf), in)) > 0)
+        fwrite(buf, 1, got, fo);
+      fclose(in);
+      fclose(fo);
+      return out = ca[1], true;
+    }
+    if (mn == "move") {
+      std::string dst = pathObjStr(ca[1].p());
+      if (rename(p.c_str(), dst.c_str()) != 0)
+        jvmThrowNew("java/io/IOException", "move failed: " + p);
+      return out = ca[1], true;
+    }
+    if (mn == "size") {
+      struct stat st;
+      if (stat(p.c_str(), &st) != 0)
+        jvmThrowNew("java/nio/file/NoSuchFileException", p);
+      return out = JVal::ofLong((int64_t)st.st_size), true;
+    }
+    if (mn == "list") {
+      DIR* d = opendir(p.c_str());
+      if (!d)
+        jvmThrowNew("java/io/IOException", p);
+      std::vector<JHeader*> entries;
+      while (struct dirent* ent = readdir(d)) {
+        std::string nm = ent->d_name;
+        if (nm == "." || nm == "..")
+          continue;
+        entries.push_back(makePathObj(joinPathStr(p, nm)));
+      }
+      closedir(d);
+      JHeader* arr = (JHeader*)jvmNewRefArray(rt.resolveArrayClass("[Ljava/nio/file/Path;"), (int32_t)entries.size());
+      JHeader** el = (JHeader**)(arr + 1);
+      for (size_t i = 0; i < entries.size(); i++)
+        el[i] = entries[i];
+      return out = JVal::ofRef(jvmStreamFromRefArray(arr)), true;
+    }
+    return false;
+  }
+  if (cn == "java/nio/ByteOrder") {
+    if (mn == "nativeOrder") {
+      uint16_t x = 1;
+      bool le = *(uint8_t*)&x == 1;
+      return out = JVal::ofRef((void*)(uintptr_t)rt.clsByteOrder->statics[le ? 1 : 0]), true;
+    }
+    return false;
+  }
+  if (cn == "java/nio/ByteBuffer") {
+    if (mn == "allocate" || mn == "allocateDirect") {
+      int32_t cap = ca[0].i();
+      if (cap < 0)
+        jvmThrowNew("java/lang/IllegalArgumentException", "negative capacity");
+      JHeader* bb = jvmNewObjRaw(rt.clsByteBuffer);
+      auto* b = (JByteBufFields*)(bb + 1);
+      b->hb = (JHeader*)jvmNewArray(8, cap);
+      b->pos = 0;
+      b->lim = cap;
+      b->cap = cap;
+      b->mark = -1;
+      b->bigEndian = 1;
+      return out = JVal::ofRef(bb), true;
+    }
+    if (mn == "wrap") {
+      JHeader* arr = (JHeader*)ca[0].p();
+      if (!arr)
+        jvmThrowNew("java/lang/NullPointerException", "");
+      int32_t off = pRaw.size() == 3 ? ca[1].i() : 0;
+      int32_t len = pRaw.size() == 3 ? ca[2].i() : arr->len;
+      if (off < 0 || len < 0 || off + len > arr->len)
+        jvmThrowNew("java/lang/IndexOutOfBoundsException", "wrap");
+      JHeader* bb = jvmNewObjRaw(rt.clsByteBuffer);
+      auto* b = (JByteBufFields*)(bb + 1);
+      b->hb = arr;
+      b->pos = off;
+      b->lim = off + len;
+      b->cap = arr->len;
+      b->mark = -1;
+      b->bigEndian = 1;
+      return out = JVal::ofRef(bb), true;
+    }
+    JByteBufFields* b = bbBody(ca[0].p());
+    uint8_t* data = (uint8_t*)(b->hb + 1);
+    if (mn == "order") {
+      if (pRaw.empty())
+        return out = JVal::ofRef((void*)(uintptr_t)rt.clsByteOrder->statics[b->bigEndian ? 0 : 1]), true;
+      b->bigEndian = *((uint8_t*)((JHeader*)ca[1].p() + 1) + 8);
+      return out = ca[0], true;
+    }
+    if (mn == "position") {
+      if (pRaw.empty())
+        return out = JVal::ofInt(b->pos), true;
+      int32_t np = ca[1].i();
+      if (np < 0 || np > b->lim)
+        jvmThrowNew("java/lang/IllegalArgumentException", "position");
+      b->pos = np;
+      return out = ca[0], true;
+    }
+    if (mn == "limit") {
+      if (pRaw.empty())
+        return out = JVal::ofInt(b->lim), true;
+      int32_t nl = ca[1].i();
+      if (nl < 0 || nl > b->cap)
+        jvmThrowNew("java/lang/IllegalArgumentException", "limit");
+      b->lim = nl;
+      if (b->pos > nl)
+        b->pos = nl;
+      return out = ca[0], true;
+    }
+    if (mn == "capacity")
+      return out = JVal::ofInt(b->cap), true;
+    if (mn == "remaining")
+      return out = JVal::ofInt(std::max(0, b->lim - b->pos)), true;
+    if (mn == "hasRemaining")
+      return out = JVal::ofInt(b->pos < b->lim ? 1 : 0), true;
+    if (mn == "flip")
+      return b->lim = b->pos, b->pos = 0, b->mark = -1, out = ca[0], true;
+    if (mn == "rewind")
+      return b->pos = 0, b->mark = -1, out = ca[0], true;
+    if (mn == "clear")
+      return b->pos = 0, b->lim = b->cap, b->mark = -1, out = ca[0], true;
+    if (mn == "array")
+      return out = JVal::ofRef(b->hb), true;
+    if (mn == "arrayOffset")
+      return out = JVal::ofInt(0), true;
+    if (mn == "get") {
+      if (pRaw.empty()) {
+        bbCheckRead(b, b->pos, 1, false);
+        return out = JVal::ofInt((int8_t)data[b->pos++]), true;
+      }
+      if (pRaw.size() == 1 && pRaw[0] == 'I') {
+        bbCheckRead(b, ca[1].i(), 1, true);
+        return out = JVal::ofInt((int8_t)data[ca[1].i()]), true;
+      }
+      JHeader* dst = (JHeader*)ca[1].p();
+      int32_t off = pRaw.size() == 3 ? ca[2].i() : 0;
+      int32_t len = pRaw.size() == 3 ? ca[3].i() : dst->len;
+      bbCheckRead(b, b->pos, len, false);
+      memcpy((uint8_t*)(dst + 1) + off, data + b->pos, (size_t)len);
+      b->pos += len;
+      return out = ca[0], true;
+    }
+    if (mn == "put") {
+      if (pRaw.size() == 1 && pRaw[0] == 'B') {
+        bbCheckWrite(b, b->pos, 1, false);
+        data[b->pos++] = (uint8_t)ca[1].i();
+        return out = ca[0], true;
+      }
+      if (pRaw.size() == 2 && pRaw[0] == 'I') {
+        bbCheckWrite(b, ca[1].i(), 1, true);
+        data[ca[1].i()] = (uint8_t)ca[2].i();
+        return out = ca[0], true;
+      }
+      JHeader* src = (JHeader*)ca[1].p();
+      int32_t off = pRaw.size() == 3 ? ca[2].i() : 0;
+      int32_t len = pRaw.size() == 3 ? ca[3].i() : src->len;
+      bbCheckWrite(b, b->pos, len, false);
+      memcpy(data + b->pos, (const uint8_t*)(src + 1) + off, (size_t)len);
+      b->pos += len;
+      return out = ca[0], true;
+    }
+    auto doGetPrim = [&](int sz) -> uint64_t {
+      bool idx = !pRaw.empty();
+      int32_t at = idx ? ca[1].i() : b->pos;
+      bbCheckRead(b, at, sz, idx);
+      uint64_t v = bbReadInt(data + at, sz, b->bigEndian != 0);
+      if (!idx)
+        b->pos += sz;
+      return v;
+    };
+    auto doPutPrim = [&](int sz, uint64_t v, bool idx) {
+      int32_t at = idx ? ca[1].i() : b->pos;
+      bbCheckWrite(b, at, sz, idx);
+      bbWriteInt(data + at, sz, v, b->bigEndian != 0);
+      if (!idx)
+        b->pos += sz;
+    };
+    if (mn == "getShort")
+      return out = JVal::ofInt((int16_t)doGetPrim(2)), true;
+    if (mn == "getChar")
+      return out = JVal::ofInt((uint16_t)doGetPrim(2)), true;
+    if (mn == "getInt")
+      return out = JVal::ofInt((int32_t)doGetPrim(4)), true;
+    if (mn == "getLong")
+      return out = JVal::ofLong((int64_t)doGetPrim(8)), true;
+    if (mn == "getFloat") {
+      uint32_t bits = (uint32_t)doGetPrim(4);
+      float fv = 0;
+      memcpy(&fv, &bits, 4);
+      return out = JVal::ofFloat(fv), true;
+    }
+    if (mn == "getDouble")
+      return out = JVal{doGetPrim(8), JT_DOUBLE}, true;
+    if (mn == "putShort" || mn == "putChar")
+      return doPutPrim(2, (uint64_t)(pRaw.size() == 2 ? ca[2].i() : ca[1].i()), pRaw.size() == 2), out = ca[0], true;
+    if (mn == "putInt")
+      return doPutPrim(4, (uint64_t)(pRaw.size() == 2 ? ca[2].i() : ca[1].i()), pRaw.size() == 2), out = ca[0], true;
+    if (mn == "putLong")
+      return doPutPrim(8, (uint64_t)(pRaw.size() == 2 ? ca[2].l() : ca[1].l()), pRaw.size() == 2), out = ca[0], true;
+    if (mn == "putFloat") {
+      uint32_t bits = (uint32_t)(pRaw.size() == 2 ? ca[2].u : ca[1].u);
+      return doPutPrim(4, bits, pRaw.size() == 2), out = ca[0], true;
+    }
+    if (mn == "putDouble") {
+      uint64_t bits = pRaw.size() == 2 ? ca[2].u : ca[1].u;
+      return doPutPrim(8, bits, pRaw.size() == 2), out = ca[0], true;
+    }
+    return false;
+  }
+  if (cn == "java/time/Instant") {
+    if (mn == "now") {
+      struct timespec ts;
+      clock_gettime(CLOCK_REALTIME, &ts);
+      return out = JVal::ofRef(makeInstant(ts.tv_sec, ts.tv_nsec)), true;
+    }
+    if (mn == "ofEpochMilli") {
+      int64_t ms = ca[0].l();
+      int64_t s = ms >= 0 ? ms / 1000 : (ms - 999) / 1000;
+      return out = JVal::ofRef(makeInstant(s, (ms - s * 1000) * 1000000LL)), true;
+    }
+    if (mn == "ofEpochSecond")
+      return out = JVal::ofRef(makeInstant(ca[0].l(), pRaw.size() == 2 ? ca[1].l() : 0)), true;
+    auto* f = (JInstantFields*)((JHeader*)ca[0].p() + 1);
+    if (mn == "getEpochSecond")
+      return out = JVal::ofLong(f->seconds), true;
+    if (mn == "getNano")
+      return out = JVal::ofInt(f->nanos), true;
+    if (mn == "toEpochMilli")
+      return out = JVal::ofLong(f->seconds * 1000LL + f->nanos / 1000000LL), true;
+    if (mn == "plusSeconds")
+      return out = JVal::ofRef(makeInstant(f->seconds + ca[1].l(), f->nanos)), true;
+    if (mn == "minusSeconds")
+      return out = JVal::ofRef(makeInstant(f->seconds - ca[1].l(), f->nanos)), true;
+    if (mn == "plusMillis")
+      return out = JVal::ofRef(makeInstant(f->seconds + ca[1].l() / 1000, f->nanos + (ca[1].l() % 1000) * 1000000LL)), true;
+    if (mn == "minusMillis")
+      return out = JVal::ofRef(makeInstant(f->seconds - ca[1].l() / 1000, f->nanos - (ca[1].l() % 1000) * 1000000LL)), true;
+    if (mn == "plusNanos")
+      return out = JVal::ofRef(makeInstant(f->seconds, (int64_t)f->nanos + ca[1].l())), true;
+    if (mn == "minusNanos")
+      return out = JVal::ofRef(makeInstant(f->seconds, (int64_t)f->nanos - ca[1].l())), true;
+    if (mn == "isBefore")
+      return out = JVal::ofInt(jvmCompareObjects(ca[0].p(), ca[1].p()) < 0 ? 1 : 0), true;
+    if (mn == "isAfter")
+      return out = JVal::ofInt(jvmCompareObjects(ca[0].p(), ca[1].p()) > 0 ? 1 : 0), true;
+    if (mn == "compareTo")
+      return out = JVal::ofInt(jvmCompareObjects(ca[0].p(), ca[1].p())), true;
+    return false;
+  }
+  if (cn == "java/time/Duration") {
+    if (mn == "ofNanos")
+      return out = JVal::ofRef(makeDuration(0, ca[0].l())), true;
+    if (mn == "ofMillis")
+      return out = JVal::ofRef(makeDuration(ca[0].l() / 1000, (ca[0].l() % 1000) * 1000000LL)), true;
+    if (mn == "ofSeconds")
+      return out = JVal::ofRef(makeDuration(ca[0].l(), pRaw.size() == 2 ? ca[1].l() : 0)), true;
+    if (mn == "ofMinutes")
+      return out = JVal::ofRef(makeDuration(ca[0].l() * 60LL, 0)), true;
+    if (mn == "ofHours")
+      return out = JVal::ofRef(makeDuration(ca[0].l() * 3600LL, 0)), true;
+    if (mn == "ofDays")
+      return out = JVal::ofRef(makeDuration(ca[0].l() * 86400LL, 0)), true;
+    if (mn == "between") {
+      JHeader *a = (JHeader*)ca[0].p(), *b = (JHeader*)ca[1].p();
+      if (a->cls == rt.clsInstant && b->cls == rt.clsInstant) {
+        auto *fa = (JInstantFields*)(a + 1), *fb = (JInstantFields*)(b + 1);
+        return out = JVal::ofRef(makeDuration(fb->seconds - fa->seconds, (int64_t)fb->nanos - fa->nanos)), true;
+      }
+      if (a->cls == rt.clsLocalTime && b->cls == rt.clsLocalTime) {
+        auto *fa = (JLocalTimeFields*)(a + 1), *fb = (JLocalTimeFields*)(b + 1);
+        int64_t sa = fa->hour * 3600LL + fa->minute * 60LL + fa->second;
+        int64_t sb = fb->hour * 3600LL + fb->minute * 60LL + fb->second;
+        return out = JVal::ofRef(makeDuration(sb - sa, (int64_t)fb->nano - fa->nano)), true;
+      }
+      if (a->cls == rt.clsLocalDateTime && b->cls == rt.clsLocalDateTime) {
+        auto *fa = (JLocalDateTimeFields*)(a + 1), *fb = (JLocalDateTimeFields*)(b + 1);
+        int64_t sa = daysFromCivil(fa->year, fa->month, fa->day) * 86400LL + fa->hour * 3600LL + fa->minute * 60LL + fa->second;
+        int64_t sb = daysFromCivil(fb->year, fb->month, fb->day) * 86400LL + fb->hour * 3600LL + fb->minute * 60LL + fb->second;
+        return out = JVal::ofRef(makeDuration(sb - sa, (int64_t)fb->nano - fa->nano)), true;
+      }
+      jvmThrowNew("java/time/DateTimeException", "Unsupported Duration.between");
+    }
+    auto* f = (JInstantFields*)((JHeader*)ca[0].p() + 1);
+    if (mn == "toMillis")
+      return out = JVal::ofLong(f->seconds * 1000LL + f->nanos / 1000000LL), true;
+    if (mn == "toSeconds" || mn == "getSeconds")
+      return out = JVal::ofLong(f->seconds), true;
+    if (mn == "getNano")
+      return out = JVal::ofInt(f->nanos), true;
+    if (mn == "toNanos")
+      return out = JVal::ofLong(f->seconds * 1000000000LL + f->nanos), true;
+    if (mn == "toMinutes")
+      return out = JVal::ofLong(f->seconds / 60LL), true;
+    if (mn == "toHours")
+      return out = JVal::ofLong(f->seconds / 3600LL), true;
+    if (mn == "toDays")
+      return out = JVal::ofLong(f->seconds / 86400LL), true;
+    if (mn == "plus") {
+      auto* o = (JInstantFields*)((JHeader*)ca[1].p() + 1);
+      return out = JVal::ofRef(makeDuration(f->seconds + o->seconds, (int64_t)f->nanos + o->nanos)), true;
+    }
+    if (mn == "minus") {
+      auto* o = (JInstantFields*)((JHeader*)ca[1].p() + 1);
+      return out = JVal::ofRef(makeDuration(f->seconds - o->seconds, (int64_t)f->nanos - o->nanos)), true;
+    }
+    if (mn == "isNegative")
+      return out = JVal::ofInt(f->seconds < 0 ? 1 : 0), true;
+    if (mn == "isZero")
+      return out = JVal::ofInt(f->seconds == 0 && f->nanos == 0 ? 1 : 0), true;
+    if (mn == "compareTo")
+      return out = JVal::ofInt(jvmCompareObjects(ca[0].p(), ca[1].p())), true;
+    return false;
+  }
+  if (cn == "java/time/DayOfWeek") {
+    if (mn == "of")
+      return out = JVal::ofRef(getDayOfWeekObj(ca[0].i())), true;
+    if (mn == "getValue")
+      return out = JVal::ofInt(jvmEnumOrdinal(ca[0].p()) + 1), true;
+    return false;
+  }
+  if (cn == "java/time/LocalDate") {
+    if (mn == "of")
+      return out = JVal::ofRef(makeLocalDate(ca[0].i(), ca[1].i(), ca[2].i())), true;
+    if (mn == "ofEpochDay") {
+      int32_t y, m, d;
+      civilFromDays(ca[0].l(), y, m, d);
+      return out = JVal::ofRef(makeLocalDate(y, m, d)), true;
+    }
+    if (mn == "now") {
+      time_t t = time(nullptr);
+      struct tm lt;
+      localtime_r(&t, &lt);
+      return out = JVal::ofRef(makeLocalDate(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday)), true;
+    }
+    if (mn == "parse") {
+      std::string s = objectToStdString(ca[0].p());
+      int32_t y = 0, m = 0, d = 0, hh = 0, mi = 0, ss = 0, ns = 0;
+      bool ok = pRaw.size() == 2 ? dtfParseFields(ca[1].p(), s, y, m, d, hh, mi, ss, ns) : parseIsoDateStr(s, y, m, d);
+      if (!ok)
+        jvmThrowNew("java/time/format/DateTimeParseException", s);
+      return out = JVal::ofRef(makeLocalDate(y, m, d)), true;
+    }
+    auto* f = (JLocalDateFields*)((JHeader*)ca[0].p() + 1);
+    if (mn == "getYear")
+      return out = JVal::ofInt(f->year), true;
+    if (mn == "getMonthValue")
+      return out = JVal::ofInt(f->month), true;
+    if (mn == "getDayOfMonth")
+      return out = JVal::ofInt(f->day), true;
+    if (mn == "getDayOfWeek")
+      return out = JVal::ofRef(getDayOfWeekObj(dayOfWeekFromEpochDay(daysFromCivil(f->year, f->month, f->day)))), true;
+    if (mn == "isLeapYear")
+      return out = JVal::ofInt(isLeapYearGreg(f->year) ? 1 : 0), true;
+    if (mn == "lengthOfMonth")
+      return out = JVal::ofInt(daysInMonthGreg(f->year, f->month)), true;
+    if (mn == "toEpochDay")
+      return out = JVal::ofLong(daysFromCivil(f->year, f->month, f->day)), true;
+    if (mn == "plusDays" || mn == "minusDays") {
+      int64_t delta = mn == "plusDays" ? ca[1].l() : -ca[1].l();
+      int32_t y, m, d;
+      civilFromDays(daysFromCivil(f->year, f->month, f->day) + delta, y, m, d);
+      return out = JVal::ofRef(makeLocalDate(y, m, d)), true;
+    }
+    if (mn == "plusMonths" || mn == "minusMonths") {
+      int64_t delta = mn == "plusMonths" ? ca[1].l() : -ca[1].l();
+      int64_t tot = (int64_t)f->year * 12 + (f->month - 1) + delta;
+      int64_t ny = tot >= 0 ? tot / 12 : (tot - 11) / 12;
+      int32_t nm = (int32_t)(tot - ny * 12) + 1;
+      int32_t nd = std::min(f->day, daysInMonthGreg(ny, nm));
+      return out = JVal::ofRef(makeLocalDate((int32_t)ny, nm, nd)), true;
+    }
+    if (mn == "plusYears" || mn == "minusYears") {
+      int64_t ny = f->year + (mn == "plusYears" ? ca[1].l() : -ca[1].l());
+      return out = JVal::ofRef(makeLocalDate((int32_t)ny, f->month, std::min(f->day, daysInMonthGreg(ny, f->month)))), true;
+    }
+    if (mn == "plus" || mn == "minus") {
+      auto* pf = (JPeriodFields*)((JHeader*)ca[1].p() + 1);
+      int32_t sgn = mn == "plus" ? 1 : -1;
+      int64_t tot = (int64_t)(f->year + sgn * pf->years) * 12 + (f->month - 1) + sgn * pf->months;
+      int64_t ny = tot >= 0 ? tot / 12 : (tot - 11) / 12;
+      int32_t nm = (int32_t)(tot - ny * 12) + 1;
+      int32_t nd = std::min(f->day, daysInMonthGreg(ny, nm));
+      int32_t ry, rm, rd;
+      civilFromDays(daysFromCivil(ny, nm, nd) + (int64_t)sgn * pf->days, ry, rm, rd);
+      return out = JVal::ofRef(makeLocalDate(ry, rm, rd)), true;
+    }
+    if (mn == "isBefore")
+      return out = JVal::ofInt(jvmCompareObjects(ca[0].p(), ca[1].p()) < 0 ? 1 : 0), true;
+    if (mn == "isAfter")
+      return out = JVal::ofInt(jvmCompareObjects(ca[0].p(), ca[1].p()) > 0 ? 1 : 0), true;
+    if (mn == "isEqual")
+      return out = JVal::ofInt(jvmCompareObjects(ca[0].p(), ca[1].p()) == 0 ? 1 : 0), true;
+    if (mn == "compareTo")
+      return out = JVal::ofInt(jvmCompareObjects(ca[0].p(), ca[1].p())), true;
+    if (mn == "atTime") {
+      if (pRaw.size() == 1) {
+        auto* tf = (JLocalTimeFields*)((JHeader*)ca[1].p() + 1);
+        return out = JVal::ofRef(makeLocalDateTime(f->year, f->month, f->day, tf->hour, tf->minute, tf->second, tf->nano)), true;
+      }
+      return out = JVal::ofRef(makeLocalDateTime(f->year, f->month, f->day, ca[1].i(), ca[2].i(), pRaw.size() >= 3 ? ca[3].i() : 0, 0)), true;
+    }
+    if (mn == "atStartOfDay")
+      return out = JVal::ofRef(makeLocalDateTime(f->year, f->month, f->day, 0, 0, 0, 0)), true;
+    if (mn == "format") {
+      std::string s = dtfFormat(ca[1].p(), ca[0].p());
+      return out = JVal::ofRef(jvmNewString(s.data(), s.size())), true;
+    }
+    return false;
+  }
+  if (cn == "java/time/LocalTime") {
+    if (mn == "of")
+      return out = JVal::ofRef(makeLocalTime(ca[0].i(), ca[1].i(), pRaw.size() >= 3 ? ca[2].i() : 0, pRaw.size() >= 4 ? ca[3].i() : 0)), true;
+    if (mn == "now") {
+      time_t t = time(nullptr);
+      struct tm lt;
+      localtime_r(&t, &lt);
+      return out = JVal::ofRef(makeLocalTime(lt.tm_hour, lt.tm_min, lt.tm_sec, 0)), true;
+    }
+    if (mn == "parse") {
+      std::string s = objectToStdString(ca[0].p());
+      int32_t y = 0, m = 0, d = 0, hh = 0, mi = 0, ss = 0, ns = 0;
+      bool ok = pRaw.size() == 2 ? dtfParseFields(ca[1].p(), s, y, m, d, hh, mi, ss, ns) : parseIsoTimeStr(s, hh, mi, ss, ns);
+      if (!ok)
+        jvmThrowNew("java/time/format/DateTimeParseException", s);
+      return out = JVal::ofRef(makeLocalTime(hh, mi, ss, ns)), true;
+    }
+    auto* f = (JLocalTimeFields*)((JHeader*)ca[0].p() + 1);
+    if (mn == "getHour")
+      return out = JVal::ofInt(f->hour), true;
+    if (mn == "getMinute")
+      return out = JVal::ofInt(f->minute), true;
+    if (mn == "getSecond")
+      return out = JVal::ofInt(f->second), true;
+    if (mn == "getNano")
+      return out = JVal::ofInt(f->nano), true;
+    if (mn == "toSecondOfDay")
+      return out = JVal::ofInt(f->hour * 3600 + f->minute * 60 + f->second), true;
+    if (mn == "plusHours" || mn == "plusMinutes" || mn == "plusSeconds" ||
+        mn == "minusHours" || mn == "minusMinutes" || mn == "minusSeconds") {
+      int64_t mul = (mn.find("Hours") != std::string::npos) ? 3600LL : (mn.find("Minutes") != std::string::npos ? 60LL : 1LL);
+      int64_t sgn = mn[0] == 'p' ? 1 : -1;
+      int64_t sod = (f->hour * 3600LL + f->minute * 60LL + f->second + sgn * ca[1].l() * mul) % 86400LL;
+      if (sod < 0)
+        sod += 86400LL;
+      return out = JVal::ofRef(makeLocalTime((int32_t)(sod / 3600), (int32_t)((sod % 3600) / 60), (int32_t)(sod % 60), f->nano)), true;
+    }
+    if (mn == "isBefore")
+      return out = JVal::ofInt(jvmCompareObjects(ca[0].p(), ca[1].p()) < 0 ? 1 : 0), true;
+    if (mn == "isAfter")
+      return out = JVal::ofInt(jvmCompareObjects(ca[0].p(), ca[1].p()) > 0 ? 1 : 0), true;
+    if (mn == "compareTo")
+      return out = JVal::ofInt(jvmCompareObjects(ca[0].p(), ca[1].p())), true;
+    if (mn == "format") {
+      std::string s = dtfFormat(ca[1].p(), ca[0].p());
+      return out = JVal::ofRef(jvmNewString(s.data(), s.size())), true;
+    }
+    return false;
+  }
+  if (cn == "java/time/LocalDateTime") {
+    if (mn == "of") {
+      if (pRaw.size() == 2) {
+        auto* df = (JLocalDateFields*)((JHeader*)ca[0].p() + 1);
+        auto* tf = (JLocalTimeFields*)((JHeader*)ca[1].p() + 1);
+        return out = JVal::ofRef(makeLocalDateTime(df->year, df->month, df->day, tf->hour, tf->minute, tf->second, tf->nano)), true;
+      }
+      return out = JVal::ofRef(makeLocalDateTime(ca[0].i(), ca[1].i(), ca[2].i(), ca[3].i(), ca[4].i(),
+                                                 pRaw.size() >= 6 ? ca[5].i() : 0, pRaw.size() >= 7 ? ca[6].i() : 0)),
+             true;
+    }
+    if (mn == "now") {
+      time_t t = time(nullptr);
+      struct tm lt;
+      localtime_r(&t, &lt);
+      return out = JVal::ofRef(makeLocalDateTime(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec, 0)), true;
+    }
+    if (mn == "parse") {
+      std::string s = objectToStdString(ca[0].p());
+      int32_t y = 0, m = 0, d = 0, hh = 0, mi = 0, ss = 0, ns = 0;
+      bool ok = false;
+      if (pRaw.size() == 2)
+        ok = dtfParseFields(ca[1].p(), s, y, m, d, hh, mi, ss, ns);
+      else {
+        size_t tp = s.find('T');
+        ok = tp != std::string::npos && parseIsoDateStr(s.substr(0, tp), y, m, d) && parseIsoTimeStr(s.substr(tp + 1), hh, mi, ss, ns);
+      }
+      if (!ok)
+        jvmThrowNew("java/time/format/DateTimeParseException", s);
+      return out = JVal::ofRef(makeLocalDateTime(y, m, d, hh, mi, ss, ns)), true;
+    }
+    auto* f = (JLocalDateTimeFields*)((JHeader*)ca[0].p() + 1);
+    if (mn == "getYear")
+      return out = JVal::ofInt(f->year), true;
+    if (mn == "getMonthValue")
+      return out = JVal::ofInt(f->month), true;
+    if (mn == "getDayOfMonth")
+      return out = JVal::ofInt(f->day), true;
+    if (mn == "getDayOfWeek")
+      return out = JVal::ofRef(getDayOfWeekObj(dayOfWeekFromEpochDay(daysFromCivil(f->year, f->month, f->day)))), true;
+    if (mn == "getHour")
+      return out = JVal::ofInt(f->hour), true;
+    if (mn == "getMinute")
+      return out = JVal::ofInt(f->minute), true;
+    if (mn == "getSecond")
+      return out = JVal::ofInt(f->second), true;
+    if (mn == "getNano")
+      return out = JVal::ofInt(f->nano), true;
+    if (mn == "toLocalDate")
+      return out = JVal::ofRef(makeLocalDate(f->year, f->month, f->day)), true;
+    if (mn == "toLocalTime")
+      return out = JVal::ofRef(makeLocalTime(f->hour, f->minute, f->second, f->nano)), true;
+    if (mn == "plusDays" || mn == "minusDays" || mn == "plusHours" || mn == "minusHours" ||
+        mn == "plusMinutes" || mn == "minusMinutes" || mn == "plusSeconds" || mn == "minusSeconds") {
+      int64_t mul = (mn.find("Days") != std::string::npos) ? 86400LL : (mn.find("Hours") != std::string::npos ? 3600LL : (mn.find("Minutes") != std::string::npos ? 60LL : 1LL));
+      int64_t sgn = mn[0] == 'p' ? 1 : -1;
+      int64_t tot = daysFromCivil(f->year, f->month, f->day) * 86400LL + f->hour * 3600LL + f->minute * 60LL + f->second + sgn * ca[1].l() * mul;
+      int64_t ed = tot >= 0 ? tot / 86400LL : (tot - 86399LL) / 86400LL;
+      int64_t sod = tot - ed * 86400LL;
+      int32_t y, m, d;
+      civilFromDays(ed, y, m, d);
+      return out = JVal::ofRef(makeLocalDateTime(y, m, d, (int32_t)(sod / 3600), (int32_t)((sod % 3600) / 60), (int32_t)(sod % 60), f->nano)), true;
+    }
+    if (mn == "isBefore")
+      return out = JVal::ofInt(jvmCompareObjects(ca[0].p(), ca[1].p()) < 0 ? 1 : 0), true;
+    if (mn == "isAfter")
+      return out = JVal::ofInt(jvmCompareObjects(ca[0].p(), ca[1].p()) > 0 ? 1 : 0), true;
+    if (mn == "compareTo")
+      return out = JVal::ofInt(jvmCompareObjects(ca[0].p(), ca[1].p())), true;
+    if (mn == "format") {
+      std::string s = dtfFormat(ca[1].p(), ca[0].p());
+      return out = JVal::ofRef(jvmNewString(s.data(), s.size())), true;
+    }
+    return false;
+  }
+  if (cn == "java/time/Period") {
+    if (mn == "of")
+      return out = JVal::ofRef(makePeriod(ca[0].i(), ca[1].i(), ca[2].i())), true;
+    if (mn == "ofYears")
+      return out = JVal::ofRef(makePeriod(ca[0].i(), 0, 0)), true;
+    if (mn == "ofMonths")
+      return out = JVal::ofRef(makePeriod(0, ca[0].i(), 0)), true;
+    if (mn == "ofDays")
+      return out = JVal::ofRef(makePeriod(0, 0, ca[0].i())), true;
+    if (mn == "between") {
+      auto *a = (JLocalDateFields*)((JHeader*)ca[0].p() + 1), *b = (JLocalDateFields*)((JHeader*)ca[1].p() + 1);
+      int64_t totalM = (int64_t)(b->year - a->year) * 12 + (b->month - a->month);
+      int32_t days = b->day - a->day;
+      if (totalM > 0 && days < 0) {
+        totalM--;
+        int64_t tm = (int64_t)a->year * 12 + (a->month - 1) + totalM;
+        int64_t ny = tm >= 0 ? tm / 12 : (tm - 11) / 12;
+        int32_t nm = (int32_t)(tm - ny * 12) + 1;
+        int32_t nd = std::min(a->day, daysInMonthGreg(ny, nm));
+        days = (int32_t)(daysFromCivil(b->year, b->month, b->day) - daysFromCivil(ny, nm, nd));
+      } else if (totalM < 0 && days > 0) {
+        totalM++;
+        days -= daysInMonthGreg(b->year, b->month);
+      }
+      return out = JVal::ofRef(makePeriod((int32_t)(totalM / 12), (int32_t)(totalM % 12), days)), true;
+    }
+    auto* f = (JPeriodFields*)((JHeader*)ca[0].p() + 1);
+    if (mn == "getYears")
+      return out = JVal::ofInt(f->years), true;
+    if (mn == "getMonths")
+      return out = JVal::ofInt(f->months), true;
+    if (mn == "getDays")
+      return out = JVal::ofInt(f->days), true;
+    if (mn == "isZero")
+      return out = JVal::ofInt(f->years == 0 && f->months == 0 && f->days == 0 ? 1 : 0), true;
+    if (mn == "isNegative")
+      return out = JVal::ofInt(f->years < 0 || f->months < 0 || f->days < 0 ? 1 : 0), true;
+    if (mn == "plus" || mn == "minus") {
+      auto* o = (JPeriodFields*)((JHeader*)ca[1].p() + 1);
+      int32_t s = mn == "plus" ? 1 : -1;
+      return out = JVal::ofRef(makePeriod(f->years + s * o->years, f->months + s * o->months, f->days + s * o->days)), true;
+    }
+    return false;
+  }
+  if (cn == "java/time/format/DateTimeFormatter") {
+    if (mn == "ofPattern") {
+      JHeader* d = jvmNewObjRaw(rt.clsDateTimeFormatter);
+      auto* f = (JDtfFields*)(d + 1);
+      f->pattern = (JHeader*)ca[0].p();
+      f->kind = 0;
+      return out = JVal::ofRef(d), true;
+    }
+    if (mn == "format") {
+      std::string s = dtfFormat(ca[0].p(), ca[1].p());
+      return out = JVal::ofRef(jvmNewString(s.data(), s.size())), true;
+    }
+    return false;
+  }
+  (void)md;
+  return false;
+}
+
+__attribute__((noinline)) static bool tryBuiltinBigDecAndZip(JvmRuntime& rt, const std::string& cn, const std::string& mn, const std::string& md,
+                                                             const std::vector<JVal>& ca, const std::vector<char>& pRaw, JVal& out) {
+  if (cn == "java/math/BigDecimal") {
+    if (mn == "<init>") {
+      if (pRaw.size() == 1 && pRaw[0] == 'I') {
+        JBigDecFields* b = bdBody(ca[0].p());
+        b->intVal = biFromVm(VmBigInt::fromI64(ca[1].i()));
+        b->scale = 0;
+      } else if (pRaw.size() == 1 && pRaw[0] == 'J') {
+        JBigDecFields* b = bdBody(ca[0].p());
+        b->intVal = biFromVm(VmBigInt::fromI64(ca[1].l()));
+        b->scale = 0;
+      } else if (pRaw.size() == 1 && pRaw[0] == 'D') {
+        bdInitFromString(ca[0].p(), javaDoubleToString(ca[1].d()));
+      } else if (pRaw.size() >= 1 && ((JHeader*)ca[1].p())->cls == rt.clsBigInteger) {
+        JBigDecFields* b = bdBody(ca[0].p());
+        b->intVal = (JHeader*)ca[1].p();
+        b->scale = pRaw.size() >= 2 ? ca[2].i() : 0;
+      } else {
+        bdInitFromString(ca[0].p(), jstrToStd(ca[1].p()));
+      }
+      return true;
+    }
+    if (mn == "valueOf") {
+      if (pRaw[0] == 'D') {
+        JHeader* h = jvmNewObjRaw(rt.clsBigDecimal);
+        bdInitFromString(h, javaDoubleToString(ca[0].d()));
+        return out = JVal::ofRef(h), true;
+      }
+      return out = JVal::ofRef(bdMake(VmBigInt::fromI64(ca[0].l()), pRaw.size() >= 2 ? ca[1].i() : 0)), true;
+    }
+    if (mn == "add")
+      return out = JVal::ofRef(bdAddSub(ca[0].p(), ca[1].p(), false)), true;
+    if (mn == "subtract")
+      return out = JVal::ofRef(bdAddSub(ca[0].p(), ca[1].p(), true)), true;
+    if (mn == "multiply")
+      return out = JVal::ofRef(bdMake(VmBigInt::mul(bdUnscaled(ca[0].p()), bdUnscaled(ca[1].p())),
+                                      bdBody(ca[0].p())->scale + bdBody(ca[1].p())->scale)),
+             true;
+    if (mn == "divide") {
+      if (pRaw.size() == 1) {
+        // Exact terminating division: try preferred scale, then extend up to 34 digits if needed.
+        JBigDecFields *ba = bdBody(ca[0].p()), *bb = bdBody(ca[1].p());
+        VmBigInt ua = bdUnscaled(ca[0].p()), ub = bdUnscaled(ca[1].p());
+        if (ub.isZero())
+          jvmThrowNew("java/lang/ArithmeticException", "Division by zero");
+        int32_t pref = ba->scale - bb->scale;
+        for (int32_t extra = 0; extra <= 34; extra++) {
+          VmBigInt num = extra > 0 ? VmBigInt::mul(ua, bdPow10(extra)) : ua;
+          VmBigInt q, r;
+          VmBigInt::divMod(num, ub, q, r);
+          if (r.isZero())
+            return out = JVal::ofRef(bdMake(q, pref + extra)), true;
+        }
+        jvmThrowNew("java/lang/ArithmeticException", "Non-terminating decimal expansion");
+      }
+      if (pRaw.size() == 2) {
+        int32_t rm = pRaw[1] == 'I' ? ca[2].i() : jvmEnumOrdinal(ca[2].p());
+        return out = JVal::ofRef(bdDivide(ca[0].p(), ca[1].p(), bdBody(ca[0].p())->scale, rm)), true;
+      }
+      int32_t rm = pRaw[2] == 'I' ? ca[3].i() : jvmEnumOrdinal(ca[3].p());
+      return out = JVal::ofRef(bdDivide(ca[0].p(), ca[1].p(), ca[2].i(), rm)), true;
+    }
+    if (mn == "setScale") {
+      int32_t rm = pRaw.size() == 1 ? 7 : (pRaw[1] == 'I' ? ca[2].i() : jvmEnumOrdinal(ca[2].p()));
+      return out = JVal::ofRef(bdSetScale(ca[0].p(), ca[1].i(), rm)), true;
+    }
+    if (mn == "compareTo")
+      return out = JVal::ofInt(jvmBigDecCompareTo(ca[0].p(), ca[1].p())), true;
+    if (mn == "negate")
+      return out = JVal::ofRef(bdMake(VmBigInt::negate(bdUnscaled(ca[0].p())), bdBody(ca[0].p())->scale)), true;
+    if (mn == "abs")
+      return out = JVal::ofRef(bdMake(VmBigInt::abs(bdUnscaled(ca[0].p())), bdBody(ca[0].p())->scale)), true;
+    if (mn == "scale")
+      return out = JVal::ofInt(bdBody(ca[0].p())->scale), true;
+    if (mn == "unscaledValue")
+      return out = JVal::ofRef(bdBody(ca[0].p())->intVal), true;
+    if (mn == "doubleValue")
+      return out = JVal::ofDouble(jvmBigDecDoubleValue(ca[0].p())), true;
+    if (mn == "floatValue")
+      return out = JVal::ofFloat((float)jvmBigDecDoubleValue(ca[0].p())), true;
+    if (mn == "intValue")
+      return out = JVal::ofInt((int32_t)jvmBigDecLongValue(ca[0].p())), true;
+    if (mn == "longValue")
+      return out = JVal::ofLong(jvmBigDecLongValue(ca[0].p())), true;
+    if (mn == "toPlainString") {
+      std::string s = jvmBigDecToPlainString(ca[0].p());
+      return out = JVal::ofRef(jvmNewString(s.data(), s.size())), true;
+    }
+    if (mn == "toString") {
+      std::string s = jvmBigDecToString(ca[0].p());
+      return out = JVal::ofRef(jvmNewString(s.data(), s.size())), true;
+    }
+    return false;
+  }
+  if (cn == "java/util/zip/CRC32" || cn == "java/util/zip/Adler32") {
+    bool isCrc = (cn == "java/util/zip/CRC32");
+    uint32_t* val = (uint32_t*)((JHeader*)ca[0].p() + 1);
+    if (mn == "<init>" || mn == "reset")
+      return *val = isCrc ? 0u : 1u, true;
+    if (mn == "getValue")
+      return out = JVal::ofLong((int64_t)*val), true;
+    if (mn == "update") {
+      if (pRaw[0] == 'I') {
+        uint8_t b = (uint8_t)ca[1].i();
+        *val = isCrc ? crc32Update(*val, &b, 1) : adler32Update(*val, &b, 1);
+      } else {
+        JHeader* arr = (JHeader*)ca[1].p();
+        int32_t off = pRaw.size() == 3 ? ca[2].i() : 0;
+        int32_t len = pRaw.size() == 3 ? ca[3].i() : arr->len;
+        const uint8_t* p = (const uint8_t*)(arr + 1) + off;
+        *val = isCrc ? crc32Update(*val, p, (size_t)len) : adler32Update(*val, p, (size_t)len);
+      }
+      return true;
+    }
+    return false;
+  }
+  if (cn == "java/util/zip/GZIPInputStream") {
+    if (mn == "<init>")
+      return jvmGzipInInit(ca[0].p(), ca[1].p()), true;
+    if (mn == "read") {
+      if (pRaw.empty())
+        return out = JVal::ofInt(jvmStreamReadByte(ca[0].p())), true;
+      if (pRaw.size() == 1)
+        return out = JVal::ofInt(jvmStreamReadBuf(ca[0].p(), ca[1].p(), 0, ((JHeader*)ca[1].p())->len)), true;
+      return out = JVal::ofInt(jvmStreamReadBuf(ca[0].p(), ca[1].p(), ca[2].i(), ca[3].i())), true;
+    }
+    if (mn == "close")
+      return jvmStreamClose(ca[0].p()), true;
+    return false;
+  }
+  if (cn == "java/util/zip/GZIPOutputStream") {
+    if (mn == "<init>") {
+      auto* g = (JGzipOutFields*)((JHeader*)ca[0].p() + 1);
+      g->out = (JHeader*)ca[1].p();
+      g->buf = (JHeader*)jvmNewArray(8, 64);
+      g->count = 0;
+      g->finished = 0;
+      return true;
+    }
+    if (mn == "write") {
+      if (pRaw[0] == 'I') {
+        uint8_t b = (uint8_t)ca[1].i();
+        jvmGzipWriteBytes(ca[0].p(), &b, 1);
+      } else if (pRaw.size() == 1) {
+        JHeader* arr = (JHeader*)ca[1].p();
+        jvmGzipWriteBytes(ca[0].p(), (const uint8_t*)(arr + 1), (size_t)arr->len);
+      } else {
+        JHeader* arr = (JHeader*)ca[1].p();
+        jvmGzipWriteBytes(ca[0].p(), (const uint8_t*)(arr + 1) + ca[2].i(), (size_t)ca[3].i());
+      }
+      return true;
+    }
+    if (mn == "finish")
+      return jvmGzipFinish(ca[0].p()), true;
+    if (mn == "flush")
+      return true;
+    if (mn == "close")
+      return jvmStreamClose(ca[0].p()), true;
+    return false;
+  }
+  (void)rt;
+  (void)md;
+  return false;
+}
+
 static bool tryBuiltinCall(JvmRuntime& rt, const std::string& cn, const std::string& mn, const std::string& md,
                            const std::vector<JVal>& ca, const std::vector<char>& pRaw, JVal& out) {
   if (cn.empty() || (cn[0] != '[' && (cn.size() < 5 || std::string_view(cn).substr(0, 5) != "java/")))
     return false;
   if (const BuiltinDesc* bd = findBuiltinDesc(cn, mn, md, pRaw))
     return callBuiltinInterp(*bd, ca, out), true;
+  if (cn.rfind("java/util/concurrent/", 0) == 0)
+    return tryBuiltinConcurrent(rt, cn, mn, md, ca, pRaw, out);
+  if (cn.rfind("java/nio/", 0) == 0 || cn.rfind("java/time/", 0) == 0)
+    return tryBuiltinNioAndTime(rt, cn, mn, md, ca, pRaw, out);
+  if (cn == "java/math/BigDecimal" || cn.rfind("java/util/zip/", 0) == 0)
+    return tryBuiltinBigDecAndZip(rt, cn, mn, md, ca, pRaw, out);
+  if (tryBuiltinStreamAndColl(rt, cn, mn, md, ca, pRaw, out))
+    return true;
   if (cn == "java/lang/Object") {
     if (mn == "<init>")
       return true;
@@ -7583,6 +14555,12 @@ static bool tryBuiltinCall(JvmRuntime& rt, const std::string& cn, const std::str
       invokeMethod(rt, *tc, *ctor, {JVal::ofRef(inst)});
       return out = JVal::ofRef(inst), true;
     }
+    if (mn == "getDeclaredAnnotations" || mn == "getAnnotations")
+      return out = JVal::ofRef(jvmAnnoArrayFromVec(classObjTarget(ca[0].p())->annotations)), true;
+    if (mn == "getAnnotation" || mn == "getDeclaredAnnotation")
+      return out = JVal::ofRef(jvmFindAnnoInVec(classObjTarget(ca[0].p())->annotations, classObjTarget(ca[1].p()))), true;
+    if (mn == "isAnnotationPresent")
+      return out = JVal::ofInt(jvmFindAnnoInVec(classObjTarget(ca[0].p())->annotations, classObjTarget(ca[1].p())) ? 1 : 0), true;
   } else if (cn == "java/lang/reflect/Method") {
     JReflectFields* rf = (JReflectFields*)((JHeader*)ca[0].p() + 1);
     JMethod* m = (JMethod*)(uintptr_t)rf->ptr;
@@ -7607,9 +14585,21 @@ static bool tryBuiltinCall(JvmRuntime& rt, const std::string& cn, const std::str
     }
     if (mn == "setAccessible")
       return rf->accessible = ca[1].i() ? 1 : 0, true;
+    if (mn == "getDeclaredAnnotations" || mn == "getAnnotations")
+      return out = JVal::ofRef(jvmAnnoArrayFromVec(m->annotations)), true;
+    if (mn == "getAnnotation" || mn == "getDeclaredAnnotation")
+      return out = JVal::ofRef(jvmFindAnnoInVec(m->annotations, classObjTarget(ca[1].p()))), true;
+    if (mn == "isAnnotationPresent")
+      return out = JVal::ofInt(jvmFindAnnoInVec(m->annotations, classObjTarget(ca[1].p())) ? 1 : 0), true;
   } else if (cn == "java/lang/reflect/Field") {
     JReflectFields* rf = (JReflectFields*)((JHeader*)ca[0].p() + 1);
     JField* fld = (JField*)(uintptr_t)rf->ptr;
+    if (mn == "getDeclaredAnnotations" || mn == "getAnnotations")
+      return out = JVal::ofRef(jvmAnnoArrayFromVec(fld->annotations)), true;
+    if (mn == "getAnnotation" || mn == "getDeclaredAnnotation")
+      return out = JVal::ofRef(jvmFindAnnoInVec(fld->annotations, classObjTarget(ca[1].p()))), true;
+    if (mn == "isAnnotationPresent")
+      return out = JVal::ofInt(jvmFindAnnoInVec(fld->annotations, classObjTarget(ca[1].p())) ? 1 : 0), true;
     if (mn == "get")
       return out = JVal::ofRef(jvmReflectFieldGet(ca[0].p(), ca[1].p())), true;
     if (mn == "set")
@@ -7717,7 +14707,63 @@ static bool tryBuiltinCall(JvmRuntime& rt, const std::string& cn, const std::str
   } else if (cn == "java/io/PrintStream") {
     if ((mn == "printf" || mn == "format") && pRaw.size() == 3)
       return out = JVal::ofRef(jvmPrintf(ca[0].p(), ca[2].p(), ca[3].p())), true;
+  } else if (cn == "java/lang/Record") {
+    if (mn == "<init>")
+      return true;
   } else if (cn == "java/lang/String") {
+    if (mn == "<init>") {
+      if (pRaw.empty()) {
+        jvmStrBoxSet(ca[0].p(), jvmNewString("", 0));
+        return true;
+      }
+      if (pRaw[0] == '[') {
+        JHeader* arr = (JHeader*)ca[1].p();
+        if (!arr)
+          jvmThrowNew("java/lang/NullPointerException", "");
+        int32_t off = (pRaw.size() >= 3 && pRaw[1] == 'I') ? ca[2].i() : 0;
+        int32_t len = (pRaw.size() >= 3 && pRaw[1] == 'I') ? ca[3].i() : arr->len;
+        if (off < 0 || len < 0 || off + len > arr->len)
+          jvmThrowNew("java/lang/StringIndexOutOfBoundsException", "String ctor");
+        if (heapKind(arr) == 5) {
+          const uint16_t* src = (const uint16_t*)(arr + 1) + off;
+          std::string tmp((size_t)len, '\0');
+          for (int32_t i = 0; i < len; i++)
+            tmp[(size_t)i] = (char)src[i];
+          jvmStrBoxSet(ca[0].p(), jvmNewString(tmp.data(), tmp.size()));
+        } else {
+          jvmStrBoxSet(ca[0].p(), jvmNewString((const char*)(arr + 1) + off, (size_t)len));
+        }
+        return true;
+      }
+      std::string s = objectToStdString(ca[1].p());
+      jvmStrBoxSet(ca[0].p(), jvmNewString(s.data(), s.size()));
+      return true;
+    }
+    if (mn == "getBytes")
+      return out = JVal::ofRef(jvmStrGetBytes(ca[0].p())), true;
+    if (mn == "join") {
+      std::string d = objectToStdString(ca[0].p());
+      std::string res;
+      JHeader* elems = (JHeader*)ca[1].p();
+      if (elems && heapKind(elems) == HK_REF_ARRAY) {
+        JHeader** el = (JHeader**)(elems + 1);
+        for (int32_t i = 0; i < elems->len; i++) {
+          if (i)
+            res += d;
+          res += objectToStdString(el[i]);
+        }
+      } else if (elems) {
+        void* itr = jvmListIterator(elems);
+        bool first = true;
+        while (jvmItrHasNext(itr)) {
+          if (!first)
+            res += d;
+          first = false;
+          res += objectToStdString(jvmItrNext(itr));
+        }
+      }
+      return out = JVal::ofRef(jvmNewString(res.data(), res.size())), true;
+    }
     if (mn == "matches") {
       void* p = jvmPatternCompile(ca[1].p(), 0);
       void* m = jvmPatternMatcher(p, ca[0].p());
@@ -8154,6 +15200,8 @@ static bool tryBuiltinCall(JvmRuntime& rt, const std::string& cn, const std::str
     }
     if (mn == "mkdir")
       return out = JVal::ofInt(mkdir(p.c_str(), 0755) == 0 ? 1 : 0), true;
+    if (mn == "toPath")
+      return out = JVal::ofRef(makePathObj(p)), true;
   } else if (cn == "java/io/FileInputStream") {
     if (mn == "<init>") {
       std::string p = ((JHeader*)ca[1].p())->cls == rt.clsFile ? fileObjPath(ca[1].p()) : jstrToStd(ca[1].p());
@@ -8495,6 +15543,10 @@ static bool tryBuiltinCall(JvmRuntime& rt, const std::string& cn, const std::str
     }
     if (mn == "getStackTrace")
       return out = JVal::ofRef(jvmThrowableGetStackTrace(ca[0].p())), true;
+    if (mn == "addSuppressed")
+      return jvmThrowableAddSuppressed(ca[0].p(), ca[1].p()), true;
+    if (mn == "getSuppressed")
+      return out = JVal::ofRef(jvmThrowableGetSuppressed(ca[0].p())), true;
     if (mn == "printStackTrace") {
       jvmThrowablePrintStackTrace(ca[0].p(), pRaw.empty() ? stderr : psStream(ca[1].p()));
       return true;
@@ -8961,6 +16013,8 @@ static JVal interpret(JvmRuntime& rt, JClass& cls, JMethod& m, const std::vector
           }
         }
         JClass* dynCls = rh->cls;
+        if (!handled && dynCls == rt.clsAnnoProxy)
+          handled = jvmInvokeAnnoProxy(rh, mn.c_str(), md.c_str(), res);
         if (!handled && dynCls && dynCls->isArray && mn == "clone") {
           res = JVal::ofRef(jvmArrayClone(rh));
           handled = true;
@@ -8972,8 +16026,7 @@ static JVal interpret(JvmRuntime& rt, JClass& cls, JMethod& m, const std::vector
           }
         }
         if (!handled)
-          for (JClass* cur = dynCls; cur && !handled; cur = cur->superCls)
-            handled = tryBuiltinCall(rt, cur->name, mn, md, ca, pRaw, res);
+          handled = tryBuiltinCallHierarchy(rt, dynCls, mn, md, ca, pRaw, res);
         if (!handled)
           handled = tryBuiltinCall(rt, cn, mn, md, ca, pRaw, res);
       } else {
@@ -8983,6 +16036,8 @@ static JVal interpret(JvmRuntime& rt, JClass& cls, JMethod& m, const std::vector
         if (!handled) {
           JClass* tc = rt.resolveClass(cn);
           JMethod* tm = rt.findMethod(tc, mn, md);
+          if ((!tm || tm->isAbstract) && op == 0xb7 && tc)
+            tm = rt.findIfaceDefaultMethod(tc, mn, md);
           if (!tc || !tm) {
             fprintf(stderr, "jvm: unresolved %s.%s%s\n", cn.c_str(), mn.c_str(), md.c_str());
             exit(1);
@@ -9053,6 +16108,25 @@ static JVal interpret(JvmRuntime& rt, JClass& cls, JMethod& m, const std::vector
         for (size_t k = 0; k < ca.size(); k++)
           caps[k] = ca[k].u;
         push(JVal::ofRef(jvmNewLambda(linfo, caps.data(), (int32_t)caps.size())));
+      } else if (bCls == "java/lang/runtime/ObjectMethods" && bNm == "bootstrap") {
+        JRecordBsmInfo* rinfo = rt.getOrCreateRecordBsmInfo(cls, cpIdx);
+        if (!rinfo) {
+          fprintf(stderr, "jvm: invalid ObjectMethods.bootstrap site\n");
+          exit(1);
+        }
+        if (rinfo->opName == "equals")
+          push(JVal::ofInt(jvmRecordEquals(rinfo, ca[0].p(), ca[1].p())));
+        else if (rinfo->opName == "hashCode")
+          push(JVal::ofInt(jvmRecordHashCode(rinfo, ca[0].p())));
+        else
+          push(JVal::ofRef(jvmRecordToString(rinfo, ca[0].p())));
+      } else if (bCls == "java/lang/runtime/SwitchBootstraps" && (bNm == "typeSwitch" || bNm == "enumSwitch")) {
+        JSwitchBsmInfo* sinfo = rt.getOrCreateSwitchBsmInfo(cls, cpIdx, bNm == "enumSwitch");
+        if (!sinfo) {
+          fprintf(stderr, "jvm: invalid SwitchBootstraps site\n");
+          exit(1);
+        }
+        push(JVal::ofInt(jvmSwitchDispatch(sinfo, ca[0].p(), ca[1].i())));
       } else {
         fprintf(stderr, "jvm: unsupported invokedynamic bootstrap %s.%s\n", bCls.c_str(), bNm.c_str());
         exit(1);
@@ -9068,6 +16142,8 @@ static JVal interpret(JvmRuntime& rt, JClass& cls, JMethod& m, const std::vector
       jvmEnsureClinit(rt, tc);
       if (tc == rt.clsStringBuilder || tc->name == "java/lang/StringBuffer")
         push(JVal::ofRef(jvmSbNew()));
+      else if (tc == rt.clsString)
+        push(JVal::ofRef(jvmNewStringBox()));
       else
         push(JVal::ofRef(jvmNewObj(tc)));
       pc += 3;
@@ -9224,6 +16300,13 @@ struct JvmJit {
         {"jvm_sync_exit", (void*)&jvmSyncExit, "VL"},
         {"jvm_arr_clone", (void*)&jvmArrayClone, "LL"},
         {"jvm_new_lambda", (void*)&jvmNewLambda, "LLLI"},
+        {"jvm_record_equals", (void*)&jvmRecordEquals, "ILLL"},
+        {"jvm_record_hashcode", (void*)&jvmRecordHashCode, "ILL"},
+        {"jvm_record_tostring", (void*)&jvmRecordToString, "LLL"},
+        {"jvm_switch_dispatch", (void*)&jvmSwitchDispatch, "ILLI"},
+        {"jvm_new_strbox", (void*)&jvmNewStringBox, "L"},
+        {"jvm_throwable_addsup", (void*)&jvmThrowableAddSuppressed, "VLL"},
+        {"jvm_throwable_getsup", (void*)&jvmThrowableGetSuppressed, "LL"},
         {"jvm_sb_new", (void*)&jvmSbNew, "L"},
         {"jvm_sb_appbytes", (void*)&jvmSbAppendBytes, "LLLI"},
         {"jvm_frem", (void*)&jvmFrem, "FFF"},
@@ -12270,6 +19353,10 @@ struct JvmJit {
                 ld->size = 8;
                 return stk.push_back({ld, JT_REF}), true;
               }
+              if (mn == "addSuppressed")
+                return emitHostCall(cur, "jvm_throwable_addsup", IT_VOID, {ca[0], ca[1]}), true;
+              if (mn == "getSuppressed")
+                return pushRes(emitHostCall(cur, "jvm_throwable_getsup", IT_W, {ca[0]})), true;
               if (mn == "toString")
                 return pushRes(emitHostCall(cur, "jvm_obj_tostring", IT_W, {ca[0]})), true;
               if (mn == "getClass")
@@ -12298,6 +19385,8 @@ struct JvmJit {
               else
                 emitNullCheck(ca[0]);
               JMethod* tm = rt.findMethod(tc, mn, md);
+              if ((!tm || tm->isAbstract) && op == 0xb7)
+                tm = rt.findIfaceDefaultMethod(tc, mn, md);
               if (!tm && tc->isBuiltin) {
                 Inst* buf = packArgsToSlot(cur, ca);
                 Inst* raw = emitRawHostCall(cur, blkCatch ? "jvm_try_builtin_call" : "jvm_builtin_call", IT_W,
@@ -12462,6 +19551,29 @@ struct JvmJit {
             pc = nxt;
             continue;
           }
+          if (bCls == "java/lang/runtime/ObjectMethods" && bNm == "bootstrap") {
+            JRecordBsmInfo* rinfo = rt.getOrCreateRecordBsmInfo(cls, cpIdx);
+            if (!rinfo)
+              return false;
+            Inst* ip = f->emitConstEnd(cur, (intptr_t)rinfo, IT_W);
+            if (rinfo->opName == "equals")
+              stk.push_back({ext(cur, Op::SExt, emitHostCall(cur, "jvm_record_equals", IT_W, {ip, ca[0], ca[1]}), 32), JT_INT});
+            else if (rinfo->opName == "hashCode")
+              stk.push_back({ext(cur, Op::SExt, emitHostCall(cur, "jvm_record_hashcode", IT_W, {ip, ca[0]}), 32), JT_INT});
+            else
+              stk.push_back({emitHostCall(cur, "jvm_record_tostring", IT_W, {ip, ca[0]}), JT_REF});
+            pc = nxt;
+            continue;
+          }
+          if (bCls == "java/lang/runtime/SwitchBootstraps" && (bNm == "typeSwitch" || bNm == "enumSwitch")) {
+            JSwitchBsmInfo* sinfo = rt.getOrCreateSwitchBsmInfo(cls, cpIdx, bNm == "enumSwitch");
+            if (!sinfo)
+              return false;
+            Inst* ip = f->emitConstEnd(cur, (intptr_t)sinfo, IT_W);
+            stk.push_back({ext(cur, Op::SExt, emitHostCall(cur, "jvm_switch_dispatch", IT_W, {ip, ca[0], ca[1]}), 32), JT_INT});
+            pc = nxt;
+            continue;
+          }
           if (bCls != "java/lang/invoke/StringConcatFactory")
             return false;
 
@@ -12490,6 +19602,8 @@ struct JvmJit {
           emitClinitCheck(tc);
           if (tc == rt.clsStringBuilder || tc->name == "java/lang/StringBuffer") {
             stk.push_back({emitHostCall(cur, "jvm_sb_new", IT_W, {}), JT_REF});
+          } else if (tc == rt.clsString) {
+            stk.push_back({emitHostCall(cur, "jvm_new_strbox", IT_W, {}), JT_REF});
           } else if (tc->instSize <= kMaxSmallBytes) {
             Inst* objR = emitInlineBumpAlloc(
                 cur, tc->instSize,
@@ -13412,6 +20526,61 @@ static void initRuntimeStreams(JvmRuntime& rt) {
   setStatRef(rt.clsBigInteger, "ZERO", jvmBigIntValueOf(0));
   setStatRef(rt.clsBigInteger, "ONE", jvmBigIntValueOf(1));
   setStatRef(rt.clsBigInteger, "TEN", jvmBigIntValueOf(10));
+  setStatRef(rt.clsBigDecimal, "ZERO", bdMake(VmBigInt::fromI64(0), 0));
+  setStatRef(rt.clsBigDecimal, "ONE", bdMake(VmBigInt::fromI64(1), 0));
+  setStatRef(rt.clsBigDecimal, "TEN", bdMake(VmBigInt::fromI64(10), 0));
+  auto mkEnumStat = [&](JClass* ec, const char* nm, int32_t ord) {
+    JHeader* e = jvmNewObjRaw(ec);
+    jvmEnumInit(e, jvmNewString(nm, strlen(nm)), ord);
+    setStatRef(ec, nm, e);
+  };
+  {
+    const char* rms[] = {"UP", "DOWN", "CEILING", "FLOOR", "HALF_UP", "HALF_DOWN", "HALF_EVEN", "UNNECESSARY"};
+    for (int32_t i = 0; i < (int32_t)countof(rms); i++)
+      mkEnumStat(rt.clsRoundingMode, rms[i], i);
+  }
+  {
+    const char* tus[] = {"NANOSECONDS", "MICROSECONDS", "MILLISECONDS", "SECONDS", "MINUTES", "HOURS", "DAYS"};
+    for (int32_t i = 0; i < (int32_t)countof(tus); i++)
+      mkEnumStat(rt.clsTimeUnit, tus[i], i);
+  }
+  {
+    const char* dws[] = {"MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"};
+    for (int32_t i = 0; i < (int32_t)countof(dws); i++)
+      mkEnumStat(rt.clsDayOfWeek, dws[i], i);
+  }
+  auto mkCharset = [&](const char* nm) {
+    JHeader* cs = jvmNewObjRaw(rt.clsCharset);
+    JHeader* s = jvmNewString(nm, strlen(nm));
+    memcpy(cs + 1, &s, sizeof(s));
+    return cs;
+  };
+  setStatRef(rt.clsStandardCharsets, "UTF_8", mkCharset("UTF-8"));
+  setStatRef(rt.clsStandardCharsets, "US_ASCII", mkCharset("US-ASCII"));
+  setStatRef(rt.clsStandardCharsets, "ISO_8859_1", mkCharset("ISO-8859-1"));
+  {
+    JHeader* be = jvmNewObjRaw(rt.clsByteOrder);
+    JHeader* sbe = jvmNewString("BIG_ENDIAN", 10);
+    memcpy(be + 1, &sbe, 8);
+    *((uint8_t*)(be + 1) + 8) = 1;
+    setStatRef(rt.clsByteOrder, "BIG_ENDIAN", be);
+    JHeader* le = jvmNewObjRaw(rt.clsByteOrder);
+    JHeader* sle = jvmNewString("LITTLE_ENDIAN", 13);
+    memcpy(le + 1, &sle, 8);
+    *((uint8_t*)(le + 1) + 8) = 0;
+    setStatRef(rt.clsByteOrder, "LITTLE_ENDIAN", le);
+  }
+  setStatRef(rt.clsInstant, "EPOCH", makeInstant(0, 0));
+  setStatRef(rt.clsDuration, "ZERO", makeDuration(0, 0));
+  setStatRef(rt.clsPeriod, "ZERO", makePeriod(0, 0, 0));
+  auto mkDtf = [&](int32_t kind) {
+    JHeader* d = jvmNewObjRaw(rt.clsDateTimeFormatter);
+    ((JDtfFields*)(d + 1))->kind = kind;
+    return d;
+  };
+  setStatRef(rt.clsDateTimeFormatter, "ISO_LOCAL_DATE", mkDtf(1));
+  setStatRef(rt.clsDateTimeFormatter, "ISO_LOCAL_TIME", mkDtf(2));
+  setStatRef(rt.clsDateTimeFormatter, "ISO_LOCAL_DATE_TIME", mkDtf(3));
 }
 
 static int runClassTarget(const std::string& target, const std::vector<std::string>& classPaths,

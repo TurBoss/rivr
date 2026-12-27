@@ -58,11 +58,21 @@ struct ClassWriter {
   struct RawEx {
     uint16_t startPc, endPc, handlerPc, catchType;
   };
+  struct RawAnnoPair {
+    uint16_t nameIdx;
+    uint8_t tag;
+    uint16_t valIdx;
+  };
+  struct RawAnno {
+    uint16_t typeIdx;
+    std::vector<RawAnnoPair> pairs;
+  };
   struct RawM {
     uint16_t fl, n, d, ms, ml;
     std::vector<uint8_t> code;
     std::vector<RawEx> ex;
     std::vector<JLineNum> lines;
+    std::vector<RawAnno> annos;
   };
   struct RawBm {
     uint16_t mh;
@@ -70,11 +80,12 @@ struct ClassWriter {
   };
   std::vector<RawCp> cp;
   uint16_t accessFlags = 0x0021;
-  uint16_t thisCls, superCls, codeName, constValName = 0, bsmName = 0, srcFileAttr = 0, srcFileIdx = 0, lntAttr = 0;
+  uint16_t thisCls, superCls, codeName, constValName = 0, bsmName = 0, srcFileAttr = 0, srcFileIdx = 0, lntAttr = 0, rvaAttr = 0;
   std::vector<uint16_t> ifaces;
   std::vector<RawF> fields;
   std::vector<RawM> methods;
   std::vector<RawBm> bsms;
+  std::vector<RawAnno> clsAnnos;
 
   ClassWriter(std::string_view nm, std::string_view sup = "java/lang/Object", uint16_t fl = 0x0021)
       : accessFlags(fl) {
@@ -149,11 +160,21 @@ struct ClassWriter {
     srcFileAttr = addUtf8("SourceFile");
     srcFileIdx = addUtf8(sf);
   }
+  void addClassAnno(std::string_view typeDesc, std::vector<RawAnnoPair> pairs = {}) {
+    if (!rvaAttr)
+      rvaAttr = addUtf8("RuntimeVisibleAnnotations");
+    clsAnnos.push_back({addUtf8(typeDesc), std::move(pairs)});
+  }
+  void addMethodAnno(size_t mIdx, std::string_view typeDesc, std::vector<RawAnnoPair> pairs = {}) {
+    if (!rvaAttr)
+      rvaAttr = addUtf8("RuntimeVisibleAnnotations");
+    methods[mIdx].annos.push_back({addUtf8(typeDesc), std::move(pairs)});
+  }
   __attribute__((noinline)) void addMethod(uint16_t fl, std::string_view n, std::string_view d, uint16_t ms, uint16_t ml,
                                            std::vector<uint8_t> c, std::vector<RawEx> ex = {}, std::vector<JLineNum> lines = {}) {
     if (!lines.empty() && !lntAttr)
       lntAttr = addUtf8("LineNumberTable");
-    methods.push_back({fl, addUtf8(n), addUtf8(d), ms, ml, std::move(c), std::move(ex), std::move(lines)});
+    methods.push_back({fl, addUtf8(n), addUtf8(d), ms, ml, std::move(c), std::move(ex), std::move(lines), {}});
   }
   std::vector<uint8_t> finish() const {
     ByteBuf o;
@@ -202,50 +223,70 @@ struct ClassWriter {
       } else
         o.u2(0);
     }
+    auto emitRva = [&](const std::vector<RawAnno>& anns) {
+      o.u2(rvaAttr);
+      uint32_t alen = 2;
+      for (const RawAnno& a : anns)
+        alen += 4 + (uint32_t)a.pairs.size() * 5;
+      o.u4(alen);
+      o.u2((uint16_t)anns.size());
+      for (const RawAnno& a : anns) {
+        o.u2(a.typeIdx);
+        o.u2((uint16_t)a.pairs.size());
+        for (const RawAnnoPair& p : a.pairs) {
+          o.u2(p.nameIdx);
+          o.u1(p.tag);
+          o.u2(p.valIdx);
+        }
+      }
+    };
     o.u2((uint16_t)methods.size());
     for (const RawM& m : methods) {
       o.u2(m.fl);
       o.u2(m.n);
       o.u2(m.d);
-      if (m.code.empty()) {
-        o.u2(0);
-        continue;
-      }
-      o.u2(1);
-      o.u2(codeName);
-      uint32_t subLen = m.lines.empty() ? 0 : (uint32_t)(8 + m.lines.size() * 4);
-      o.u4((uint32_t)(12 + m.code.size() + m.ex.size() * 8 + subLen));
-      o.u2(m.ms);
-      o.u2(m.ml);
-      o.u4((uint32_t)m.code.size());
-      for (uint8_t x : m.code)
-        o.u1(x);
-      o.u2((uint16_t)m.ex.size());
-      for (const RawEx& eh : m.ex) {
-        o.u2(eh.startPc);
-        o.u2(eh.endPc);
-        o.u2(eh.handlerPc);
-        o.u2(eh.catchType);
-      }
-      if (!m.lines.empty()) {
-        o.u2(1);
-        o.u2(lntAttr);
-        o.u4((uint32_t)(2 + m.lines.size() * 4));
-        o.u2((uint16_t)m.lines.size());
-        for (const JLineNum& ln : m.lines) {
-          o.u2(ln.startPc);
-          o.u2(ln.line);
+      uint16_t nmAttr = (uint16_t)((!m.code.empty() ? 1 : 0) + (!m.annos.empty() ? 1 : 0));
+      o.u2(nmAttr);
+      if (!m.code.empty()) {
+        o.u2(codeName);
+        uint32_t subLen = m.lines.empty() ? 0 : (uint32_t)(8 + m.lines.size() * 4);
+        o.u4((uint32_t)(12 + m.code.size() + m.ex.size() * 8 + subLen));
+        o.u2(m.ms);
+        o.u2(m.ml);
+        o.u4((uint32_t)m.code.size());
+        for (uint8_t x : m.code)
+          o.u1(x);
+        o.u2((uint16_t)m.ex.size());
+        for (const RawEx& eh : m.ex) {
+          o.u2(eh.startPc);
+          o.u2(eh.endPc);
+          o.u2(eh.handlerPc);
+          o.u2(eh.catchType);
         }
-      } else
-        o.u2(0);
+        if (!m.lines.empty()) {
+          o.u2(1);
+          o.u2(lntAttr);
+          o.u4((uint32_t)(2 + m.lines.size() * 4));
+          o.u2((uint16_t)m.lines.size());
+          for (const JLineNum& ln : m.lines) {
+            o.u2(ln.startPc);
+            o.u2(ln.line);
+          }
+        } else
+          o.u2(0);
+      }
+      if (!m.annos.empty())
+        emitRva(m.annos);
     }
-    uint16_t nClsAttr = (uint16_t)((!bsms.empty() ? 1 : 0) + (srcFileAttr ? 1 : 0));
+    uint16_t nClsAttr = (uint16_t)((!bsms.empty() ? 1 : 0) + (srcFileAttr ? 1 : 0) + (!clsAnnos.empty() ? 1 : 0));
     o.u2(nClsAttr);
     if (srcFileAttr) {
       o.u2(srcFileAttr);
       o.u4(2);
       o.u2(srcFileIdx);
     }
+    if (!clsAnnos.empty())
+      emitRva(clsAnnos);
     if (!bsms.empty()) {
       o.u2(bsmName);
       uint32_t blen = 2;
@@ -2193,6 +2234,1659 @@ static int runCoreFeatureTests(bool verifyIr, bool dumpIr = false) {
   return 0;
 }
 
+static int runModernJavaFeatureTests(bool verifyIr, bool dumpIr) {
+  auto runInterpAndJit = [&](JvmRuntime& rt, JClass* cls, const char* mn, const char* md, int32_t expected) -> bool {
+    JMethod* m = rt.findMethod(cls, mn, md);
+    if (!m || !m->jitFn)
+      return fprintf(stderr, "FAIL %s.%s not JIT-compiled\n", cls->name.c_str(), mn), false;
+    bool saved = rt.jitEnabled;
+    rt.jitEnabled = false;
+    int32_t iv = interpret(rt, *cls, *m, {}).i();
+    rt.jitEnabled = saved;
+    int32_t jv = (int32_t)((intptr_t (*)())m->jitFn)();
+    if (iv != expected || jv != expected)
+      return fprintf(stderr, "FAIL %s.%s: interp=%d jit=%d expected=%d\n", cls->name.c_str(), mn, iv, jv, expected), false;
+    return true;
+  };
+
+  // M1. Streams, Primitive Streams, Collectors & Java 8/9 Collection Ops (interp + JIT)
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    ClassWriter cw("StreamTest");
+    uint16_t mLmf = cw.addMember(CP_Methodref, "java/lang/invoke/LambdaMetafactory", "metafactory",
+                                 "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+                                 "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)"
+                                 "Ljava/lang/invoke/CallSite;");
+    uint16_t mhLmf = cw.addMethodHandle(6, mLmf);
+    auto mkLam = [&](const char* iface, const char* sam, const char* samD, const char* implNm, const char* implD) {
+      uint16_t mhImpl = cw.addMethodHandle(6, cw.addMember(CP_Methodref, "StreamTest", implNm, implD));
+      uint16_t bsm = cw.addBootstrapMethod(mhLmf, {cw.addMethodType(samD), mhImpl, cw.addMethodType(implD)});
+      return cw.addInvokeDynamic(bsm, sam, std::string("()L") + iface + ";");
+    };
+    uint16_t idEven = mkLam("java/util/function/Predicate", "test", "(Ljava/lang/Object;)Z", "isEven", "(Ljava/lang/Integer;)Z");
+    uint16_t idMul3 = mkLam("java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", "mul3", "(Ljava/lang/Integer;)Ljava/lang/Integer;");
+    uint16_t idMod2 = mkLam("java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", "mod2", "(Ljava/lang/Integer;)Ljava/lang/Integer;");
+    uint16_t idInc = mkLam("java/util/function/UnaryOperator", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", "inc", "(Ljava/lang/Integer;)Ljava/lang/Integer;");
+    uint16_t idSum2 = mkLam("java/util/function/BinaryOperator", "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "sum2", "(Ljava/lang/Integer;Ljava/lang/Integer;)Ljava/lang/Integer;");
+    uint16_t idToI = mkLam("java/util/function/ToIntFunction", "applyAsInt", "(Ljava/lang/Object;)I", "unboxI", "(Ljava/lang/Integer;)I");
+    uint16_t idSqI = mkLam("java/util/function/IntUnaryOperator", "applyAsInt", "(I)I", "sqInt", "(I)I");
+    uint16_t idGt2 = mkLam("java/util/function/IntPredicate", "test", "(I)Z", "gt2", "(I)Z");
+    uint16_t idFlat = mkLam("java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", "dupStream", "(Ljava/lang/Integer;)Ljava/util/stream/Stream;");
+    uint16_t idSup7 = mkLam("java/util/function/Supplier", "get", "()Ljava/lang/Object;", "sup7", "()Ljava/lang/Integer;");
+    uint16_t idBoxI = cw.addMember(CP_Methodref, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+    uint16_t idUnboxI = cw.addMember(CP_Methodref, "java/lang/Integer", "intValue", "()I");
+    uint16_t idUnboxL = cw.addMember(CP_Methodref, "java/lang/Long", "longValue", "()J");
+    uint16_t mListOf4 = cw.addMember(CP_InterfaceMethodref, "java/util/List", "of",
+                                     "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;");
+    uint16_t mSetOf3 = cw.addMember(CP_InterfaceMethodref, "java/util/Set", "of",
+                                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;");
+    uint16_t mMapOf2 = cw.addMember(CP_InterfaceMethodref, "java/util/Map", "of",
+                                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;");
+    uint16_t mMapEntry = cw.addMember(CP_InterfaceMethodref, "java/util/Map", "entry", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map$Entry;");
+    uint16_t mMapOfEnt = cw.addMember(CP_InterfaceMethodref, "java/util/Map", "ofEntries", "([Ljava/util/Map$Entry;)Ljava/util/Map;");
+    uint16_t mCollStream = cw.addMember(CP_InterfaceMethodref, "java/util/List", "stream", "()Ljava/util/stream/Stream;");
+    uint16_t mStFilter = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "filter", "(Ljava/util/function/Predicate;)Ljava/util/stream/Stream;");
+    uint16_t mStMap = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "map", "(Ljava/util/function/Function;)Ljava/util/stream/Stream;");
+    uint16_t mStFlat = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "flatMap", "(Ljava/util/function/Function;)Ljava/util/stream/Stream;");
+    uint16_t mStDist = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "distinct", "()Ljava/util/stream/Stream;");
+    uint16_t mStSort = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "sorted", "()Ljava/util/stream/Stream;");
+    uint16_t mStSkip = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "skip", "(J)Ljava/util/stream/Stream;");
+    uint16_t mStLim = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "limit", "(J)Ljava/util/stream/Stream;");
+    uint16_t mStCollect = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "collect", "(Ljava/util/stream/Collector;)Ljava/lang/Object;");
+    uint16_t mStReduce = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "reduce", "(Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;");
+    uint16_t mStCount = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "count", "()J");
+    uint16_t mStAny = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "anyMatch", "(Ljava/util/function/Predicate;)Z");
+    uint16_t mStAll = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "allMatch", "(Ljava/util/function/Predicate;)Z");
+    uint16_t mStNone = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "noneMatch", "(Ljava/util/function/Predicate;)Z");
+    uint16_t mStIter = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "iterate", "(Ljava/lang/Object;Ljava/util/function/UnaryOperator;)Ljava/util/stream/Stream;");
+    uint16_t mStGen = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "generate", "(Ljava/util/function/Supplier;)Ljava/util/stream/Stream;");
+    uint16_t mStOf1 = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "of", "(Ljava/lang/Object;)Ljava/util/stream/Stream;");
+    uint16_t mStConcat = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "concat", "(Ljava/util/stream/Stream;Ljava/util/stream/Stream;)Ljava/util/stream/Stream;");
+    uint16_t mStToList = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "toList", "()Ljava/util/List;");
+    uint16_t mColJoin3 = cw.addMember(CP_Methodref, "java/util/stream/Collectors", "joining", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/util/stream/Collector;");
+    uint16_t mColGroup2 = cw.addMember(CP_Methodref, "java/util/stream/Collectors", "groupingBy", "(Ljava/util/function/Function;Ljava/util/stream/Collector;)Ljava/util/stream/Collector;");
+    uint16_t mColPart = cw.addMember(CP_Methodref, "java/util/stream/Collectors", "partitioningBy", "(Ljava/util/function/Predicate;)Ljava/util/stream/Collector;");
+    uint16_t mColCnt = cw.addMember(CP_Methodref, "java/util/stream/Collectors", "counting", "()Ljava/util/stream/Collector;");
+    uint16_t mColSumI = cw.addMember(CP_Methodref, "java/util/stream/Collectors", "summingInt", "(Ljava/util/function/ToIntFunction;)Ljava/util/stream/Collector;");
+    uint16_t mIsRangeC = cw.addMember(CP_InterfaceMethodref, "java/util/stream/IntStream", "rangeClosed", "(II)Ljava/util/stream/IntStream;");
+    uint16_t mIsFilter = cw.addMember(CP_InterfaceMethodref, "java/util/stream/IntStream", "filter", "(Ljava/util/function/IntPredicate;)Ljava/util/stream/IntStream;");
+    uint16_t mIsMap = cw.addMember(CP_InterfaceMethodref, "java/util/stream/IntStream", "map", "(Ljava/util/function/IntUnaryOperator;)Ljava/util/stream/IntStream;");
+    uint16_t mIsStats = cw.addMember(CP_InterfaceMethodref, "java/util/stream/IntStream", "summaryStatistics", "()Ljava/util/IntSummaryStatistics;");
+    uint16_t mStatsSum = cw.addMember(CP_Methodref, "java/util/IntSummaryStatistics", "getSum", "()J");
+    uint16_t mStatsMax = cw.addMember(CP_Methodref, "java/util/IntSummaryStatistics", "getMax", "()I");
+    uint16_t mArrStreamD = cw.addMember(CP_Methodref, "java/util/Arrays", "stream", "([D)Ljava/util/stream/DoubleStream;");
+    uint16_t mDsAvg = cw.addMember(CP_InterfaceMethodref, "java/util/stream/DoubleStream", "average", "()Ljava/util/OptionalDouble;");
+    uint16_t mOdGet = cw.addMember(CP_Methodref, "java/util/OptionalDouble", "getAsDouble", "()D");
+    uint16_t mHmC = cw.addClass("java/util/HashMap");
+    uint16_t mHmInit = cw.addMember(CP_Methodref, "java/util/HashMap", "<init>", "()V");
+    uint16_t mMapCia = cw.addMember(CP_InterfaceMethodref, "java/util/Map", "computeIfAbsent", "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;");
+    uint16_t mMapMerge = cw.addMember(CP_InterfaceMethodref, "java/util/Map", "merge", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;");
+    uint16_t mMapGet = cw.addMember(CP_InterfaceMethodref, "java/util/Map", "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mMapSize = cw.addMember(CP_InterfaceMethodref, "java/util/Map", "size", "()I");
+    uint16_t mListSize = cw.addMember(CP_InterfaceMethodref, "java/util/List", "size", "()I");
+    uint16_t mSetSize = cw.addMember(CP_InterfaceMethodref, "java/util/Set", "size", "()I");
+    uint16_t mAlC = cw.addClass("java/util/ArrayList");
+    uint16_t mAlInit = cw.addMember(CP_Methodref, "java/util/ArrayList", "<init>", "()V");
+    uint16_t mAlAdd = cw.addMember(CP_Methodref, "java/util/ArrayList", "add", "(Ljava/lang/Object;)Z");
+    uint16_t mAlRemIf = cw.addMember(CP_InterfaceMethodref, "java/util/Collection", "removeIf", "(Ljava/util/function/Predicate;)Z");
+    uint16_t mAlRepAll = cw.addMember(CP_InterfaceMethodref, "java/util/List", "replaceAll", "(Ljava/util/function/UnaryOperator;)V");
+    uint16_t mAlGet = cw.addMember(CP_Methodref, "java/util/ArrayList", "get", "(I)Ljava/lang/Object;");
+    uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t cEntry = cw.addClass("java/util/Map$Entry");
+    uint16_t sCom = cw.addString(","), sLb = cw.addString("["), sRb = cw.addString("]");
+    uint16_t sExpectJoin = cw.addString("[6,12]");
+    uint16_t sK1 = cw.addString("a"), sK2 = cw.addString("b");
+
+    // Static lambda target helpers
+    {
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb6, idUnboxI);
+      c.put({0x05, 0x70, 0x9a, 0x00, 0x05, 0x04, 0xac, 0x03, 0xac});
+      cw.addMethod(0x0009, "isEven", "(Ljava/lang/Integer;)Z", 2, 1, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb6, idUnboxI);
+      c.put({0x06, 0x68});
+      c.op2(0xb8, idBoxI);
+      c.put({0xb0});
+      cw.addMethod(0x0009, "mul3", "(Ljava/lang/Integer;)Ljava/lang/Integer;", 2, 1, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb6, idUnboxI);
+      c.put({0x05, 0x70});
+      c.op2(0xb8, idBoxI);
+      c.put({0xb0});
+      cw.addMethod(0x0009, "mod2", "(Ljava/lang/Integer;)Ljava/lang/Integer;", 2, 1, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb6, idUnboxI);
+      c.put({0x04, 0x60});
+      c.op2(0xb8, idBoxI);
+      c.put({0xb0});
+      cw.addMethod(0x0009, "inc", "(Ljava/lang/Integer;)Ljava/lang/Integer;", 2, 1, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb6, idUnboxI);
+      c.put({0x2b});
+      c.op2(0xb6, idUnboxI);
+      c.put({0x60});
+      c.op2(0xb8, idBoxI);
+      c.put({0xb0});
+      cw.addMethod(0x0009, "sum2", "(Ljava/lang/Integer;Ljava/lang/Integer;)Ljava/lang/Integer;", 3, 2, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb6, idUnboxI);
+      c.put({0xac});
+      cw.addMethod(0x0009, "unboxI", "(Ljava/lang/Integer;)I", 2, 1, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.put({0x1a, 0x1a, 0x68, 0xac});
+      cw.addMethod(0x0009, "sqInt", "(I)I", 2, 1, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.put({0x1a, 0x05, 0xa4, 0x00, 0x05, 0x04, 0xac, 0x03, 0xac});
+      cw.addMethod(0x0009, "gt2", "(I)Z", 2, 1, std::move(c.b));
+    }
+    {
+      // dupStream(x) -> Stream.concat(Stream.of(x), Stream.of(x))
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb8, mStOf1);
+      c.put({0x2a});
+      c.op2(0xb8, mStOf1);
+      c.op2(0xb8, mStConcat);
+      c.put({0xb0});
+      cw.addMethod(0x0009, "dupStream", "(Ljava/lang/Integer;)Ljava/util/stream/Stream;", 3, 1, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.put({0x10, 7});
+      c.op2(0xb8, idBoxI);
+      c.put({0xb0});
+      cw.addMethod(0x0009, "sup7", "()Ljava/lang/Integer;", 2, 0, std::move(c.b));
+    }
+    {
+      // static int run(): exercises streams, collectors, primitive streams, List.of/Set.of/Map.of/computeIfAbsent/merge/removeIf/replaceAll
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // acc = 0 (loc0)
+      // 1) List.of(4, 2, 3, 2) -> stream -> filter(even) -> distinct -> sorted -> map(*3) -> joining(",","[","]") == "[6,12]" (+10)
+      for (int v : {4, 2, 3, 2}) {
+        c.put({(uint8_t)(0x03 + v)});
+        c.op2(0xb8, idBoxI);
+      }
+      c.op2(0xb8, mListOf4);
+      c.put({0x4c});  // loc1 = list
+      c.put({0x2b});
+      c.op2(0xb9, mCollStream);
+      c.put({0x01, 0x00});
+      c.op2(0xba, idEven);
+      c.put({0x00, 0x00});
+      c.op2(0xb9, mStFilter);
+      c.put({0x02, 0x00});
+      c.op2(0xb9, mStDist);
+      c.put({0x01, 0x00});
+      c.op2(0xb9, mStSort);
+      c.put({0x01, 0x00});
+      c.op2(0xba, idMul3);
+      c.put({0x00, 0x00});
+      c.op2(0xb9, mStMap);
+      c.put({0x02, 0x00});
+      c.op2(0x13, sCom);
+      c.op2(0x13, sLb);
+      c.op2(0x13, sRb);
+      c.op2(0xb8, mColJoin3);
+      c.op2(0xb9, mStCollect);
+      c.put({0x02, 0x00});
+      c.op2(0x13, sExpectJoin);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});  // acc += 10
+
+      // 2) groupingBy(mod2, counting()): even count = 3 -> acc += 3
+      c.put({0x2b});
+      c.op2(0xb9, mCollStream);
+      c.put({0x01, 0x00});
+      c.op2(0xba, idMod2);
+      c.put({0x00, 0x00});
+      c.op2(0xb8, mColCnt);
+      c.op2(0xb8, mColGroup2);
+      c.op2(0xb9, mStCollect);
+      c.put({0x02, 0x00});
+      c.put({0x03});
+      c.op2(0xb8, idBoxI);
+      c.op2(0xb9, mMapGet);
+      c.put({0x02, 0x00});
+      c.op2(0xb6, idUnboxL);
+      c.put({0x88, 0x1a, 0x60, 0x3b});  // acc += 3 (total 13)
+
+      // 3) partitioningBy(even): map size == 2, summingInt on list = 4+2+3+2 = 11 -> acc += 13 (total 26)
+      c.put({0x2b});
+      c.op2(0xb9, mCollStream);
+      c.put({0x01, 0x00});
+      c.op2(0xba, idEven);
+      c.put({0x00, 0x00});
+      c.op2(0xb8, mColPart);
+      c.op2(0xb9, mStCollect);
+      c.put({0x02, 0x00});
+      c.op2(0xb9, mMapSize);
+      c.put({0x01, 0x00, 0x1a, 0x60, 0x3b});
+      c.put({0x2b});
+      c.op2(0xb9, mCollStream);
+      c.put({0x01, 0x00});
+      c.op2(0xba, idToI);
+      c.put({0x00, 0x00});
+      c.op2(0xb8, mColSumI);
+      c.op2(0xb9, mStCollect);
+      c.put({0x02, 0x00});
+      c.op2(0xb6, idUnboxI);
+      c.put({0x1a, 0x60, 0x3b});
+
+      // 4) Infinite Stream.iterate(1, inc).skip(2).limit(4).reduce(0, sum2) = 3+4+5+6 = 18 -> total 44
+      c.put({0x04});
+      c.op2(0xb8, idBoxI);
+      c.op2(0xba, idInc);
+      c.put({0x00, 0x00});
+      c.op2(0xb8, mStIter);
+      c.put({0x05, 0x85});
+      c.op2(0xb9, mStSkip);
+      c.put({0x03, 0x00});
+      c.put({0x07, 0x85});
+      c.op2(0xb9, mStLim);
+      c.put({0x03, 0x00});
+      c.put({0x03});
+      c.op2(0xb8, idBoxI);
+      c.op2(0xba, idSum2);
+      c.put({0x00, 0x00});
+      c.op2(0xb9, mStReduce);
+      c.put({0x03, 0x00});
+      c.op2(0xb6, idUnboxI);
+      c.put({0x1a, 0x60, 0x3b});
+
+      // 5) Infinite Stream.generate(sup7).limit(3).flatMap(dupStream).count() = 6 -> total 50
+      c.op2(0xba, idSup7);
+      c.put({0x00, 0x00});
+      c.op2(0xb8, mStGen);
+      c.put({0x06, 0x85});
+      c.op2(0xb9, mStLim);
+      c.put({0x03, 0x00});
+      c.op2(0xba, idFlat);
+      c.put({0x00, 0x00});
+      c.op2(0xb9, mStFlat);
+      c.put({0x02, 0x00});
+      c.op2(0xb9, mStCount);
+      c.put({0x01, 0x00, 0x88, 0x1a, 0x60, 0x3b});
+
+      // 6) IntStream.rangeClosed(1, 5).filter(x > 2).map(x*x).summaryStatistics() -> sum=9+16+25=50, max=25 -> acc += 75 (total 125)
+      c.put({0x04, 0x08});
+      c.op2(0xb8, mIsRangeC);
+      c.op2(0xba, idGt2);
+      c.put({0x00, 0x00});
+      c.op2(0xb9, mIsFilter);
+      c.put({0x02, 0x00});
+      c.op2(0xba, idSqI);
+      c.put({0x00, 0x00});
+      c.op2(0xb9, mIsMap);
+      c.put({0x02, 0x00});
+      c.op2(0xb9, mIsStats);
+      c.put({0x01, 0x00, 0x59});
+      c.op2(0xb6, mStatsSum);
+      c.put({0x88, 0x1a, 0x60, 0x3b});
+      c.op2(0xb6, mStatsMax);
+      c.put({0x1a, 0x60, 0x3b});
+
+      // 7) Arrays.stream(new double[]{2.0, 4.0, 6.0}).average().getAsDouble() == 4.0 -> acc += 4 (total 129)
+      c.put({0x06, 0xbc, 7, 0x59, 0x03, 0x05, 0x87, 0x52, 0x59, 0x04, 0x07, 0x87, 0x52, 0x59, 0x05, 0x10, 6, 0x87, 0x52});
+      c.op2(0xb8, mArrStreamD);
+      c.op2(0xb9, mDsAvg);
+      c.put({0x01, 0x00});
+      c.op2(0xb6, mOdGet);
+      c.put({0x8e, 0x1a, 0x60, 0x3b});
+
+      // 8) Set.of, Map.of, Map.ofEntries, computeIfAbsent, merge, removeIf, replaceAll, anyMatch/allMatch/noneMatch/toList
+      c.put({0x04});
+      c.op2(0xb8, idBoxI);
+      c.put({0x05});
+      c.op2(0xb8, idBoxI);
+      c.put({0x06});
+      c.op2(0xb8, idBoxI);
+      c.op2(0xb8, mSetOf3);
+      c.op2(0xb9, mSetSize);
+      c.put({0x01, 0x00, 0x1a, 0x60, 0x3b});  // +3 -> 132
+
+      c.op2(0x13, sK1);
+      c.put({0x04});
+      c.op2(0xb8, idBoxI);
+      c.op2(0x13, sK2);
+      c.put({0x05});
+      c.op2(0xb8, idBoxI);
+      c.op2(0xb8, mMapOf2);
+      c.op2(0xb9, mMapSize);
+      c.put({0x01, 0x00, 0x1a, 0x60, 0x3b});  // +2 -> 134
+
+      c.put({0x04});
+      c.op2(0xbd, cEntry);
+      c.put({0x59, 0x03});
+      c.op2(0x13, sK1);
+      c.put({0x10, 9});
+      c.op2(0xb8, idBoxI);
+      c.op2(0xb8, mMapEntry);
+      c.put({0x53});
+      c.op2(0xb8, mMapOfEnt);
+      c.op2(0x13, sK1);
+      c.op2(0xb9, mMapGet);
+      c.put({0x02, 0x00});
+      c.op2(0xb6, idUnboxI);
+      c.put({0x1a, 0x60, 0x3b});  // +9 -> 143
+
+      // HashMap computeIfAbsent + merge
+      c.op2(0xbb, mHmC);
+      c.put({0x59});
+      c.op2(0xb7, mHmInit);
+      c.put({0x59, 0x05});
+      c.op2(0xb8, idBoxI);
+      c.op2(0xba, idMul3);
+      c.put({0x00, 0x00});
+      c.op2(0xb9, mMapCia);
+      c.put({0x03, 0x00, 0x57});  // hm[2] = 6
+      c.put({0x05});
+      c.op2(0xb8, idBoxI);
+      c.put({0x07});
+      c.op2(0xb8, idBoxI);
+      c.op2(0xba, idSum2);
+      c.put({0x00, 0x00});
+      c.op2(0xb9, mMapMerge);
+      c.put({0x04, 0x00});
+      c.op2(0xb6, idUnboxI);
+      c.put({0x1a, 0x60, 0x3b});  // 6 + 4 = +10 -> 153
+
+      // ArrayList removeIf(isEven) + replaceAll(inc) on [1, 2, 3, 4] -> [1, 3] -> [2, 4] -> get(1) = 4 (+4 -> 157)
+      c.op2(0xbb, mAlC);
+      c.put({0x59});
+      c.op2(0xb7, mAlInit);
+      c.put({0x4d});  // loc2 = al
+      for (int v : {1, 2, 3, 4}) {
+        c.put({0x2c, (uint8_t)(0x03 + v)});
+        c.op2(0xb8, idBoxI);
+        c.op2(0xb6, mAlAdd);
+        c.put({0x57});
+      }
+      c.put({0x2c});
+      c.op2(0xba, idEven);
+      c.put({0x00, 0x00});
+      c.op2(0xb9, mAlRemIf);
+      c.put({0x02, 0x00, 0x57});
+      c.put({0x2c});
+      c.op2(0xba, idInc);
+      c.put({0x00, 0x00});
+      c.op2(0xb9, mAlRepAll);
+      c.put({0x02, 0x00});
+      c.put({0x2c, 0x04});
+      c.op2(0xb6, mAlGet);
+      c.op2(0xb6, idUnboxI);
+      c.put({0x1a, 0x60, 0x3b});  // +4 -> 157
+
+      // anyMatch/allMatch/noneMatch/toList on [2, 4] -> all even (1+1+0+2 = +4 -> 161)
+      c.put({0x2c});
+      c.op2(0xb9, mCollStream);
+      c.put({0x01, 0x00});
+      c.op2(0xba, idEven);
+      c.put({0x00, 0x00});
+      c.op2(0xb9, mStAny);
+      c.put({0x02, 0x00, 0x1a, 0x60, 0x3b});
+      c.put({0x2c});
+      c.op2(0xb9, mCollStream);
+      c.put({0x01, 0x00});
+      c.op2(0xba, idEven);
+      c.put({0x00, 0x00});
+      c.op2(0xb9, mStAll);
+      c.put({0x02, 0x00, 0x1a, 0x60, 0x3b});
+      c.put({0x2c});
+      c.op2(0xb9, mCollStream);
+      c.put({0x01, 0x00});
+      c.op2(0xba, idEven);
+      c.put({0x00, 0x00});
+      c.op2(0xb9, mStNone);
+      c.put({0x02, 0x00, 0x1a, 0x60, 0x3b});
+      c.put({0x2c});
+      c.op2(0xb9, mCollStream);
+      c.put({0x01, 0x00});
+      c.op2(0xb9, mStToList);
+      c.put({0x01, 0x00});
+      c.op2(0xb9, mListSize);
+      c.put({0x01, 0x00, 0x1a, 0x60, 0x3b});
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 12, 4, std::move(c.b));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL StreamTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (!runInterpAndJit(rt, rt.findClass("StreamTest"), "run", "()I", 161))
+      return 1;
+    gHeap.freeAll();
+  }
+
+  // M2. java.util.concurrent: Atomics, ReentrantLock+Condition, CountDownLatch, Semaphore,
+  //     ConcurrentHashMap, BlockingQueue, ExecutorService+Future, CompletableFuture (interp + JIT)
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    ClassWriter cw("ConcTest");
+    uint16_t mLmf = cw.addMember(CP_Methodref, "java/lang/invoke/LambdaMetafactory", "metafactory",
+                                 "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+                                 "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)"
+                                 "Ljava/lang/invoke/CallSite;");
+    uint16_t mhLmf = cw.addMethodHandle(6, mLmf);
+    uint16_t mhWork = cw.addMethodHandle(6, cw.addMember(CP_Methodref, "ConcTest", "worker",
+                                                         "(Ljava/util/concurrent/atomic/AtomicInteger;Ljava/util/concurrent/locks/ReentrantLock;"
+                                                         "Ljava/util/concurrent/CountDownLatch;Ljava/util/concurrent/ConcurrentHashMap;"
+                                                         "Ljava/util/concurrent/ArrayBlockingQueue;I)V"));
+    uint16_t bsmWork = cw.addBootstrapMethod(mhLmf, {cw.addMethodType("()V"), mhWork, cw.addMethodType("()V")});
+    uint16_t idWork = cw.addInvokeDynamic(bsmWork, "run",
+                                          "(Ljava/util/concurrent/atomic/AtomicInteger;Ljava/util/concurrent/locks/ReentrantLock;"
+                                          "Ljava/util/concurrent/CountDownLatch;Ljava/util/concurrent/ConcurrentHashMap;"
+                                          "Ljava/util/concurrent/ArrayBlockingQueue;I)Ljava/lang/Runnable;");
+    uint16_t mhCall = cw.addMethodHandle(6, cw.addMember(CP_Methodref, "ConcTest", "callTask", "()Ljava/lang/Integer;"));
+    uint16_t bsmCall = cw.addBootstrapMethod(mhLmf, {cw.addMethodType("()Ljava/lang/Object;"), mhCall, cw.addMethodType("()Ljava/lang/Integer;")});
+    uint16_t idCall = cw.addInvokeDynamic(bsmCall, "call", "()Ljava/util/concurrent/Callable;");
+    uint16_t mhSup = cw.addMethodHandle(6, cw.addMember(CP_Methodref, "ConcTest", "callTask", "()Ljava/lang/Integer;"));
+    uint16_t bsmSup = cw.addBootstrapMethod(mhLmf, {cw.addMethodType("()Ljava/lang/Object;"), mhSup, cw.addMethodType("()Ljava/lang/Integer;")});
+    uint16_t idSup = cw.addInvokeDynamic(bsmSup, "get", "()Ljava/util/function/Supplier;");
+    uint16_t mhAdd10 = cw.addMethodHandle(6, cw.addMember(CP_Methodref, "ConcTest", "add10", "(Ljava/lang/Integer;)Ljava/lang/Integer;"));
+    uint16_t bsmAdd10 = cw.addBootstrapMethod(mhLmf, {cw.addMethodType("(Ljava/lang/Object;)Ljava/lang/Object;"), mhAdd10, cw.addMethodType("(Ljava/lang/Integer;)Ljava/lang/Integer;")});
+    uint16_t idAdd10 = cw.addInvokeDynamic(bsmAdd10, "apply", "()Ljava/util/function/Function;");
+    uint16_t mhComb = cw.addMethodHandle(6, cw.addMember(CP_Methodref, "ConcTest", "addPair", "(Ljava/lang/Integer;Ljava/lang/Integer;)Ljava/lang/Integer;"));
+    uint16_t bsmComb = cw.addBootstrapMethod(mhLmf, {cw.addMethodType("(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"), mhComb, cw.addMethodType("(Ljava/lang/Integer;Ljava/lang/Integer;)Ljava/lang/Integer;")});
+    uint16_t idComb = cw.addInvokeDynamic(bsmComb, "apply", "()Ljava/util/function/BiFunction;");
+
+    uint16_t cAi = cw.addClass("java/util/concurrent/atomic/AtomicInteger");
+    uint16_t mAiInit = cw.addMember(CP_Methodref, "java/util/concurrent/atomic/AtomicInteger", "<init>", "(I)V");
+    uint16_t mAiInc = cw.addMember(CP_Methodref, "java/util/concurrent/atomic/AtomicInteger", "incrementAndGet", "()I");
+    uint16_t mAiCas = cw.addMember(CP_Methodref, "java/util/concurrent/atomic/AtomicInteger", "compareAndSet", "(II)Z");
+    uint16_t mAiGet = cw.addMember(CP_Methodref, "java/util/concurrent/atomic/AtomicInteger", "get", "()I");
+    uint16_t cRl = cw.addClass("java/util/concurrent/locks/ReentrantLock");
+    uint16_t mRlInit = cw.addMember(CP_Methodref, "java/util/concurrent/locks/ReentrantLock", "<init>", "()V");
+    uint16_t mRlLock = cw.addMember(CP_Methodref, "java/util/concurrent/locks/ReentrantLock", "lock", "()V");
+    uint16_t mRlUnlock = cw.addMember(CP_Methodref, "java/util/concurrent/locks/ReentrantLock", "unlock", "()V");
+    uint16_t mRlHeld = cw.addMember(CP_Methodref, "java/util/concurrent/locks/ReentrantLock", "isHeldByCurrentThread", "()Z");
+    uint16_t cCdl = cw.addClass("java/util/concurrent/CountDownLatch");
+    uint16_t mCdlInit = cw.addMember(CP_Methodref, "java/util/concurrent/CountDownLatch", "<init>", "(I)V");
+    uint16_t mCdlDown = cw.addMember(CP_Methodref, "java/util/concurrent/CountDownLatch", "countDown", "()V");
+    uint16_t mCdlAwait = cw.addMember(CP_Methodref, "java/util/concurrent/CountDownLatch", "await", "()V");
+    uint16_t cSem = cw.addClass("java/util/concurrent/Semaphore");
+    uint16_t mSemInit = cw.addMember(CP_Methodref, "java/util/concurrent/Semaphore", "<init>", "(I)V");
+    uint16_t mSemTry = cw.addMember(CP_Methodref, "java/util/concurrent/Semaphore", "tryAcquire", "()Z");
+    uint16_t mSemRel = cw.addMember(CP_Methodref, "java/util/concurrent/Semaphore", "release", "()V");
+    uint16_t mSemAvail = cw.addMember(CP_Methodref, "java/util/concurrent/Semaphore", "availablePermits", "()I");
+    uint16_t cChm = cw.addClass("java/util/concurrent/ConcurrentHashMap");
+    uint16_t mChmInit = cw.addMember(CP_Methodref, "java/util/concurrent/ConcurrentHashMap", "<init>", "()V");
+    uint16_t mChmPut = cw.addMember(CP_Methodref, "java/util/concurrent/ConcurrentHashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mChmSize = cw.addMember(CP_Methodref, "java/util/concurrent/ConcurrentHashMap", "size", "()I");
+    uint16_t cAbq = cw.addClass("java/util/concurrent/ArrayBlockingQueue");
+    uint16_t mAbqInit = cw.addMember(CP_Methodref, "java/util/concurrent/ArrayBlockingQueue", "<init>", "(I)V");
+    uint16_t mAbqPut = cw.addMember(CP_Methodref, "java/util/concurrent/ArrayBlockingQueue", "put", "(Ljava/lang/Object;)V");
+    uint16_t mAbqTake = cw.addMember(CP_Methodref, "java/util/concurrent/ArrayBlockingQueue", "take", "()Ljava/lang/Object;");
+    uint16_t mExPool = cw.addMember(CP_Methodref, "java/util/concurrent/Executors", "newFixedThreadPool", "(I)Ljava/util/concurrent/ExecutorService;");
+    uint16_t mExExec = cw.addMember(CP_InterfaceMethodref, "java/util/concurrent/ExecutorService", "execute", "(Ljava/lang/Runnable;)V");
+    uint16_t mExSub = cw.addMember(CP_InterfaceMethodref, "java/util/concurrent/ExecutorService", "submit", "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;");
+    uint16_t mExShut = cw.addMember(CP_InterfaceMethodref, "java/util/concurrent/ExecutorService", "shutdown", "()V");
+    uint16_t mExAwait = cw.addMember(CP_InterfaceMethodref, "java/util/concurrent/ExecutorService", "awaitTermination", "(JLjava/util/concurrent/TimeUnit;)Z");
+    uint16_t fTuSec = cw.addMember(CP_Fieldref, "java/util/concurrent/TimeUnit", "SECONDS", "Ljava/util/concurrent/TimeUnit;");
+    uint16_t mFutGet = cw.addMember(CP_InterfaceMethodref, "java/util/concurrent/Future", "get", "()Ljava/lang/Object;");
+    uint16_t mCfComp = cw.addMember(CP_Methodref, "java/util/concurrent/CompletableFuture", "completedFuture", "(Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;");
+    uint16_t mCfSup = cw.addMember(CP_Methodref, "java/util/concurrent/CompletableFuture", "supplyAsync", "(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;");
+    uint16_t mCfApply = cw.addMember(CP_Methodref, "java/util/concurrent/CompletableFuture", "thenApply", "(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;");
+    uint16_t mCfComb = cw.addMember(CP_Methodref, "java/util/concurrent/CompletableFuture", "thenCombine", "(Ljava/util/concurrent/CompletionStage;Ljava/util/function/BiFunction;)Ljava/util/concurrent/CompletableFuture;");
+    uint16_t mCfJoin = cw.addMember(CP_Methodref, "java/util/concurrent/CompletableFuture", "join", "()Ljava/lang/Object;");
+    uint16_t mBoxI = cw.addMember(CP_Methodref, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+    uint16_t mUnboxI = cw.addMember(CP_Methodref, "java/lang/Integer", "intValue", "()I");
+
+    {
+      // worker(ai, lock, latch, chm, bq, id): lock, ai.inc x 50, unlock, chm.put(id, id), bq.put(id), latch.countDown
+      ByteBuf c;
+      c.put({0x2b});
+      c.op2(0xb6, mRlLock);
+      c.put({0x03, 0x36, 6});  // i = 0
+      size_t lp = c.b.size();
+      c.put({0x15, 6, 0x10, 50});
+      size_t br = c.br(0xa2);
+      c.put({0x2a});
+      c.op2(0xb6, mAiInc);
+      c.put({0x57, 0x84, 6, 1});
+      c.patchBr(c.br(0xa7), lp);
+      c.patchBr(br, c.b.size());
+      c.put({0x2b});
+      c.op2(0xb6, mRlUnlock);
+      c.put({0x19, 3, 0x15, 5});
+      c.op2(0xb8, mBoxI);
+      c.put({0x59});
+      c.op2(0xb6, mChmPut);
+      c.put({0x57});
+      c.put({0x19, 4, 0x15, 5});
+      c.op2(0xb8, mBoxI);
+      c.op2(0xb6, mAbqPut);
+      c.put({0x2c});
+      c.op2(0xb6, mCdlDown);
+      c.put({0xb1});
+      cw.addMethod(0x0009, "worker",
+                   "(Ljava/util/concurrent/atomic/AtomicInteger;Ljava/util/concurrent/locks/ReentrantLock;"
+                   "Ljava/util/concurrent/CountDownLatch;Ljava/util/concurrent/ConcurrentHashMap;"
+                   "Ljava/util/concurrent/ArrayBlockingQueue;I)V",
+                   6, 7, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.put({0x10, 21});
+      c.op2(0xb8, mBoxI);
+      c.put({0xb0});
+      cw.addMethod(0x0009, "callTask", "()Ljava/lang/Integer;", 2, 0, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb6, mUnboxI);
+      c.put({0x10, 10, 0x60});
+      c.op2(0xb8, mBoxI);
+      c.put({0xb0});
+      cw.addMethod(0x0009, "add10", "(Ljava/lang/Integer;)Ljava/lang/Integer;", 3, 1, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb6, mUnboxI);
+      c.put({0x2b});
+      c.op2(0xb6, mUnboxI);
+      c.put({0x60});
+      c.op2(0xb8, mBoxI);
+      c.put({0xb0});
+      cw.addMethod(0x0009, "addPair", "(Ljava/lang/Integer;Ljava/lang/Integer;)Ljava/lang/Integer;", 3, 2, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.op2(0xbb, cAi);
+      c.put({0x59, 0x03});
+      c.op2(0xb7, mAiInit);
+      c.put({0x4b});  // loc0 = ai
+      c.op2(0xbb, cRl);
+      c.put({0x59});
+      c.op2(0xb7, mRlInit);
+      c.put({0x4c});  // loc1 = lock
+      c.op2(0xbb, cCdl);
+      c.put({0x59, 0x07});
+      c.op2(0xb7, mCdlInit);
+      c.put({0x4d});  // loc2 = latch(4)
+      c.op2(0xbb, cChm);
+      c.put({0x59});
+      c.op2(0xb7, mChmInit);
+      c.put({0x4e});  // loc3 = chm
+      c.op2(0xbb, cAbq);
+      c.put({0x59, 0x10, 8});
+      c.op2(0xb7, mAbqInit);
+      c.put({0x3a, 4});  // loc4 = bq
+      c.put({0x05});
+      c.op2(0xb8, mExPool);
+      c.put({0x3a, 5});  // loc5 = pool(2)
+      for (int id = 1; id <= 4; id++) {
+        c.put({0x19, 5, 0x2a, 0x2b, 0x2c, 0x2d, 0x19, 4, (uint8_t)(0x03 + id)});
+        c.op2(0xba, idWork);
+        c.put({0x00, 0x00});
+        c.op2(0xb9, mExExec);
+        c.put({0x02, 0x00});
+      }
+      c.put({0x2c});
+      c.op2(0xb6, mCdlAwait);  // wait for all 4 workers: ai=200, chm.size=4, bq has 1+2+3+4=10
+      c.put({0x19, 5});
+      c.op2(0xba, idCall);
+      c.put({0x00, 0x00});
+      c.op2(0xb9, mExSub);
+      c.put({0x02, 0x00});
+      c.op2(0xb9, mFutGet);
+      c.put({0x01, 0x00});
+      c.op2(0xb6, mUnboxI);
+      c.put({0x36, 6});  // loc6 = 21
+      c.put({0x19, 5});
+      c.op2(0xb9, mExShut);
+      c.put({0x01, 0x00});
+      c.put({0x19, 5, 0x10, 5, 0x85});
+      c.op2(0xb2, fTuSec);
+      c.op2(0xb9, mExAwait);
+      c.put({0x04, 0x00, 0x57});
+      // Drain bq (4 items summing to 10)
+      for (int k = 0; k < 4; k++) {
+        c.put({0x15, 6, 0x19, 4});
+        c.op2(0xb6, mAbqTake);
+        c.op2(0xb6, mUnboxI);
+        c.put({0x60, 0x36, 6});
+      }
+      // Semaphore(1): tryAcquire -> 1, tryAcquire -> 0, release, availablePermits -> 1 (+2)
+      c.op2(0xbb, cSem);
+      c.put({0x59, 0x04});
+      c.op2(0xb7, mSemInit);
+      c.put({0x59});
+      c.op2(0xb6, mSemTry);
+      c.put({0x15, 6, 0x60, 0x36, 6, 0x59});
+      c.op2(0xb6, mSemTry);
+      c.put({0x15, 6, 0x60, 0x36, 6, 0x59});
+      c.op2(0xb6, mSemRel);
+      c.op2(0xb6, mSemAvail);
+      c.put({0x15, 6, 0x60, 0x36, 6});
+      // ReentrantLock isHeldByCurrentThread + AtomicInteger.compareAndSet(200, 205)
+      c.put({0x2b});
+      c.op2(0xb6, mRlLock);
+      c.put({0x2b});
+      c.op2(0xb6, mRlHeld);
+      c.put({0x15, 6, 0x60, 0x36, 6, 0x2b});
+      c.op2(0xb6, mRlUnlock);
+      c.put({0x2a, 0x11, 0x00, 200, 0x11, 0x00, 205});
+      c.op2(0xb6, mAiCas);
+      c.put({0x15, 6, 0x60, 0x36, 6});
+      // CompletableFuture.supplyAsync(21).thenApply(+10).thenCombine(completedFuture(5), +) = 36
+      c.op2(0xba, idSup);
+      c.put({0x00, 0x00});
+      c.op2(0xb8, mCfSup);
+      c.op2(0xba, idAdd10);
+      c.put({0x00, 0x00});
+      c.op2(0xb6, mCfApply);
+      c.put({0x08});
+      c.op2(0xb8, mBoxI);
+      c.op2(0xb8, mCfComp);
+      c.op2(0xba, idComb);
+      c.put({0x00, 0x00});
+      c.op2(0xb6, mCfComb);
+      c.op2(0xb6, mCfJoin);
+      c.op2(0xb6, mUnboxI);
+      c.put({0x15, 6, 0x60, 0x36, 6});
+      // Total: ai.get()(205) + chm.size()(4) + loc6(21+10+2+1+1+36=71) = 280
+      c.put({0x2a});
+      c.op2(0xb6, mAiGet);
+      c.put({0x2d});
+      c.op2(0xb6, mChmSize);
+      c.put({0x60, 0x15, 6, 0x60, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 12, 8, std::move(c.b));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL ConcTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (!runInterpAndJit(rt, rt.findClass("ConcTest"), "run", "()I", 280))
+      return 1;
+    gHeap.freeAll();
+  }
+
+  // M3. java.nio.file, ByteBuffer, StandardCharsets & java.time (interp + JIT)
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    ClassWriter cw("NioTimeTest");
+    uint16_t sDir = cw.addString("tmp/jvm_nio_test");
+    uint16_t sSub = cw.addString("sub/../hello.txt");
+    uint16_t sText = cw.addString("line1\nline2");
+    uint16_t sDate = cw.addString("2024-01-31");
+    uint16_t sPat = cw.addString("yyyy/MM/dd HH:mm");
+    uint16_t sExpFmt = cw.addString("2024/02/29 14:30");
+    uint16_t mPathOf = cw.addMember(CP_InterfaceMethodref, "java/nio/file/Path", "of", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;");
+    uint16_t mPathRes = cw.addMember(CP_InterfaceMethodref, "java/nio/file/Path", "resolve", "(Ljava/lang/String;)Ljava/nio/file/Path;");
+    uint16_t mPathNorm = cw.addMember(CP_InterfaceMethodref, "java/nio/file/Path", "normalize", "()Ljava/nio/file/Path;");
+    uint16_t mPathPar = cw.addMember(CP_InterfaceMethodref, "java/nio/file/Path", "getParent", "()Ljava/nio/file/Path;");
+    uint16_t mFilesMk = cw.addMember(CP_Methodref, "java/nio/file/Files", "createDirectories", "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;");
+    uint16_t mFilesWs = cw.addMember(CP_Methodref, "java/nio/file/Files", "writeString", "(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;");
+    uint16_t mFilesRs = cw.addMember(CP_Methodref, "java/nio/file/Files", "readString", "(Ljava/nio/file/Path;)Ljava/lang/String;");
+    uint16_t mFilesLines = cw.addMember(CP_Methodref, "java/nio/file/Files", "readAllLines", "(Ljava/nio/file/Path;)Ljava/util/List;");
+    uint16_t mFilesSize = cw.addMember(CP_Methodref, "java/nio/file/Files", "size", "(Ljava/nio/file/Path;)J");
+    uint16_t mFilesList = cw.addMember(CP_Methodref, "java/nio/file/Files", "list", "(Ljava/nio/file/Path;)Ljava/util/stream/Stream;");
+    uint16_t mFilesDel = cw.addMember(CP_Methodref, "java/nio/file/Files", "deleteIfExists", "(Ljava/nio/file/Path;)Z");
+    uint16_t mStCount = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "count", "()J");
+    uint16_t mListSize = cw.addMember(CP_InterfaceMethodref, "java/util/List", "size", "()I");
+    uint16_t mBbAlloc = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "allocate", "(I)Ljava/nio/ByteBuffer;");
+    uint16_t mBbOrder = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "order", "(Ljava/nio/ByteOrder;)Ljava/nio/ByteBuffer;");
+    uint16_t fLe = cw.addMember(CP_Fieldref, "java/nio/ByteOrder", "LITTLE_ENDIAN", "Ljava/nio/ByteOrder;");
+    uint16_t mBbPutI = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "putInt", "(I)Ljava/nio/ByteBuffer;");
+    uint16_t mBbPutD = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "putDouble", "(D)Ljava/nio/ByteBuffer;");
+    uint16_t mBbFlip = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "flip", "()Ljava/nio/ByteBuffer;");
+    uint16_t mBbGetI = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "getInt", "()I");
+    uint16_t mBbGetD = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "getDouble", "()D");
+    uint16_t mBbRem = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "remaining", "()I");
+    uint16_t fUtf8 = cw.addMember(CP_Fieldref, "java/nio/charset/StandardCharsets", "UTF_8", "Ljava/nio/charset/Charset;");
+    uint16_t cStr = cw.addClass("java/lang/String");
+    uint16_t mStrInitBC = cw.addMember(CP_Methodref, "java/lang/String", "<init>", "([BLjava/nio/charset/Charset;)V");
+    uint16_t mStrBytes = cw.addMember(CP_Methodref, "java/lang/String", "getBytes", "(Ljava/nio/charset/Charset;)[B");
+    uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t mLdParse = cw.addMember(CP_Methodref, "java/time/LocalDate", "parse", "(Ljava/lang/CharSequence;)Ljava/time/LocalDate;");
+    uint16_t mLdPlusM = cw.addMember(CP_Methodref, "java/time/LocalDate", "plusMonths", "(J)Ljava/time/LocalDate;");
+    uint16_t mLdLeap = cw.addMember(CP_Methodref, "java/time/LocalDate", "isLeapYear", "()Z");
+    uint16_t mLdAtT = cw.addMember(CP_Methodref, "java/time/LocalDate", "atTime", "(II)Ljava/time/LocalDateTime;");
+    uint16_t mDtfPat = cw.addMember(CP_Methodref, "java/time/format/DateTimeFormatter", "ofPattern", "(Ljava/lang/String;)Ljava/time/format/DateTimeFormatter;");
+    uint16_t mLdtFmt = cw.addMember(CP_Methodref, "java/time/LocalDateTime", "format", "(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;");
+    uint16_t mLdtParse2 = cw.addMember(CP_Methodref, "java/time/LocalDateTime", "parse", "(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/LocalDateTime;");
+    uint16_t mLdtHour = cw.addMember(CP_Methodref, "java/time/LocalDateTime", "getHour", "()I");
+    uint16_t mInstSec = cw.addMember(CP_Methodref, "java/time/Instant", "ofEpochSecond", "(J)Ljava/time/Instant;");
+    uint16_t mInstPlus = cw.addMember(CP_Methodref, "java/time/Instant", "plusSeconds", "(J)Ljava/time/Instant;");
+    uint16_t mDurBet = cw.addMember(CP_Methodref, "java/time/Duration", "between", "(Ljava/time/temporal/Temporal;Ljava/time/temporal/Temporal;)Ljava/time/Duration;");
+    uint16_t mDurSec = cw.addMember(CP_Methodref, "java/time/Duration", "toSeconds", "()J");
+    uint16_t mPerBet = cw.addMember(CP_Methodref, "java/time/Period", "between", "(Ljava/time/LocalDate;Ljava/time/LocalDate;)Ljava/time/Period;");
+    uint16_t mPerDays = cw.addMember(CP_Methodref, "java/time/Period", "getDays", "()I");
+    uint16_t cStrArr = cw.addClass("java/lang/String");
+    uint16_t cFa = cw.addClass("java/nio/file/attribute/FileAttribute");
+    uint16_t cOo = cw.addClass("java/nio/file/OpenOption");
+    uint16_t dVal = cw.addDouble(12.5);
+
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // acc = 0 (loc0)
+      // Path.of("tmp/jvm_nio_test").resolve("sub/../hello.txt").normalize()
+      c.op2(0x13, sDir);
+      c.put({0x03});
+      c.op2(0xbd, cStrArr);
+      c.op2(0xb8, mPathOf);
+      c.put({0x4c});  // loc1 = dir
+      c.put({0x2b});
+      c.op2(0x13, sSub);
+      c.op2(0xb9, mPathRes);
+      c.put({0x02, 0x00});
+      c.op2(0xb9, mPathNorm);
+      c.put({0x01, 0x00, 0x4d});  // loc2 = file
+      c.put({0x2c});
+      c.op2(0xb9, mPathPar);
+      c.put({0x01, 0x00, 0x03});
+      c.op2(0xbd, cFa);
+      c.op2(0xb8, mFilesMk);
+      c.put({0x57});
+      c.put({0x2c});
+      c.op2(0x13, sText);
+      c.put({0x03});
+      c.op2(0xbd, cOo);
+      c.op2(0xb8, mFilesWs);
+      c.put({0x57});
+      // readString == sText (+10), readAllLines.size == 2 (+2), size == 11 (+11), list.count == 1 (+1)
+      c.put({0x2c});
+      c.op2(0xb8, mFilesRs);
+      c.op2(0x13, sText);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});
+      c.put({0x2c});
+      c.op2(0xb8, mFilesLines);
+      c.op2(0xb9, mListSize);
+      c.put({0x01, 0x00, 0x1a, 0x60, 0x3b});
+      c.put({0x2c});
+      c.op2(0xb8, mFilesSize);
+      c.put({0x88, 0x1a, 0x60, 0x3b});
+      c.put({0x2b});
+      c.op2(0xb8, mFilesList);
+      c.op2(0xb9, mStCount);
+      c.put({0x01, 0x00, 0x88, 0x1a, 0x60, 0x3b});
+      c.put({0x2c});
+      c.op2(0xb8, mFilesDel);
+      c.put({0x57, 0x2b});
+      c.op2(0xb8, mFilesDel);
+      c.put({0x57});  // acc = 24
+
+      // ByteBuffer LITTLE_ENDIAN putInt(100) + putDouble(12.5) + flip -> getInt + (int)getDouble + remaining(0) = +112 -> 136
+      c.put({0x10, 16});
+      c.op2(0xb8, mBbAlloc);
+      c.op2(0xb2, fLe);
+      c.op2(0xb6, mBbOrder);
+      c.put({0x10, 100});
+      c.op2(0xb6, mBbPutI);
+      c.op2(0x14, dVal);
+      c.op2(0xb6, mBbPutD);
+      c.op2(0xb6, mBbFlip);
+      c.put({0x59});
+      c.op2(0xb6, mBbGetI);
+      c.put({0x1a, 0x60, 0x3b, 0x59});
+      c.op2(0xb6, mBbGetD);
+      c.put({0x8e, 0x1a, 0x60, 0x3b});
+      c.op2(0xb6, mBbRem);
+      c.put({0x1a, 0x60, 0x3b});
+
+      // StandardCharsets.UTF_8 round-trip new String(sText.getBytes(UTF_8), UTF_8).equals(sText) (+5 -> 141)
+      c.op2(0xbb, cStr);
+      c.put({0x59});
+      c.op2(0x13, sText);
+      c.op2(0xb2, fUtf8);
+      c.op2(0xb6, mStrBytes);
+      c.op2(0xb2, fUtf8);
+      c.op2(0xb7, mStrInitBC);
+      c.op2(0x13, sText);
+      c.op2(0xb6, mStrEq);
+      c.put({0x08, 0x68, 0x1a, 0x60, 0x3b});
+
+      // java.time: LocalDate.parse("2024-01-31").plusMonths(1) -> 2024-02-29 (leap=1), atTime(14,30) formatted & parsed back (hour=14)
+      c.op2(0x13, sDate);
+      c.op2(0xb8, mLdParse);
+      c.put({0x4e});  // loc3 = 2024-01-31
+      c.put({0x2d, 0x04, 0x85});
+      c.op2(0xb6, mLdPlusM);
+      c.put({0x3a, 4});  // loc4 = 2024-02-29
+      c.put({0x19, 4});
+      c.op2(0xb6, mLdLeap);
+      c.put({0x1a, 0x60, 0x3b});  // +1 -> 142
+      c.op2(0x13, sPat);
+      c.op2(0xb8, mDtfPat);
+      c.put({0x3a, 5});  // loc5 = fmt
+      c.put({0x19, 4, 0x10, 14, 0x10, 30});
+      c.op2(0xb6, mLdAtT);
+      c.put({0x19, 5});
+      c.op2(0xb6, mLdtFmt);
+      c.put({0x59});
+      c.op2(0x13, sExpFmt);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});  // +10 -> 152
+      c.put({0x19, 5});
+      c.op2(0xb8, mLdtParse2);
+      c.op2(0xb6, mLdtHour);
+      c.put({0x1a, 0x60, 0x3b});  // +14 -> 166
+      // Duration.between(Instant(1000), Instant(1000).plusSeconds(45)).toSeconds() == 45 -> 211
+      c.put({0x11, 0x03, 0xe8, 0x85});
+      c.op2(0xb8, mInstSec);
+      c.put({0x59, 0x10, 45, 0x85});
+      c.op2(0xb6, mInstPlus);
+      c.op2(0xb8, mDurBet);
+      c.op2(0xb6, mDurSec);
+      c.put({0x88, 0x1a, 0x60, 0x3b});
+      // Period.between(2024-01-31, 2024-02-29).getDays() == 29 -> 240
+      c.put({0x2d, 0x19, 4});
+      c.op2(0xb8, mPerBet);
+      c.op2(0xb6, mPerDays);
+      c.put({0x1a, 0x60, 0x3b});
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 10, 6, std::move(c.b));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL NioTimeTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (!runInterpAndJit(rt, rt.findClass("NioTimeTest"), "run", "()I", 240))
+      return 1;
+    gHeap.freeAll();
+  }
+
+  // M4. BigDecimal, LinkedHashMap, TreeSet, BitSet, Base64, Scanner, CRC32/Adler32/GZIP (interp + JIT)
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    ClassWriter cw("StdlibTest");
+    uint16_t cBd = cw.addClass("java/math/BigDecimal");
+    uint16_t mBdInit = cw.addMember(CP_Methodref, "java/math/BigDecimal", "<init>", "(Ljava/lang/String;)V");
+    uint16_t mBdDiv = cw.addMember(CP_Methodref, "java/math/BigDecimal", "divide", "(Ljava/math/BigDecimal;ILjava/math/RoundingMode;)Ljava/math/BigDecimal;");
+    uint16_t mBdStr = cw.addMember(CP_Methodref, "java/math/BigDecimal", "toPlainString", "()Ljava/lang/String;");
+    uint16_t fRmHu = cw.addMember(CP_Fieldref, "java/math/RoundingMode", "HALF_UP", "Ljava/math/RoundingMode;");
+    uint16_t cLhm = cw.addClass("java/util/LinkedHashMap");
+    uint16_t mLhmInit = cw.addMember(CP_Methodref, "java/util/LinkedHashMap", "<init>", "()V");
+    uint16_t mLhmPut = cw.addMember(CP_Methodref, "java/util/LinkedHashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mLhmKeys = cw.addMember(CP_Methodref, "java/util/LinkedHashMap", "keySet", "()Ljava/util/Set;");
+    uint16_t mItr = cw.addMember(CP_InterfaceMethodref, "java/util/Set", "iterator", "()Ljava/util/Iterator;");
+    uint16_t mItrNext = cw.addMember(CP_InterfaceMethodref, "java/util/Iterator", "next", "()Ljava/lang/Object;");
+    uint16_t cTs = cw.addClass("java/util/TreeSet");
+    uint16_t mTsInit = cw.addMember(CP_Methodref, "java/util/TreeSet", "<init>", "()V");
+    uint16_t mTsAdd = cw.addMember(CP_Methodref, "java/util/TreeSet", "add", "(Ljava/lang/Object;)Z");
+    uint16_t mTsFirst = cw.addMember(CP_Methodref, "java/util/TreeSet", "first", "()Ljava/lang/Object;");
+    uint16_t cBs = cw.addClass("java/util/BitSet");
+    uint16_t mBsInit = cw.addMember(CP_Methodref, "java/util/BitSet", "<init>", "()V");
+    uint16_t mBsSet = cw.addMember(CP_Methodref, "java/util/BitSet", "set", "(I)V");
+    uint16_t mBsCard = cw.addMember(CP_Methodref, "java/util/BitSet", "cardinality", "()I");
+    uint16_t mB64Enc = cw.addMember(CP_Methodref, "java/util/Base64", "getEncoder", "()Ljava/util/Base64$Encoder;");
+    uint16_t mB64Dec = cw.addMember(CP_Methodref, "java/util/Base64", "getDecoder", "()Ljava/util/Base64$Decoder;");
+    uint16_t mEncStr = cw.addMember(CP_Methodref, "java/util/Base64$Encoder", "encodeToString", "([B)Ljava/lang/String;");
+    uint16_t mDecStr = cw.addMember(CP_Methodref, "java/util/Base64$Decoder", "decode", "(Ljava/lang/String;)[B");
+    uint16_t cSc = cw.addClass("java/util/Scanner");
+    uint16_t mScInit = cw.addMember(CP_Methodref, "java/util/Scanner", "<init>", "(Ljava/lang/String;)V");
+    uint16_t mScDelim = cw.addMember(CP_Methodref, "java/util/Scanner", "useDelimiter", "(Ljava/lang/String;)Ljava/util/Scanner;");
+    uint16_t mScNextI = cw.addMember(CP_Methodref, "java/util/Scanner", "nextInt", "()I");
+    uint16_t cCrc = cw.addClass("java/util/zip/CRC32");
+    uint16_t mCrcInit = cw.addMember(CP_Methodref, "java/util/zip/CRC32", "<init>", "()V");
+    uint16_t mCrcUpd = cw.addMember(CP_Methodref, "java/util/zip/CRC32", "update", "([B)V");
+    uint16_t mCrcVal = cw.addMember(CP_Methodref, "java/util/zip/CRC32", "getValue", "()J");
+    uint16_t cBaos = cw.addClass("java/io/ByteArrayOutputStream");
+    uint16_t mBaosInit = cw.addMember(CP_Methodref, "java/io/ByteArrayOutputStream", "<init>", "()V");
+    uint16_t mBaosArr = cw.addMember(CP_Methodref, "java/io/ByteArrayOutputStream", "toByteArray", "()[B");
+    uint16_t cBais = cw.addClass("java/io/ByteArrayInputStream");
+    uint16_t mBaisInit = cw.addMember(CP_Methodref, "java/io/ByteArrayInputStream", "<init>", "([B)V");
+    uint16_t cGzo = cw.addClass("java/util/zip/GZIPOutputStream");
+    uint16_t mGzoInit = cw.addMember(CP_Methodref, "java/util/zip/GZIPOutputStream", "<init>", "(Ljava/io/OutputStream;)V");
+    uint16_t mGzoW = cw.addMember(CP_Methodref, "java/util/zip/GZIPOutputStream", "write", "([B)V");
+    uint16_t mGzoCl = cw.addMember(CP_Methodref, "java/util/zip/GZIPOutputStream", "close", "()V");
+    uint16_t cGzi = cw.addClass("java/util/zip/GZIPInputStream");
+    uint16_t mGziInit = cw.addMember(CP_Methodref, "java/util/zip/GZIPInputStream", "<init>", "(Ljava/io/InputStream;)V");
+    uint16_t mGziRead = cw.addMember(CP_Methodref, "java/util/zip/GZIPInputStream", "read", "([B)I");
+    uint16_t mStrBytes = cw.addMember(CP_Methodref, "java/lang/String", "getBytes", "()[B");
+    uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t mBoxI = cw.addMember(CP_Methodref, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+    uint16_t mUnboxI = cw.addMember(CP_Methodref, "java/lang/Integer", "intValue", "()I");
+    uint16_t sBd1 = cw.addString("10.00"), sBd2 = cw.addString("3"), sBdExp = cw.addString("3.33");
+    uint16_t sCsv = cw.addString("10,20,30"), sCom = cw.addString(",");
+    uint16_t s123 = cw.addString("123456789");
+    uint16_t sGzTxt = cw.addString("hello rivr gzip hello rivr gzip hello rivr gzip!");
+    uint16_t sB64Exp = cw.addString("MTIzNDU2Nzg5");
+
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // acc = 0
+      // 1) BigDecimal("10.00").divide(BigDecimal("3"), 2, HALF_UP).toPlainString() == "3.33" (+20)
+      c.op2(0xbb, cBd);
+      c.put({0x59});
+      c.op2(0x13, sBd1);
+      c.op2(0xb7, mBdInit);
+      c.op2(0xbb, cBd);
+      c.put({0x59});
+      c.op2(0x13, sBd2);
+      c.op2(0xb7, mBdInit);
+      c.put({0x05});
+      c.op2(0xb2, fRmHu);
+      c.op2(0xb6, mBdDiv);
+      c.op2(0xb6, mBdStr);
+      c.op2(0x13, sBdExp);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 20, 0x68, 0x1a, 0x60, 0x3b});
+
+      // 2) LinkedHashMap preserves insertion order (30, 10, 20) -> first key == 30 (+30 -> 50)
+      c.op2(0xbb, cLhm);
+      c.put({0x59});
+      c.op2(0xb7, mLhmInit);
+      for (int v : {30, 10, 20}) {
+        c.put({0x59, 0x10, (uint8_t)v});
+        c.op2(0xb8, mBoxI);
+        c.put({0x59});
+        c.op2(0xb6, mLhmPut);
+        c.put({0x57});
+      }
+      c.op2(0xb6, mLhmKeys);
+      c.op2(0xb9, mItr);
+      c.put({0x01, 0x00});
+      c.op2(0xb9, mItrNext);
+      c.put({0x01, 0x00});
+      c.op2(0xb6, mUnboxI);
+      c.put({0x1a, 0x60, 0x3b});
+
+      // 3) TreeSet sorted order (30, 10, 20) -> first == 10 (+10 -> 60)
+      c.op2(0xbb, cTs);
+      c.put({0x59});
+      c.op2(0xb7, mTsInit);
+      for (int v : {30, 10, 20}) {
+        c.put({0x59, 0x10, (uint8_t)v});
+        c.op2(0xb8, mBoxI);
+        c.op2(0xb6, mTsAdd);
+        c.put({0x57});
+      }
+      c.op2(0xb6, mTsFirst);
+      c.op2(0xb6, mUnboxI);
+      c.put({0x1a, 0x60, 0x3b});
+
+      // 4) BitSet set(1), set(65), set(130) -> cardinality == 3 (+3 -> 63)
+      c.op2(0xbb, cBs);
+      c.put({0x59});
+      c.op2(0xb7, mBsInit);
+      for (int bit : {1, 65, 130}) {
+        c.put({0x59, 0x11, (uint8_t)(bit >> 8), (uint8_t)bit});
+        c.op2(0xb6, mBsSet);
+      }
+      c.op2(0xb6, mBsCard);
+      c.put({0x1a, 0x60, 0x3b});
+
+      // 5) Base64 encode("123456789") == "MTIzNDU2Nzg5" (+10) & decode length == 9 (+9 -> 82)
+      c.op2(0xb8, mB64Enc);
+      c.op2(0x13, s123);
+      c.op2(0xb6, mStrBytes);
+      c.op2(0xb6, mEncStr);
+      c.put({0x59});
+      c.op2(0x13, sB64Exp);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});
+      c.op2(0xb8, mB64Dec);
+      c.put({0x5f});
+      c.op2(0xb6, mDecStr);
+      c.put({0xbe, 0x1a, 0x60, 0x3b});
+
+      // 6) Scanner("10,20,30").useDelimiter(",") -> 10+20+30 = 60 (+60 -> 142)
+      c.op2(0xbb, cSc);
+      c.put({0x59});
+      c.op2(0x13, sCsv);
+      c.op2(0xb7, mScInit);
+      c.op2(0x13, sCom);
+      c.op2(0xb6, mScDelim);
+      for (int k = 0; k < 3; k++) {
+        c.put({0x59});
+        c.op2(0xb6, mScNextI);
+        c.put({0x1a, 0x60, 0x3b});
+      }
+      c.put({0x57});
+
+      // 7) CRC32("123456789") == 0xCBF43926L (+15 -> 157)
+      c.op2(0xbb, cCrc);
+      c.put({0x59});
+      c.op2(0xb7, mCrcInit);
+      c.put({0x59});
+      c.op2(0x13, s123);
+      c.op2(0xb6, mStrBytes);
+      c.op2(0xb6, mCrcUpd);
+      c.op2(0xb6, mCrcVal);
+      c.put({0x88});  // (int)0xCBF43926
+      uint16_t kCrc = cw.addInt((int32_t)0xCBF43926u);
+      c.op2(0x13, kCrc);
+      c.put({0xa0, 0x00, 0x08, 0x1a, 0x10, 15, 0x60, 0x3b});
+
+      // 8) GZIPOutputStream -> GZIPInputStream round-trip (48 bytes -> compressed < 48 -> decompressed == 48) (+48 -> 205)
+      c.op2(0xbb, cBaos);
+      c.put({0x59});
+      c.op2(0xb7, mBaosInit);
+      c.put({0x4c});  // loc1 = baos
+      c.op2(0xbb, cGzo);
+      c.put({0x59, 0x2b});
+      c.op2(0xb7, mGzoInit);
+      c.put({0x59});
+      c.op2(0x13, sGzTxt);
+      c.op2(0xb6, mStrBytes);
+      c.op2(0xb6, mGzoW);
+      c.op2(0xb6, mGzoCl);
+      c.op2(0xbb, cGzi);
+      c.put({0x59});
+      c.op2(0xbb, cBais);
+      c.put({0x59, 0x2b});
+      c.op2(0xb6, mBaosArr);
+      c.op2(0xb7, mBaisInit);
+      c.op2(0xb7, mGziInit);
+      c.put({0x10, 64, 0xbc, 8});
+      c.op2(0xb6, mGziRead);
+      c.put({0x1a, 0x60, 0x3b});
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 10, 4, std::move(c.b));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL StdlibTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (!runInterpAndJit(rt, rt.findClass("StdlibTest"), "run", "()I", 205))
+      return 1;
+    gHeap.freeAll();
+  }
+
+  // M5. Modern Java 11–21 Language Features:
+  //     Record (ObjectMethods.bootstrap), SwitchBootstraps.typeSwitch, Interface default methods
+  //     (more-specific sub-interface + Iface.super.m()), String Java 11-15, Throwable suppressed,
+  //     RuntimeVisibleAnnotations (interp + JIT)
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+
+    // Interface hierarchy with default methods: IfaceA.val()=10, IfaceB extends IfaceA overrides val()=25
+    {
+      ClassWriter ia("IfaceA", "java/lang/Object", 0x0601);
+      ByteBuf c;
+      c.put({0x10, 10, 0xac});
+      ia.addMethod(0x0001, "val", "()I", 2, 1, std::move(c.b));
+      auto b = ia.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return 1;
+    }
+    {
+      ClassWriter ib("IfaceB", "java/lang/Object", 0x0601);
+      ib.addInterface("IfaceA");
+      ByteBuf c;
+      c.put({0x10, 25, 0xac});
+      ib.addMethod(0x0001, "val", "()I", 2, 1, std::move(c.b));
+      auto b = ib.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return 1;
+    }
+    {
+      // ImplSub implements IfaceA, IfaceB (inherits IfaceB.val()=25, plus superVal() calls IfaceA.super.val()=10 via invokespecial)
+      ClassWriter im("ImplSub");
+      im.addInterface("IfaceA");
+      im.addInterface("IfaceB");
+      uint16_t oi = im.addMember(CP_Methodref, "java/lang/Object", "<init>", "()V");
+      uint16_t mIaVal = im.addMember(CP_InterfaceMethodref, "IfaceA", "val", "()I");
+      {
+        ByteBuf c;
+        c.put({0x2a});
+        c.op2(0xb7, oi);
+        c.put({0xb1});
+        im.addMethod(0x0001, "<init>", "()V", 2, 1, std::move(c.b));
+      }
+      {
+        ByteBuf c;
+        c.put({0x2a});
+        c.op2(0xb7, mIaVal);
+        c.put({0xac});
+        im.addMethod(0x0001, "superVal", "()I", 2, 1, std::move(c.b));
+      }
+      auto b = im.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return 1;
+    }
+    // Java 16 record RecPt(int x, String tag) with ObjectMethods.bootstrap for equals/hashCode/toString
+    {
+      ClassWriter rw("RecPt", "java/lang/Record", 0x0031);
+      rw.addField(0x0012, "x", "I");
+      rw.addField(0x0012, "tag", "Ljava/lang/String;");
+      uint16_t fX = rw.addMember(CP_Fieldref, "RecPt", "x", "I");
+      uint16_t fTag = rw.addMember(CP_Fieldref, "RecPt", "tag", "Ljava/lang/String;");
+      uint16_t rInit = rw.addMember(CP_Methodref, "java/lang/Record", "<init>", "()V");
+      uint16_t mBsm = rw.addMember(CP_Methodref, "java/lang/runtime/ObjectMethods", "bootstrap",
+                                   "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;"
+                                   "Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;");
+      uint16_t mhBsm = rw.addMethodHandle(6, mBsm);
+      uint16_t mhX = rw.addMethodHandle(1, fX);
+      uint16_t mhTag = rw.addMethodHandle(1, fTag);
+      uint16_t bsmIdx = rw.addBootstrapMethod(mhBsm, {rw.thisCls, rw.addString("x;tag"), mhX, mhTag});
+      uint16_t idEq = rw.addInvokeDynamic(bsmIdx, "equals", "(LRecPt;Ljava/lang/Object;)Z");
+      uint16_t idHc = rw.addInvokeDynamic(bsmIdx, "hashCode", "(LRecPt;)I");
+      uint16_t idTs = rw.addInvokeDynamic(bsmIdx, "toString", "(LRecPt;)Ljava/lang/String;");
+      {
+        ByteBuf c;
+        c.put({0x2a});
+        c.op2(0xb7, rInit);
+        c.put({0x2a, 0x1b});
+        c.op2(0xb5, fX);
+        c.put({0x2a, 0x2c});
+        c.op2(0xb5, fTag);
+        c.put({0xb1});
+        rw.addMethod(0x0001, "<init>", "(ILjava/lang/String;)V", 3, 3, std::move(c.b));
+      }
+      {
+        ByteBuf c;
+        c.put({0x2a, 0x2b});
+        c.op2(0xba, idEq);
+        c.put({0x00, 0x00, 0xac});
+        rw.addMethod(0x0001, "equals", "(Ljava/lang/Object;)Z", 3, 2, std::move(c.b));
+      }
+      {
+        ByteBuf c;
+        c.put({0x2a});
+        c.op2(0xba, idHc);
+        c.put({0x00, 0x00, 0xac});
+        rw.addMethod(0x0001, "hashCode", "()I", 2, 1, std::move(c.b));
+      }
+      {
+        ByteBuf c;
+        c.put({0x2a});
+        c.op2(0xba, idTs);
+        c.put({0x00, 0x00, 0xb0});
+        rw.addMethod(0x0001, "toString", "()Ljava/lang/String;", 2, 1, std::move(c.b));
+      }
+      auto b = rw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return 1;
+    }
+    // Annotation interface MyTag { String value(); int rank(); }
+    {
+      ClassWriter aw("MyTag", "java/lang/Object", 0x2601);
+      aw.addInterface("java/lang/annotation/Annotation");
+      auto b = aw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return 1;
+    }
+    // Annotated + SwitchBootstraps + String11 + Suppressed driver class
+    {
+      ClassWriter cw("ModernTest");
+      uint16_t uVal = cw.addUtf8("value"), uRank = cw.addUtf8("rank"), uOk = cw.addUtf8("ok");
+      uint16_t iSeven = cw.addInt(7);
+      cw.addClassAnno("LMyTag;", {{uVal, 's', uOk}, {uRank, 'I', iSeven}});
+
+      uint16_t mTsBsm = cw.addMember(CP_Methodref, "java/lang/runtime/SwitchBootstraps", "typeSwitch",
+                                     "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)"
+                                     "Ljava/lang/invoke/CallSite;");
+      uint16_t mhTsBsm = cw.addMethodHandle(6, mTsBsm);
+      uint16_t bsmSw = cw.addBootstrapMethod(mhTsBsm, {cw.addClass("java/lang/String"), cw.addClass("java/lang/Integer"), cw.addClass("RecPt")});
+      uint16_t idSw = cw.addInvokeDynamic(bsmSw, "typeSwitch", "(Ljava/lang/Object;I)I");
+
+      uint16_t cRec = cw.addClass("RecPt");
+      uint16_t mRecInit = cw.addMember(CP_Methodref, "RecPt", "<init>", "(ILjava/lang/String;)V");
+      uint16_t mRecEq = cw.addMember(CP_Methodref, "RecPt", "equals", "(Ljava/lang/Object;)Z");
+      uint16_t mRecHc = cw.addMember(CP_Methodref, "RecPt", "hashCode", "()I");
+      uint16_t mRecTs = cw.addMember(CP_Methodref, "RecPt", "toString", "()Ljava/lang/String;");
+      uint16_t cImpl = cw.addClass("ImplSub");
+      uint16_t mImplInit = cw.addMember(CP_Methodref, "ImplSub", "<init>", "()V");
+      uint16_t mIaVal = cw.addMember(CP_InterfaceMethodref, "IfaceA", "val", "()I");
+      uint16_t mSuperVal = cw.addMember(CP_Methodref, "ImplSub", "superVal", "()I");
+      uint16_t mStrStrip = cw.addMember(CP_Methodref, "java/lang/String", "strip", "()Ljava/lang/String;");
+      uint16_t mStrBlank = cw.addMember(CP_Methodref, "java/lang/String", "isBlank", "()Z");
+      uint16_t mStrRep = cw.addMember(CP_Methodref, "java/lang/String", "repeat", "(I)Ljava/lang/String;");
+      uint16_t mStrLines = cw.addMember(CP_Methodref, "java/lang/String", "lines", "()Ljava/util/stream/Stream;");
+      uint16_t mStCnt = cw.addMember(CP_InterfaceMethodref, "java/util/stream/Stream", "count", "()J");
+      uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+      uint16_t cRe = cw.addClass("java/lang/RuntimeException");
+      uint16_t mReInit = cw.addMember(CP_Methodref, "java/lang/RuntimeException", "<init>", "(Ljava/lang/String;)V");
+      uint16_t mAddSup = cw.addMember(CP_Methodref, "java/lang/Throwable", "addSuppressed", "(Ljava/lang/Throwable;)V");
+      uint16_t mGetSup = cw.addMember(CP_Methodref, "java/lang/Throwable", "getSuppressed", "()[Ljava/lang/Throwable;");
+      uint16_t cMyTag = cw.addClass("MyTag");
+      uint16_t mClsIsAnno = cw.addMember(CP_Methodref, "java/lang/Class", "isAnnotationPresent", "(Ljava/lang/Class;)Z");
+      uint16_t mClsGetAnno = cw.addMember(CP_Methodref, "java/lang/Class", "getAnnotation", "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;");
+      uint16_t mTagRank = cw.addMember(CP_InterfaceMethodref, "MyTag", "rank", "()I");
+      uint16_t mBoxI = cw.addMember(CP_Methodref, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+      uint16_t sHi = cw.addString("hi"), sRecExp = cw.addString("RecPt[x=7, tag=hi]");
+      uint16_t sSp = cw.addString("  ab \t"), sAb3 = cw.addString("ababab"), sBlank = cw.addString(" \t\n ");
+      uint16_t sMulti = cw.addString("a\nb\r\nc");
+
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // acc = 0
+      // 1) Record equals, hashCode, toString
+      c.op2(0xbb, cRec);
+      c.put({0x59, 0x10, 7});
+      c.op2(0x13, sHi);
+      c.op2(0xb7, mRecInit);
+      c.put({0x4c});  // loc1 = p1
+      c.op2(0xbb, cRec);
+      c.put({0x59, 0x10, 7});
+      c.op2(0x13, sHi);
+      c.op2(0xb7, mRecInit);
+      c.put({0x4d});  // loc2 = p2
+      c.put({0x2b, 0x2c});
+      c.op2(0xb6, mRecEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});  // +10
+      c.put({0x2b});
+      c.op2(0xb6, mRecHc);
+      c.put({0x2c});
+      c.op2(0xb6, mRecHc);
+      c.put({0xa0, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});  // +10 -> 20
+      c.put({0x2b});
+      c.op2(0xb6, mRecTs);
+      c.op2(0x13, sRecExp);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});  // +10 -> 30
+
+      // 2) SwitchBootstraps.typeSwitch: String->0, Integer->1, RecPt->2, null->-1 -> (0+1+2-1)=+2 -> 32
+      c.op2(0x13, sHi);
+      c.put({0x03});
+      c.op2(0xba, idSw);
+      c.put({0x00, 0x00, 0x1a, 0x60, 0x3b});
+      c.put({0x10, 9});
+      c.op2(0xb8, mBoxI);
+      c.put({0x03});
+      c.op2(0xba, idSw);
+      c.put({0x00, 0x00, 0x1a, 0x60, 0x3b});
+      c.put({0x2b, 0x03});
+      c.op2(0xba, idSw);
+      c.put({0x00, 0x00, 0x1a, 0x60, 0x3b});
+      c.put({0x01, 0x03});
+      c.op2(0xba, idSw);
+      c.put({0x00, 0x00, 0x1a, 0x60, 0x3b});
+
+      // 3) Interface default method: ImplSub.val() via IfaceA == 25, superVal() == 10 (+35 -> 67)
+      c.op2(0xbb, cImpl);
+      c.put({0x59});
+      c.op2(0xb7, mImplInit);
+      c.put({0x59});
+      c.op2(0xb9, mIaVal);
+      c.put({0x01, 0x00, 0x1a, 0x60, 0x3b});
+      c.op2(0xb6, mSuperVal);
+      c.put({0x1a, 0x60, 0x3b});
+
+      // 4) String Java 11-15: strip().repeat(3) == "ababab" (+10), isBlank (+1), lines().count() == 3 (+3 -> 81)
+      c.op2(0x13, sSp);
+      c.op2(0xb6, mStrStrip);
+      c.put({0x06});
+      c.op2(0xb6, mStrRep);
+      c.op2(0x13, sAb3);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});
+      c.op2(0x13, sBlank);
+      c.op2(0xb6, mStrBlank);
+      c.put({0x1a, 0x60, 0x3b});
+      c.op2(0x13, sMulti);
+      c.op2(0xb6, mStrLines);
+      c.op2(0xb9, mStCnt);
+      c.put({0x01, 0x00, 0x88, 0x1a, 0x60, 0x3b});
+
+      // 5) Throwable.addSuppressed / getSuppressed (+1 -> 82)
+      c.op2(0xbb, cRe);
+      c.put({0x59});
+      c.op2(0x13, sHi);
+      c.op2(0xb7, mReInit);
+      c.put({0x59});
+      c.op2(0xbb, cRe);
+      c.put({0x59});
+      c.op2(0x13, sHi);
+      c.op2(0xb7, mReInit);
+      c.op2(0xb6, mAddSup);
+      c.op2(0xb6, mGetSup);
+      c.put({0xbe, 0x1a, 0x60, 0x3b});
+
+      // 6) RuntimeVisibleAnnotations: ModernTest.class.isAnnotationPresent(MyTag.class) (+1), getAnnotation(MyTag.class).rank() (+7 -> 90)
+      c.op2(0x13, cw.thisCls);
+      c.put({0x59});
+      c.op2(0x13, cMyTag);
+      c.op2(0xb6, mClsIsAnno);
+      c.put({0x1a, 0x60, 0x3b});
+      c.op2(0x13, cMyTag);
+      c.op2(0xb6, mClsGetAnno);
+      c.op2(0xb9, mTagRank);
+      c.put({0x01, 0x00, 0x1a, 0x60, 0x3b});
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 10, 4, std::move(c.b));
+      cw.addMethodAnno(0, "LMyTag;", {{uVal, 's', uOk}, {uRank, 'I', iSeven}});
+      auto b = cw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL ModernTest load\n"), 1;
+    }
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (!runInterpAndJit(rt, rt.findClass("ModernTest"), "run", "()I", 90))
+      return 1;
+    // Also verify Method.isAnnotationPresent directly
+    JClass* mc = rt.findClass("ModernTest");
+    JClass* tc = rt.findClass("MyTag");
+    if (mc->methods.empty() || !jvmFindAnnoInVec(mc->methods[0].annotations, tc))
+      return fprintf(stderr, "FAIL Method RuntimeVisibleAnnotations\n"), 1;
+    gHeap.freeAll();
+  }
+
+  // M6. Remaining edge-case coverage: Condition await/signal across threads, AtomicLong/Bool/Ref,
+  //     LinkedBlockingQueue, CompletableFuture.thenCompose/allOf, SwitchBootstraps.enumSwitch,
+  //     BigDecimal HALF_EVEN/FLOOR/CEILING/compareTo/equals, Adler32, Base64 URL, String.formatted,
+  //     Files.copy/move, Collectors.toMap/averagingDouble (interp + JIT)
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    auto colB = buildColorEnumClass();
+    if (!rt.loadBytes(colB.data(), colB.size()))
+      return 1;
+    ClassWriter cw("EdgeTest");
+    uint16_t mLmf = cw.addMember(CP_Methodref, "java/lang/invoke/LambdaMetafactory", "metafactory",
+                                 "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+                                 "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)"
+                                 "Ljava/lang/invoke/CallSite;");
+    uint16_t mhLmf = cw.addMethodHandle(6, mLmf);
+    uint16_t mhSig = cw.addMethodHandle(6, cw.addMember(CP_Methodref, "EdgeTest", "signaler",
+                                                        "(Ljava/util/concurrent/locks/ReentrantLock;"
+                                                        "Ljava/util/concurrent/locks/Condition;"
+                                                        "Ljava/util/concurrent/atomic/AtomicBoolean;)V"));
+    uint16_t bsmSig = cw.addBootstrapMethod(mhLmf, {cw.addMethodType("()V"), mhSig, cw.addMethodType("()V")});
+    uint16_t idSig = cw.addInvokeDynamic(bsmSig, "run",
+                                         "(Ljava/util/concurrent/locks/ReentrantLock;"
+                                         "Ljava/util/concurrent/locks/Condition;"
+                                         "Ljava/util/concurrent/atomic/AtomicBoolean;)Ljava/lang/Runnable;");
+    uint16_t mhComp = cw.addMethodHandle(6, cw.addMember(CP_Methodref, "EdgeTest", "composeNext", "(Ljava/lang/Integer;)Ljava/util/concurrent/CompletableFuture;"));
+    uint16_t bsmComp = cw.addBootstrapMethod(mhLmf, {cw.addMethodType("(Ljava/lang/Object;)Ljava/lang/Object;"), mhComp, cw.addMethodType("(Ljava/lang/Integer;)Ljava/util/concurrent/CompletableFuture;")});
+    uint16_t idComp = cw.addInvokeDynamic(bsmComp, "apply", "()Ljava/util/function/Function;");
+    uint16_t mEsBsm = cw.addMember(CP_Methodref, "java/lang/runtime/SwitchBootstraps", "enumSwitch",
+                                   "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)"
+                                   "Ljava/lang/invoke/CallSite;");
+    uint16_t mhEsBsm = cw.addMethodHandle(6, mEsBsm);
+    uint16_t bsmEsw = cw.addBootstrapMethod(mhEsBsm, {cw.addString("RED"), cw.addString("GREEN"), cw.addString("BLUE")});
+    uint16_t idEsw = cw.addInvokeDynamic(bsmEsw, "enumSwitch", "(LColor;I)I");
+
+    uint16_t cRl = cw.addClass("java/util/concurrent/locks/ReentrantLock");
+    uint16_t mRlInit = cw.addMember(CP_Methodref, "java/util/concurrent/locks/ReentrantLock", "<init>", "()V");
+    uint16_t mRlLock = cw.addMember(CP_Methodref, "java/util/concurrent/locks/ReentrantLock", "lock", "()V");
+    uint16_t mRlUnlock = cw.addMember(CP_Methodref, "java/util/concurrent/locks/ReentrantLock", "unlock", "()V");
+    uint16_t mRlNewCond = cw.addMember(CP_Methodref, "java/util/concurrent/locks/ReentrantLock", "newCondition", "()Ljava/util/concurrent/locks/Condition;");
+    uint16_t mCondAwait = cw.addMember(CP_InterfaceMethodref, "java/util/concurrent/locks/Condition", "await", "()V");
+    uint16_t mCondSig = cw.addMember(CP_InterfaceMethodref, "java/util/concurrent/locks/Condition", "signal", "()V");
+    uint16_t cAb = cw.addClass("java/util/concurrent/atomic/AtomicBoolean");
+    uint16_t mAbInit = cw.addMember(CP_Methodref, "java/util/concurrent/atomic/AtomicBoolean", "<init>", "(Z)V");
+    uint16_t mAbGet = cw.addMember(CP_Methodref, "java/util/concurrent/atomic/AtomicBoolean", "get", "()Z");
+    uint16_t mAbSet = cw.addMember(CP_Methodref, "java/util/concurrent/atomic/AtomicBoolean", "set", "(Z)V");
+    uint16_t cAl = cw.addClass("java/util/concurrent/atomic/AtomicLong");
+    uint16_t mAlInit = cw.addMember(CP_Methodref, "java/util/concurrent/atomic/AtomicLong", "<init>", "(J)V");
+    uint16_t mAlAdd = cw.addMember(CP_Methodref, "java/util/concurrent/atomic/AtomicLong", "addAndGet", "(J)J");
+    uint16_t cAr = cw.addClass("java/util/concurrent/atomic/AtomicReference");
+    uint16_t mArInit = cw.addMember(CP_Methodref, "java/util/concurrent/atomic/AtomicReference", "<init>", "(Ljava/lang/Object;)V");
+    uint16_t mArCas = cw.addMember(CP_Methodref, "java/util/concurrent/atomic/AtomicReference", "compareAndSet", "(Ljava/lang/Object;Ljava/lang/Object;)Z");
+    uint16_t cLbq = cw.addClass("java/util/concurrent/LinkedBlockingQueue");
+    uint16_t mLbqInit = cw.addMember(CP_Methodref, "java/util/concurrent/LinkedBlockingQueue", "<init>", "()V");
+    uint16_t mLbqOffer = cw.addMember(CP_Methodref, "java/util/concurrent/LinkedBlockingQueue", "offer", "(Ljava/lang/Object;)Z");
+    uint16_t mLbqPoll = cw.addMember(CP_Methodref, "java/util/concurrent/LinkedBlockingQueue", "poll", "()Ljava/lang/Object;");
+    uint16_t cTh = cw.addClass("java/lang/Thread");
+    uint16_t mThInit = cw.addMember(CP_Methodref, "java/lang/Thread", "<init>", "(Ljava/lang/Runnable;)V");
+    uint16_t mThStart = cw.addMember(CP_Methodref, "java/lang/Thread", "start", "()V");
+    uint16_t mThJoin = cw.addMember(CP_Methodref, "java/lang/Thread", "join", "()V");
+    uint16_t cCf = cw.addClass("java/util/concurrent/CompletableFuture");
+    uint16_t mCfComp = cw.addMember(CP_Methodref, "java/util/concurrent/CompletableFuture", "completedFuture", "(Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;");
+    uint16_t mCfThenComp = cw.addMember(CP_Methodref, "java/util/concurrent/CompletableFuture", "thenCompose", "(Ljava/util/function/Function;)Ljava/util/concurrent/CompletableFuture;");
+    uint16_t mCfAll = cw.addMember(CP_Methodref, "java/util/concurrent/CompletableFuture", "allOf", "([Ljava/util/concurrent/CompletableFuture;)Ljava/util/concurrent/CompletableFuture;");
+    uint16_t mCfGet = cw.addMember(CP_Methodref, "java/util/concurrent/CompletableFuture", "get", "()Ljava/lang/Object;");
+    uint16_t fColGreen = cw.addMember(CP_Fieldref, "Color", "GREEN", "LColor;");
+    uint16_t cBd = cw.addClass("java/math/BigDecimal");
+    uint16_t mBdInit = cw.addMember(CP_Methodref, "java/math/BigDecimal", "<init>", "(Ljava/lang/String;)V");
+    uint16_t mBdScale = cw.addMember(CP_Methodref, "java/math/BigDecimal", "setScale", "(ILjava/math/RoundingMode;)Ljava/math/BigDecimal;");
+    uint16_t mBdCmp = cw.addMember(CP_Methodref, "java/math/BigDecimal", "compareTo", "(Ljava/math/BigDecimal;)I");
+    uint16_t mBdEq = cw.addMember(CP_Methodref, "java/math/BigDecimal", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t mBdStr = cw.addMember(CP_Methodref, "java/math/BigDecimal", "toPlainString", "()Ljava/lang/String;");
+    uint16_t fRmHe = cw.addMember(CP_Fieldref, "java/math/RoundingMode", "HALF_EVEN", "Ljava/math/RoundingMode;");
+    uint16_t cAdl = cw.addClass("java/util/zip/Adler32");
+    uint16_t mAdlInit = cw.addMember(CP_Methodref, "java/util/zip/Adler32", "<init>", "()V");
+    uint16_t mAdlUpd = cw.addMember(CP_Methodref, "java/util/zip/Adler32", "update", "([B)V");
+    uint16_t mAdlVal = cw.addMember(CP_Methodref, "java/util/zip/Adler32", "getValue", "()J");
+    uint16_t mUrlEnc = cw.addMember(CP_Methodref, "java/util/Base64", "getUrlEncoder", "()Ljava/util/Base64$Encoder;");
+    uint16_t mUrlDec = cw.addMember(CP_Methodref, "java/util/Base64", "getUrlDecoder", "()Ljava/util/Base64$Decoder;");
+    uint16_t mEncStr = cw.addMember(CP_Methodref, "java/util/Base64$Encoder", "encodeToString", "([B)Ljava/lang/String;");
+    uint16_t mDecStr = cw.addMember(CP_Methodref, "java/util/Base64$Decoder", "decode", "(Ljava/lang/String;)[B");
+    uint16_t mStrFmt = cw.addMember(CP_Methodref, "java/lang/String", "formatted", "([Ljava/lang/Object;)Ljava/lang/String;");
+    uint16_t mStrBytes = cw.addMember(CP_Methodref, "java/lang/String", "getBytes", "()[B");
+    uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t mBoxI = cw.addMember(CP_Methodref, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+    uint16_t mUnboxI = cw.addMember(CP_Methodref, "java/lang/Integer", "intValue", "()I");
+    uint16_t cObj = cw.addClass("java/lang/Object");
+    uint16_t sA = cw.addString("a"), sB = cw.addString("b");
+    uint16_t sBd25 = cw.addString("2.5"), sBd2 = cw.addString("2"), sBd10 = cw.addString("1.0"), sBd100 = cw.addString("1.00");
+    uint16_t sWiki = cw.addString("Wikipedia"), sFmt = cw.addString("n=%d"), sFmtExp = cw.addString("n=42");
+
+    {
+      // signaler(lock, cond, flag): lock; flag.set(true); cond.signal(); unlock
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb6, mRlLock);
+      c.put({0x2c, 0x04});
+      c.op2(0xb6, mAbSet);
+      c.put({0x2b});
+      c.op2(0xb9, mCondSig);
+      c.put({0x01, 0x00, 0x2a});
+      c.op2(0xb6, mRlUnlock);
+      c.put({0xb1});
+      cw.addMethod(0x0009, "signaler",
+                   "(Ljava/util/concurrent/locks/ReentrantLock;"
+                   "Ljava/util/concurrent/locks/Condition;"
+                   "Ljava/util/concurrent/atomic/AtomicBoolean;)V",
+                   4, 3, std::move(c.b));
+    }
+    {
+      // composeNext(x) -> CompletableFuture.completedFuture(x + 5)
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb6, mUnboxI);
+      c.put({0x08, 0x60});
+      c.op2(0xb8, mBoxI);
+      c.op2(0xb8, mCfComp);
+      c.put({0xb0});
+      cw.addMethod(0x0009, "composeNext", "(Ljava/lang/Integer;)Ljava/util/concurrent/CompletableFuture;", 3, 1, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // acc = 0 (loc0)
+      // 1) ReentrantLock + Condition await/signal across thread (+10)
+      c.op2(0xbb, cRl);
+      c.put({0x59});
+      c.op2(0xb7, mRlInit);
+      c.put({0x4c});  // loc1 = lock
+      c.put({0x2b});
+      c.op2(0xb6, mRlNewCond);
+      c.put({0x4d});  // loc2 = cond
+      c.op2(0xbb, cAb);
+      c.put({0x59, 0x03});
+      c.op2(0xb7, mAbInit);
+      c.put({0x4e});  // loc3 = ready
+      c.put({0x2b});
+      c.op2(0xb6, mRlLock);
+      c.op2(0xbb, cTh);
+      c.put({0x59, 0x2b, 0x2c, 0x2d});
+      c.op2(0xba, idSig);
+      c.put({0x00, 0x00});
+      c.op2(0xb7, mThInit);
+      c.put({0x3a, 4, 0x19, 4});
+      c.op2(0xb6, mThStart);
+      size_t lpW = c.b.size();
+      c.put({0x2d});
+      c.op2(0xb6, mAbGet);
+      size_t brW = c.br(0x9a);
+      c.put({0x2c});
+      c.op2(0xb9, mCondAwait);
+      c.put({0x01, 0x00});
+      c.patchBr(c.br(0xa7), lpW);
+      c.patchBr(brW, c.b.size());
+      c.put({0x2b});
+      c.op2(0xb6, mRlUnlock);
+      c.put({0x19, 4});
+      c.op2(0xb6, mThJoin);
+      c.put({0x2d});
+      c.op2(0xb6, mAbGet);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});
+
+      // 2) AtomicLong(10).addAndGet(5)=15 + AtomicReference("a").compareAndSet("a","b")=1 + LinkedBlockingQueue offer/poll(7)=7 (+23 -> 33)
+      c.op2(0xbb, cAl);
+      c.put({0x59, 0x10, 10, 0x85});
+      c.op2(0xb7, mAlInit);
+      c.put({0x08, 0x85});
+      c.op2(0xb6, mAlAdd);
+      c.put({0x88, 0x1a, 0x60, 0x3b});
+      c.op2(0xbb, cAr);
+      c.put({0x59});
+      c.op2(0x13, sA);
+      c.op2(0xb7, mArInit);
+      c.op2(0x13, sA);
+      c.op2(0x13, sB);
+      c.op2(0xb6, mArCas);
+      c.put({0x1a, 0x60, 0x3b});
+      c.op2(0xbb, cLbq);
+      c.put({0x59});
+      c.op2(0xb7, mLbqInit);
+      c.put({0x59, 0x10, 7});
+      c.op2(0xb8, mBoxI);
+      c.op2(0xb6, mLbqOffer);
+      c.put({0x57});
+      c.op2(0xb6, mLbqPoll);
+      c.op2(0xb6, mUnboxI);
+      c.put({0x1a, 0x60, 0x3b});
+
+      // 3) CompletableFuture.completedFuture(10).thenCompose(+5) + allOf -> 15 (+15 -> 48)
+      c.put({0x10, 10});
+      c.op2(0xb8, mBoxI);
+      c.op2(0xb8, mCfComp);
+      c.op2(0xba, idComp);
+      c.put({0x00, 0x00});
+      c.op2(0xb6, mCfThenComp);
+      c.put({0x3a, 5});  // loc5 = cf
+      c.put({0x04});
+      c.op2(0xbd, cCf);
+      c.put({0x59, 0x03, 0x19, 5, 0x53});
+      c.op2(0xb8, mCfAll);
+      c.op2(0xb6, mCfGet);
+      c.put({0x57, 0x19, 5});
+      c.op2(0xb6, mCfGet);
+      c.op2(0xb6, mUnboxI);
+      c.put({0x1a, 0x60, 0x3b});
+
+      // 4) SwitchBootstraps.enumSwitch(Color.GREEN, 0) == 1 (+1 -> 49)
+      c.op2(0xb2, fColGreen);
+      c.put({0x03});
+      c.op2(0xba, idEsw);
+      c.put({0x00, 0x00, 0x1a, 0x60, 0x3b});
+
+      // 5) BigDecimal HALF_EVEN("2.5" -> "2") (+10), compareTo("1.0","1.00")==0 && !equals (+10 -> 69)
+      c.op2(0xbb, cBd);
+      c.put({0x59});
+      c.op2(0x13, sBd25);
+      c.op2(0xb7, mBdInit);
+      c.put({0x03});
+      c.op2(0xb2, fRmHe);
+      c.op2(0xb6, mBdScale);
+      c.op2(0xb6, mBdStr);
+      c.op2(0x13, sBd2);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});
+      c.op2(0xbb, cBd);
+      c.put({0x59});
+      c.op2(0x13, sBd10);
+      c.op2(0xb7, mBdInit);
+      c.put({0x3a, 4});
+      c.op2(0xbb, cBd);
+      c.put({0x59});
+      c.op2(0x13, sBd100);
+      c.op2(0xb7, mBdInit);
+      c.put({0x3a, 5});
+      c.put({0x19, 4, 0x19, 5});
+      c.op2(0xb6, mBdCmp);
+      size_t brBd1 = c.br(0x9a);
+      c.put({0x19, 4, 0x19, 5});
+      c.op2(0xb6, mBdEq);
+      size_t brBd2 = c.br(0x9a);
+      c.put({0x1a, 0x10, 10, 0x60, 0x3b});
+      c.patchBr(brBd1, c.b.size());
+      c.patchBr(brBd2, c.b.size());
+
+      // 6) Adler32("Wikipedia") == 0x11E60398 (+10 -> 79)
+      c.op2(0xbb, cAdl);
+      c.put({0x59});
+      c.op2(0xb7, mAdlInit);
+      c.put({0x59});
+      c.op2(0x13, sWiki);
+      c.op2(0xb6, mStrBytes);
+      c.op2(0xb6, mAdlUpd);
+      c.op2(0xb6, mAdlVal);
+      c.put({0x88});
+      uint16_t kAdl = cw.addInt(0x11E60398);
+      c.op2(0x13, kAdl);
+      c.put({0xa0, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+
+      // 7) Base64 URL round-trip ("Wikipedia" len=9) (+9) + String.formatted("n=%d", 42) == "n=42" (+10 -> 98)
+      c.op2(0xb8, mUrlDec);
+      c.op2(0xb8, mUrlEnc);
+      c.op2(0x13, sWiki);
+      c.op2(0xb6, mStrBytes);
+      c.op2(0xb6, mEncStr);
+      c.op2(0xb6, mDecStr);
+      c.put({0xbe, 0x1a, 0x60, 0x3b});
+      c.op2(0x13, sFmt);
+      c.put({0x04});
+      c.op2(0xbd, cObj);
+      c.put({0x59, 0x03, 0x10, 42});
+      c.op2(0xb8, mBoxI);
+      c.put({0x53});
+      c.op2(0xb6, mStrFmt);
+      c.op2(0x13, sFmtExp);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 10, 6, std::move(c.b));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL EdgeTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (!runInterpAndJit(rt, rt.findClass("EdgeTest"), "run", "()I", 98))
+      return 1;
+    gHeap.freeAll();
+  }
+  return 0;
+}
+
 static int runSelfTest(bool bench, bool verifyIr, bool dumpIr) {
   JvmRuntime rt;
   initRuntimeStreams(rt);
@@ -2345,6 +4039,9 @@ static int runSelfTest(bool bench, bool verifyIr, bool dumpIr) {
     if (runCoreFeatureTests(verifyIr, dumpIr) != 0)
       return 1;
     printf("CORE FEATURE TESTS PASSED (JAR/DEFLATE, threads/sync/wait-notify, reflection/LineNumberTable, java.io, collections/BigInteger/regex, JIT try/catch)\n");
+    if (runModernJavaFeatureTests(verifyIr, dumpIr) != 0)
+      return 1;
+    printf("MODERN JAVA TESTS PASSED (streams/collectors, concurrent/executors/CompletableFuture, NIO/ByteBuffer, java.time, BigDecimal/collections/GZIP, record/switch/defaults/String11+/suppressed/annotations)\n");
   }
   return 0;
 }
