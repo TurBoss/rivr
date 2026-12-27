@@ -2010,7 +2010,7 @@ static int runCoreFeatureTests(bool verifyIr, bool dumpIr = false) {
                1;
     // Verify addBuiltinField natural alignment matches C++ J*Fields structs.
     if (rt.clsItr->fields[2].offset != sizeof(JHeader) + offsetof(JItrFields, len) ||
-        rt.clsHashMap->fields[5].offset != sizeof(JHeader) + offsetof(JHashMapFields, used) ||
+        rt.clsHashMap->fields[4].offset != sizeof(JHeader) + offsetof(JHashMapFields, used) ||
         rt.clsPattern->fields[2].offset != sizeof(JHeader) + offsetof(JPatternFields, prog) ||
         rt.clsMatcher->fields[5].offset != sizeof(JHeader) + offsetof(JMatcherFields, matched))
       return fprintf(stderr, "FAIL builtin field alignment mismatch\n"), 1;
@@ -7241,6 +7241,799 @@ static int runCore3Tests(bool verifyIr, bool dumpIr) {
   return 0;
 }
 
+// Regression & verification tests for String/StringBuilder/HashMap fast paths, strided & bit-shift BCE,
+// dominator-tree non-null propagation, dynamic-length small array bump-alloc, FP/>6-arg callJitFn,
+// and direct/CHA/inline fast paths inside try blocks.
+static int runJvmGapOptTests(bool verifyIr, bool dumpIr) {
+  auto runInterpAndJit = [&](JvmRuntime& rt, JClass* cls, const char* mn, const char* md, int32_t expected) -> bool {
+    JMethod* m = rt.findMethod(cls, mn, md);
+    if (!m || !m->jitFn)
+      return fprintf(stderr, "FAIL %s.%s not JIT-compiled\n", cls->name.c_str(), mn), false;
+    bool sv = rt.jitEnabled;
+    rt.jitEnabled = false;
+    int32_t iv = interpret(rt, *cls, *m, {}).i();
+    rt.jitEnabled = sv;
+    int32_t jv = (int32_t)((intptr_t (*)())m->jitFn)();
+    if (iv != expected || jv != expected)
+      return fprintf(stderr, "FAIL %s.%s: interp=%d jit=%d expected=%d\n", cls->name.c_str(), mn, iv, jv, expected), false;
+    return true;
+  };
+  // 1. Cached String.hashCode + inline String.charAt/equals + StringBuilder.append(char)/setLength + Compact HashMap
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    ClassWriter cw("GapStrHmTest", "java/lang/Object");
+    uint16_t sHello = cw.addString("hello"), sWorld = cw.addString("world"), sHell = cw.addString("hell"), sEmpty = cw.addString("");
+    uint16_t sKey1 = cw.addString("alpha"), sKey2 = cw.addString("beta"), sMiss = cw.addString("gamma"), sSub = cw.addString("xxalphayy");
+    uint16_t cStr = cw.addClass("java/lang/String"), cSb = cw.addClass("java/lang/StringBuilder"), cHm = cw.addClass("java/util/HashMap");
+    uint16_t cSioobe = cw.addClass("java/lang/StringIndexOutOfBoundsException");
+    uint16_t mStrInit = cw.addMember(CP_Methodref, "java/lang/String", "<init>", "(Ljava/lang/String;)V");
+    uint16_t mStrHash = cw.addMember(CP_Methodref, "java/lang/String", "hashCode", "()I");
+    uint16_t mStrCharAt = cw.addMember(CP_Methodref, "java/lang/String", "charAt", "(I)C");
+    uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t mStrSub = cw.addMember(CP_Methodref, "java/lang/String", "substring", "(II)Ljava/lang/String;");
+    uint16_t mIntVal = cw.addMember(CP_Methodref, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+    uint16_t mIntUnbox = cw.addMember(CP_Methodref, "java/lang/Integer", "intValue", "()I");
+    uint16_t mSbInit = cw.addMember(CP_Methodref, "java/lang/StringBuilder", "<init>", "()V");
+    uint16_t mSbAppC = cw.addMember(CP_Methodref, "java/lang/StringBuilder", "append", "(C)Ljava/lang/StringBuilder;");
+    uint16_t mSbLen = cw.addMember(CP_Methodref, "java/lang/StringBuilder", "length", "()I");
+    uint16_t mSbSetLen = cw.addMember(CP_Methodref, "java/lang/StringBuilder", "setLength", "(I)V");
+    uint16_t mSbCharAt = cw.addMember(CP_Methodref, "java/lang/StringBuilder", "charAt", "(I)C");
+    uint16_t mSbToStr = cw.addMember(CP_Methodref, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;");
+    uint16_t mHmInit = cw.addMember(CP_Methodref, "java/util/HashMap", "<init>", "()V");
+    uint16_t mHmPut = cw.addMember(CP_Methodref, "java/util/HashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mHmGet = cw.addMember(CP_Methodref, "java/util/HashMap", "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mHmRem = cw.addMember(CP_Methodref, "java/util/HashMap", "remove", "(Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mHmSize = cw.addMember(CP_Methodref, "java/util/HashMap", "size", "()I");
+    uint16_t mHmEmpty = cw.addMember(CP_Methodref, "java/util/HashMap", "isEmpty", "()Z");
+    uint16_t mMapGet = cw.addMember(CP_InterfaceMethodref, "java/util/Map", "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mMapSize = cw.addMember(CP_InterfaceMethodref, "java/util/Map", "size", "()I");
+    {
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      // loc0=score, loc1=s1("hello"), loc2=sBox(new String("hello")), loc3=sb, loc4=hm, loc5=i
+      c.put({0x03, 0x3b});  // score = 0
+      c.op2(0x13, sHello);
+      c.put({0x4c});  // loc1 = "hello"
+      c.op2(0xbb, cStr);
+      c.put({0x59, 0x2b});
+      c.op2(0xb7, mStrInit);
+      c.put({0x4d});  // loc2 = new String("hello") (HK_STRING_BOX)
+
+      // 1a. Cached hashCode: first call computes, second call hits cache; boxed matches flat; empty == 0 -> +10
+      c.put({0x2b});
+      c.op2(0xb6, mStrHash);
+      c.put({0x2b});
+      c.op2(0xb6, mStrHash);
+      size_t brH1 = c.br(0xa0);
+      c.put({0x2b});
+      c.op2(0xb6, mStrHash);
+      c.put({0x2c});
+      c.op2(0xb6, mStrHash);
+      size_t brH2 = c.br(0xa0);
+      c.op2(0x13, sEmpty);
+      c.op2(0xb6, mStrHash);
+      size_t brH3 = c.br(0x9a);
+      c.put({0x84, 0, 10});
+      c.patchBr(brH1, c.b.size());
+      c.patchBr(brH2, c.b.size());
+      c.patchBr(brH3, c.b.size());
+
+      // 1b. Inline charAt: sum("hello") == 532, sBox.charAt(1) == 'e' (101), OOB throws SIOOBE -> +15
+      c.put({0x03, 0x36, 6, 0x03, 0x36, 5});  // loc6=sum=0, loc5=i=0
+      size_t lpC = c.b.size();
+      c.put({0x15, 5, 0x08});  // i < 5
+      size_t brCE = c.br(0xa2);
+      c.put({0x15, 6, 0x2b, 0x15, 5});
+      c.op2(0xb6, mStrCharAt);
+      c.put({0x60, 0x36, 6, 0x84, 5, 1});
+      c.patchBr(c.br(0xa7), lpC);
+      c.patchBr(brCE, c.b.size());
+      c.put({0x15, 6, 0x11, 0x02, 0x14});  // 532
+      size_t brC1 = c.br(0xa0);
+      c.put({0x2c, 0x04});
+      c.op2(0xb6, mStrCharAt);
+      c.put({0x10, 'e'});
+      size_t brC2 = c.br(0xa0);
+      c.put({0x84, 0, 10});
+      c.patchBr(brC1, c.b.size());
+      c.patchBr(brC2, c.b.size());
+      uint16_t t0 = (uint16_t)c.b.size();
+      c.put({0x2b, 0x10, 99});
+      c.op2(0xb6, mStrCharAt);
+      c.put({0x57});
+      uint16_t e0 = (uint16_t)c.b.size();
+      size_t brC3 = c.br(0xa7);
+      uint16_t h0 = (uint16_t)c.b.size();
+      c.put({0x57, 0x84, 0, 5});
+      c.patchBr(brC3, c.b.size());
+      ex.push_back({t0, e0, h0, cSioobe});
+
+      // 1c. Inline String.equals: ptr-eq, null, non-String, diff-len, cached-hash-mismatch, equal-boxed -> +20
+      c.put({0x2b, 0x2b});
+      c.op2(0xb6, mStrEq);  // 1
+      c.put({0x2b, 0x01});
+      c.op2(0xb6, mStrEq);  // 0
+      c.put({0x64});        // 1 - 0 = 1
+      c.put({0x2b, 0x04});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mStrEq);  // 0
+      c.put({0x64});        // 1
+      c.put({0x2b});
+      c.op2(0x13, sHell);
+      c.op2(0xb6, mStrEq);  // 0
+      c.put({0x64});        // 1
+      // Pre-hash "world" so both "hello" and "world" have non-zero cached hashes -> fast hash-mismatch reject!
+      c.op2(0x13, sWorld);
+      c.op2(0xb6, mStrHash);
+      c.put({0x57, 0x2b});
+      c.op2(0x13, sWorld);
+      c.op2(0xb6, mStrEq);  // 0
+      c.put({0x64});        // 1
+      c.put({0x2b, 0x2c});
+      c.op2(0xb6, mStrEq);  // 1 (boxed equals flat)
+      c.put({0x60});        // 2
+      c.put({0x05});
+      size_t brEq = c.br(0xa0);
+      c.put({0x84, 0, 20});
+      c.patchBr(brEq, c.b.size());
+
+      // 1d. Inline StringBuilder.append(char) across growth (>32), length, charAt, setLength(0), toString -> +20
+      c.op2(0xbb, cSb);
+      c.put({0x59});
+      c.op2(0xb7, mSbInit);
+      c.put({0x4e});  // loc3 = sb
+      c.put({0x03, 0x36, 5});
+      size_t lpSb = c.b.size();
+      c.put({0x15, 5, 0x10, 40});
+      size_t brSbE = c.br(0xa2);
+      c.put({0x2d, 0x10, 'a', 0x15, 5, 0x10, 26, 0x70, 0x60, 0x92});
+      c.op2(0xb6, mSbAppC);
+      c.put({0x57, 0x84, 5, 1});
+      c.patchBr(c.br(0xa7), lpSb);
+      c.patchBr(brSbE, c.b.size());
+      c.put({0x2d});
+      c.op2(0xb6, mSbLen);
+      c.put({0x10, 40});
+      size_t brSb1 = c.br(0xa0);
+      c.put({0x2d, 0x10, 26});
+      c.op2(0xb6, mSbCharAt);
+      c.put({0x10, 'a'});
+      size_t brSb2 = c.br(0xa0);
+      c.put({0x2d, 0x03});
+      c.op2(0xb6, mSbSetLen);  // setLength(0) fast path
+      c.put({0x2d, 0x10, 'Z'});
+      c.op2(0xb6, mSbAppC);
+      c.op2(0xb6, mSbToStr);
+      c.put({0x03});
+      c.op2(0xb6, mStrCharAt);
+      c.put({0x10, 'Z'});
+      size_t brSb3 = c.br(0xa0);
+      c.put({0x84, 0, 20});
+      c.patchBr(brSb1, c.b.size());
+      c.patchBr(brSb2, c.b.size());
+      c.patchBr(brSb3, c.b.size());
+
+      // 1e. Compact HashMap + inline HashMap.get / Map.get / size / isEmpty / tombstone / Integer keys -> +35 (total 100)
+      c.op2(0xbb, cHm);
+      c.put({0x59});
+      c.op2(0xb7, mHmInit);
+      c.put({0x3a, 4});  // loc4 = hm
+      c.put({0x19, 4});
+      c.op2(0xb6, mHmEmpty);  // 1
+      size_t brHm0 = c.br(0x99);
+      c.put({0x19, 4});
+      c.op2(0x13, sKey1);
+      c.put({0x10, 11});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHmPut);
+      c.put({0x57});
+      c.put({0x19, 4});
+      c.op2(0x13, sKey2);
+      c.put({0x10, 22});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHmPut);
+      c.put({0x57});
+      c.put({0x19, 4, 0x11, 0x01, 0xf4});  // key = Integer.valueOf(500) (uncached)
+      c.op2(0xb8, mIntVal);
+      c.put({0x10, 33});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHmPut);
+      c.put({0x57});
+      c.put({0x19, 4, 0x01, 0x10, 44});  // null key -> 44
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHmPut);
+      c.put({0x57});
+      // Get via pointer-equal cached-hash String key (11)
+      c.put({0x19, 4});
+      c.op2(0x13, sKey1);
+      c.op2(0xb6, mHmGet);
+      c.op2(0xb6, mIntUnbox);
+      // Get via fresh substring("xxalphayy", 2, 7) == "alpha" (11)
+      c.put({0x19, 4});
+      c.op2(0x13, sSub);
+      c.put({0x05, 0x10, 7});
+      c.op2(0xb6, mStrSub);
+      c.op2(0xb9, mMapGet);
+      c.put({0x02, 0x00});
+      c.op2(0xb6, mIntUnbox);
+      c.put({0x60});  // 22
+      // Get via fresh Integer.valueOf(500) (33)
+      c.put({0x19, 4, 0x11, 0x01, 0xf4});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHmGet);
+      c.op2(0xb6, mIntUnbox);
+      c.put({0x60});  // 55
+      // Get via null key (44)
+      c.put({0x19, 4, 0x01});
+      c.op2(0xb6, mHmGet);
+      c.op2(0xb6, mIntUnbox);
+      c.put({0x60, 0x36, 6});  // loc6 = 99
+      // Miss returns null
+      c.put({0x19, 4});
+      c.op2(0x13, sMiss);
+      c.op2(0xb6, mHmGet);
+      size_t brHmMiss = c.br(0xc7);
+      // Remove "beta" (tombstone), verify size() == 3 via HashMap.size and Map.size
+      c.put({0x19, 4});
+      c.op2(0x13, sKey2);
+      c.op2(0xb6, mHmRem);
+      c.put({0x57, 0x15, 6, 0x19, 4});
+      c.op2(0xb6, mHmSize);
+      c.put({0x19, 4});
+      c.op2(0xb9, mMapSize);
+      c.put({0x01, 0x00, 0x60});  // 6
+      c.put({0x60});              // 99 + 6 = 105
+      c.put({0x10, 105});
+      size_t brHmVal = c.br(0xa0);
+      c.put({0x84, 0, 35});
+      c.patchBr(brHm0, c.b.size());
+      c.patchBr(brHmMiss, c.b.size());
+      c.patchBr(brHmVal, c.b.size());
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 10, 8, std::move(c.b), std::move(ex));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL GapStrHmTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (!runInterpAndJit(rt, rt.findClass("GapStrHmTest"), "run", "()I", 100))
+      return 1;
+    // Also verify cached hash was actually stored on interned "hello"
+    JHeader* hStr = jvmInternString("hello");
+    if (*(const int32_t*)(hStr + 1) != 99162322)
+      return fprintf(stderr, "FAIL cached String hash: got=%d expected=99162322\n", *(const int32_t*)(hStr + 1)), 1;
+    gHeap.freeAll();
+  }
+
+  // 2. Broadened BCE: bit-sieve (flags[j >>> 5] |= 1 << (j & 31) with dup2 & j += i),
+  //    strided upward/downward (i += step, i -= step), and left-shifted (a[i << 1], a[(i << 1) + 1]).
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    ClassWriter cw("GapBceTest", "java/lang/Object");
+    uint16_t cAioobe = cw.addClass("java/lang/ArrayIndexOutOfBoundsException");
+    uint16_t mScaled = cw.addMember(CP_Methodref, "GapBceTest", "scaledSum", "([DI)D");
+    {  // bitSieve(int n) -> count primes < n using int[] bitset & strided inner loop
+      ByteBuf c;
+      // loc0=n, loc1=flags(int[]), loc2=i, loc3=j, loc4=cnt
+      c.put({0x1a, 0x08, 0x7c, 0x04, 0x60, 0xbc, 10, 0x4c});  // flags = new int[(n >>> 5) + 1]
+      c.put({0x03, 0x36, 4, 0x05, 0x3d});                     // cnt = 0; i = 2
+      size_t lpOut = c.b.size();
+      c.put({0x1c, 0x1a});
+      size_t brOut = c.br(0xa2);  // if i >= n exit
+      // if ((flags[i >>> 5] & (1 << (i & 31))) == 0)
+      c.put({0x2b, 0x1c, 0x08, 0x7c, 0x2e, 0x04, 0x1c, 0x10, 31, 0x7e, 0x78, 0x7e});
+      size_t brComp = c.br(0x9a);
+      c.put({0x84, 4, 1});              // cnt++
+      c.put({0x1c, 0x1c, 0x60, 0x3e});  // j = i + i
+      size_t lpIn = c.b.size();
+      c.put({0x1d, 0x1a});
+      size_t brIn = c.br(0xa2);  // if j >= n break
+      // flags[j >>> 5] |= 1 << (j & 31)  (uses dup2!)
+      c.put({0x2b, 0x1d, 0x08, 0x7c, 0x5c, 0x2e, 0x04, 0x1d, 0x10, 31, 0x7e, 0x78, 0x80, 0x4f});
+      c.put({0x1d, 0x1c, 0x60, 0x3e});  // j += i
+      c.patchBr(c.br(0xa7), lpIn);
+      c.patchBr(brIn, c.b.size());
+      c.patchBr(brComp, c.b.size());
+      c.put({0x84, 2, 1});  // i++
+      c.patchBr(c.br(0xa7), lpOut);
+      c.patchBr(brOut, c.b.size());
+      c.put({0x15, 4, 0xac});
+      cw.addMethod(0x0009, "bitSieve", "(I)I", 6, 5, std::move(c.b));
+    }
+    {  // stridedSum(int[] a, int step) -> upward (i += step) + downward (i -= step)
+      ByteBuf c;
+      // loc0=a, loc1=step, loc2=sum, loc3=i
+      c.put({0x03, 0x3d, 0x03, 0x3e});
+      size_t lp1 = c.b.size();
+      c.put({0x1d, 0x2a, 0xbe});
+      size_t br1 = c.br(0xa2);
+      c.put({0x1c, 0x2a, 0x1d, 0x2e, 0x60, 0x3d});
+      c.put({0x1d, 0x1b, 0x60, 0x3e});  // i += step
+      c.patchBr(c.br(0xa7), lp1);
+      c.patchBr(br1, c.b.size());
+      c.put({0x2a, 0xbe, 0x04, 0x64, 0x3e});  // i = a.length - 1
+      size_t lp2 = c.b.size();
+      c.put({0x1d});
+      size_t br2 = c.br(0x9b);  // if i < 0 break
+      c.put({0x1c, 0x2a, 0x1d, 0x2e, 0x60, 0x3d});
+      c.put({0x1d, 0x1b, 0x64, 0x3e});  // i -= step
+      c.patchBr(c.br(0xa7), lp2);
+      c.patchBr(br2, c.b.size());
+      c.put({0x1c, 0xac});
+      cw.addMethod(0x0009, "stridedSum", "([II)I", 5, 4, std::move(c.b));
+    }
+    {  // scaledSum(double[] a, int n) -> sum_{i=0..n-1} (a[i << 1] + a[(i << 1) + 1])
+      ByteBuf c;
+      // loc0=a, loc1=n, loc2..3=sum(double), loc4=i
+      c.put({0x0e, 0x49, 0x03, 0x36, 4});
+      size_t lp = c.b.size();
+      c.put({0x15, 4, 0x1b});
+      size_t br = c.br(0xa2);
+      c.put({0x28, 0x2a, 0x15, 4, 0x04, 0x78, 0x31, 0x63});        // sum += a[i << 1]
+      c.put({0x2a, 0x15, 4, 0x04, 0x78, 0x04, 0x60, 0x31, 0x63});  // sum += a[(i << 1) + 1]
+      c.put({0x49, 0x84, 4, 1});
+      c.patchBr(c.br(0xa7), lp);
+      c.patchBr(br, c.b.size());
+      c.put({0x28, 0xaf});
+      cw.addMethod(0x0009, "scaledSum", "([DI)D", 6, 5, std::move(c.b));
+    }
+    {  // oobGuardTest(): verify scaledSum on too-short array still throws AIOOBE!
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      c.put({0x07, 0xbc, 7, 0x4b});  // double[4]
+      uint16_t t0 = (uint16_t)c.b.size();
+      c.put({0x2a, 0x06});  // n = 3 -> accesses index 5 >= 4!
+      c.op2(0xb8, mScaled);
+      c.put({0x58, 0x03, 0xac});
+      uint16_t e0 = (uint16_t)c.b.size();
+      uint16_t h0 = (uint16_t)c.b.size();
+      c.put({0x57, 0x10, 77, 0xac});
+      ex.push_back({t0, e0, h0, cAioobe});
+      cw.addMethod(0x0009, "oobGuardTest", "()I", 4, 2, std::move(c.b), std::move(ex));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL GapBceTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (jit.bceLoopCount < 4)
+      return fprintf(stderr, "FAIL GapBceTest: expected bceLoopCount >= 4, got %u\n", jit.bceLoopCount), 1;
+    JClass* gc = rt.findClass("GapBceTest");
+    // bitSieve(1000) == 168 primes
+    {
+      JMethod* m = rt.findMethod(gc, "bitSieve", "(I)I");
+      bool sv = rt.jitEnabled;
+      rt.jitEnabled = false;
+      int32_t iv = interpret(rt, *gc, *m, {JVal::ofInt(1000)}).i();
+      rt.jitEnabled = sv;
+      int32_t jv = (int32_t)((intptr_t (*)(intptr_t))m->jitFn)(1000);
+      if (iv != 168 || jv != 168)
+        return fprintf(stderr, "FAIL bitSieve(1000): interp=%d jit=%d expected=168\n", iv, jv), 1;
+    }
+    // stridedSum
+    {
+      void* arr = jvmNewArray(10, 30);
+      int32_t* p = (int32_t*)((JHeader*)arr + 1);
+      for (int i = 0; i < 30; i++)
+        p[i] = i + 1;
+      JMethod* m = rt.findMethod(gc, "stridedSum", "([II)I");
+      for (int step : {1, 2, 3, 7}) {
+        bool sv = rt.jitEnabled;
+        rt.jitEnabled = false;
+        int32_t iv = interpret(rt, *gc, *m, {JVal::ofRef(arr), JVal::ofInt(step)}).i();
+        rt.jitEnabled = sv;
+        int32_t jv = (int32_t)((intptr_t (*)(void*, intptr_t))m->jitFn)(arr, step);
+        if (iv != jv)
+          return fprintf(stderr, "FAIL stridedSum(step=%d): interp=%d jit=%d\n", step, iv, jv), 1;
+      }
+    }
+    // scaledSum
+    {
+      void* arr = jvmNewArray(7, 20);
+      double* p = (double*)((JHeader*)arr + 1);
+      for (int i = 0; i < 20; i++)
+        p[i] = (double)(i + 1) * 0.5;
+      JMethod* m = rt.findMethod(gc, "scaledSum", "([DI)D");
+      bool sv = rt.jitEnabled;
+      rt.jitEnabled = false;
+      double iv = interpret(rt, *gc, *m, {JVal::ofRef(arr), JVal::ofInt(10)}).d();
+      rt.jitEnabled = sv;
+      double jv = ((double (*)(void*, intptr_t))m->jitFn)(arr, 10);
+      if (iv != jv || iv != 105.0)
+        return fprintf(stderr, "FAIL scaledSum: interp=%g jit=%g expected=105\n", iv, jv), 1;
+    }
+    if (!runInterpAndJit(rt, gc, "oobGuardTest", "()I", 77))
+      return 1;
+    gHeap.freeAll();
+  }
+
+  // 3. Dominator/branch-sensitive non-null propagation + dynamic-length small newarray/anewarray
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    ClassWriter nw("GapLLNode", "java/lang/Object");
+    nw.addField(0x0001, "val", "I");
+    nw.addField(0x0001, "next", "LGapLLNode;");
+    uint16_t nfVal = nw.addMember(CP_Fieldref, "GapLLNode", "val", "I");
+    uint16_t nfNext = nw.addMember(CP_Fieldref, "GapLLNode", "next", "LGapLLNode;");
+    uint16_t objInit = nw.addMember(CP_Methodref, "java/lang/Object", "<init>", "()V");
+    {
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb7, objInit);
+      c.put({0x2a, 0x1b});
+      c.op2(0xb5, nfVal);
+      c.put({0x2a, 0x2c});
+      c.op2(0xb5, nfNext);
+      c.put({0xb1});
+      nw.addMethod(0x0001, "<init>", "(ILGapLLNode;)V", 3, 3, std::move(c.b));
+    }
+    auto nb = nw.finish();
+    if (!rt.loadBytes(nb.data(), nb.size()))
+      return fprintf(stderr, "FAIL GapLLNode load\n"), 1;
+
+    ClassWriter cw("GapDomAllocTest", "java/lang/Object");
+    uint16_t cNode = cw.addClass("GapLLNode"), cObj = cw.addClass("java/lang/Object");
+    uint16_t cNase = cw.addClass("java/lang/NegativeArraySizeException");
+    uint16_t mNodeInit = cw.addMember(CP_Methodref, "GapLLNode", "<init>", "(ILGapLLNode;)V");
+    uint16_t fVal = cw.addMember(CP_Fieldref, "GapLLNode", "val", "I");
+    uint16_t fNext = cw.addMember(CP_Fieldref, "GapLLNode", "next", "LGapLLNode;");
+    uint16_t mWalk = cw.addMember(CP_Methodref, "GapDomAllocTest", "walkAndDom", "(LGapLLNode;[I)I");
+    uint16_t mDyn = cw.addMember(CP_Methodref, "GapDomAllocTest", "dynAlloc", "(I)I");
+    {  // walkAndDom(GapLLNode head, int[] arr)
+      ByteBuf c;
+      // Dominator dereference: int sum = arr.length; (proves arr non-null for dominated blocks!)
+      c.put({0x2b, 0xbe, 0x3d});  // loc2 = sum = arr.length
+      c.put({0x1c});
+      size_t brEmpty = c.br(0x9e);            // if sum <= 0 skip
+      c.put({0x1c, 0x2b, 0x03, 0x2e, 0x60});  // sum += arr[0] (arr proven non-null by dom!)
+      c.put({0x2b, 0x2b, 0xbe, 0x04, 0x64, 0x2e, 0x60, 0x3d});
+      c.patchBr(brEmpty, c.b.size());
+      // while (head != null) { sum += head.val; head = head.next; }
+      size_t lp = c.b.size();
+      c.put({0x2a});
+      size_t brNull = c.br(0xc6);  // ifnull exit (fallthrough proves head non-null!)
+      c.put({0x1c, 0x2a});
+      c.op2(0xb4, fVal);
+      c.put({0x60, 0x3d, 0x2a});
+      c.op2(0xb4, fNext);
+      c.put({0x4b});
+      c.patchBr(c.br(0xa7), lp);
+      c.patchBr(brNull, c.b.size());
+      c.put({0x1c, 0xac});
+      cw.addMethod(0x0009, "walkAndDom", "(LGapLLNode;[I)I", 5, 3, std::move(c.b));
+    }
+    {  // dynAlloc(int n): dynamic-length double[] + Object[] + verify zero-init!
+      ByteBuf c;
+      // loc0=n, loc1=double[], loc2=Object[], loc3=i, loc4=acc
+      c.put({0x1a, 0xbc, 7, 0x4c});  // new double[n]
+      c.put({0x1a});
+      c.op2(0xbd, cObj);
+      c.put({0x4d});  // new Object[n]
+      c.put({0x03, 0x36, 4, 0x03, 0x3e});
+      size_t lp = c.b.size();
+      c.put({0x1d, 0x1a});
+      size_t br = c.br(0xa2);
+      // Verify a[i] == 0.0 and o[i] == null, then write a[i] = i + 1
+      c.put({0x2b, 0x1d, 0x31, 0x0e, 0x97});
+      size_t brBadD = c.br(0x9a);
+      c.put({0x2c, 0x1d, 0x32});
+      size_t brBadO = c.br(0xc7);
+      c.put({0x2b, 0x1d, 0x1d, 0x04, 0x60, 0x87, 0x52});
+      c.put({0x15, 4, 0x2b, 0x1d, 0x31, 0x8e, 0x60, 0x36, 4});
+      c.put({0x84, 3, 1});
+      c.patchBr(c.br(0xa7), lp);
+      c.patchBr(brBadD, c.b.size());
+      c.patchBr(brBadO, c.b.size());
+      c.patchBr(br, c.b.size());
+      c.put({0x15, 4, 0x2b, 0xbe, 0x60, 0x2c, 0xbe, 0x60, 0xac});
+      cw.addMethod(0x0009, "dynAlloc", "(I)I", 6, 5, std::move(c.b));
+    }
+    {  // run(): build 5-node list (1..5), test walkAndDom + dynAlloc(0, 1, 3, 16, 62, 128, -1)
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      c.put({0x01, 0x4b, 0x04, 0x3c});  // loc0=head=null, loc1=i=1
+      size_t lpN = c.b.size();
+      c.put({0x1b, 0x08});
+      size_t brN = c.br(0xa3);  // i <= 5
+      c.op2(0xbb, cNode);
+      c.put({0x59, 0x1b, 0x2a});
+      c.op2(0xb7, mNodeInit);
+      c.put({0x4b, 0x84, 1, 1});
+      c.patchBr(c.br(0xa7), lpN);
+      c.patchBr(brN, c.b.size());
+      c.put({0x06, 0xbc, 10, 0x4d, 0x2c, 0x03, 0x10, 10, 0x4f, 0x2c, 0x05, 0x10, 20, 0x4f});
+      c.put({0x2a, 0x2c});
+      c.op2(0xb8, mWalk);  // 3 + 10 + 20 + 15 = 48
+      // dynAlloc(0)=0, dynAlloc(1)=3, dynAlloc(3)=12, dynAlloc(16)=168, dynAlloc(62)=2077, dynAlloc(128)=8512
+      for (int sz : {0, 1, 3, 16, 62, 128}) {
+        c.put({0x11, (uint8_t)(sz >> 8), (uint8_t)(sz & 0xff)});
+        c.op2(0xb8, mDyn);
+        c.put({0x60});
+      }
+      c.put({0x3e});  // loc3 = running sum
+      uint16_t t0 = (uint16_t)c.b.size();
+      c.put({0x02});
+      c.op2(0xb8, mDyn);
+      c.put({0x1d, 0x60, 0x3e});
+      uint16_t e0 = (uint16_t)c.b.size();
+      size_t brOk = c.br(0xa7);
+      uint16_t h0 = (uint16_t)c.b.size();
+      c.put({0x57, 0x1d, 0x10, 50, 0x60, 0x3e});  // caught NASE -> loc3 += 50
+      c.patchBr(brOk, c.b.size());
+      ex.push_back({t0, e0, h0, cNase});
+      c.put({0x1d, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 8, 4, std::move(c.b), std::move(ex));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL GapDomAllocTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    // 48 + 0 + 3 + 12 + 168 + 2077 + 8512 + 50 = 10870
+    if (!runInterpAndJit(rt, rt.findClass("GapDomAllocTest"), "run", "()I", 10870))
+      return 1;
+    gHeap.freeAll();
+  }
+
+  // 4. callJitFn with double/float parameters & 8 arguments (verifying jitTramp runs JIT, not interpreter!)
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    ClassWriter cw("GapTrampTest", "java/lang/Object");
+    {  // mixFp(double a, float b, double c, int d) -> a * b + c + d
+      ByteBuf c;
+      // loc0..1=a(D), loc2=b(F), loc3..4=c(D), loc5=d(I)
+      c.put({0x26, 0x24, 0x8d, 0x6b, 0x18, 3, 0x63, 0x15, 5, 0x87, 0x63, 0xaf});
+      cw.addMethod(0x0009, "mixFp", "(DFDI)D", 6, 6, std::move(c.b));
+    }
+    {  // fPair(float x, double y) -> (float)(x + y)
+      ByteBuf c;
+      c.put({0x22, 0x8d, 0x27, 0x63, 0x90, 0xae});
+      cw.addMethod(0x0009, "fPair", "(FD)F", 4, 3, std::move(c.b));
+    }
+    {  // sum8(int a0..a7) -> a0 + 2*a1 + ... + 8*a7
+      ByteBuf c;
+      c.put({0x1a});
+      for (int i = 1; i < 8; i++)
+        c.put({0x15, (uint8_t)i, 0x10, (uint8_t)(i + 1), 0x68, 0x60});
+      c.put({0xac});
+      cw.addMethod(0x0009, "sum8", "(IIIIIIII)I", 4, 8, std::move(c.b));
+    }
+    {  // mix8(int a0, double d1, float f2, long l3, int a4, double d5, float f6, int a7) -> double
+      ByteBuf c;
+      // slots: a0=0, d1=1..2, f2=3, l3=4..5, a4=6, d5=7..8, f6=9, a7=10
+      c.put({0x1a, 0x87, 0x27, 0x63, 0x25, 0x8d, 0x63, 0x16, 4, 0x8a, 0x63,
+             0x15, 6, 0x87, 0x63, 0x18, 7, 0x63, 0x17, 9, 0x8d, 0x63, 0x15, 10, 0x87, 0x63, 0xaf});
+      cw.addMethod(0x0009, "mix8", "(IDFJIDFI)D", 6, 11, std::move(c.b));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL GapTrampTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    JClass* tc = rt.findClass("GapTrampTest");
+    JMethod* mMixFp = rt.findMethod(tc, "mixFp", "(DFDI)D");
+    JMethod* mFPair = rt.findMethod(tc, "fPair", "(FD)F");
+    JMethod* mSum8 = rt.findMethod(tc, "sum8", "(IIIIIIII)I");
+    JMethod* mMix8 = rt.findMethod(tc, "mix8", "(IDFJIDFI)D");
+    for (JMethod* m : {mMixFp, mFPair, mSum8, mMix8})
+      if (!m || !m->jitFn || !m->jitTramp)
+        return fprintf(stderr, "FAIL GapTrampTest: %s missing jitFn/jitTramp\n", m ? m->name.c_str() : "?"), 1;
+    {
+      std::vector<JVal> a = {JVal::ofDouble(2.5), JVal::ofFloat(4.0f), JVal::ofDouble(1.25), JVal::ofInt(7)};
+      JVal jr;
+      if (!callJitFn(mMixFp, a, jr))
+        return fprintf(stderr, "FAIL callJitFn(mixFp) returned false\n"), 1;
+      double iv = interpret(rt, *tc, *mMixFp, a).d();
+      if (iv != jr.d() || iv != 18.25)
+        return fprintf(stderr, "FAIL mixFp: interp=%g jit=%g\n", iv, jr.d()), 1;
+    }
+    {
+      std::vector<JVal> a = {JVal::ofFloat(1.5f), JVal::ofDouble(2.25)};
+      JVal jr;
+      if (!callJitFn(mFPair, a, jr))
+        return fprintf(stderr, "FAIL callJitFn(fPair) returned false\n"), 1;
+      float iv = interpret(rt, *tc, *mFPair, a).f();
+      if (iv != jr.f() || iv != 3.75f)
+        return fprintf(stderr, "FAIL fPair: interp=%g jit=%g\n", iv, jr.f()), 1;
+    }
+    {
+      std::vector<JVal> a = {JVal::ofInt(1), JVal::ofInt(2), JVal::ofInt(3), JVal::ofInt(4),
+                             JVal::ofInt(5), JVal::ofInt(6), JVal::ofInt(7), JVal::ofInt(8)};
+      JVal jr;
+      if (!callJitFn(mSum8, a, jr))
+        return fprintf(stderr, "FAIL callJitFn(sum8) returned false\n"), 1;
+      int32_t iv = interpret(rt, *tc, *mSum8, a).i();
+      if (iv != jr.i() || iv != 204)
+        return fprintf(stderr, "FAIL sum8: interp=%d jit=%d\n", iv, jr.i()), 1;
+    }
+    {
+      std::vector<JVal> a = {JVal::ofInt(1), JVal::ofDouble(2.5), JVal::ofFloat(3.5f), JVal::ofLong(4),
+                             JVal::ofInt(5), JVal::ofDouble(6.25), JVal::ofFloat(7.75f), JVal::ofInt(8)};
+      JVal jr;
+      if (!callJitFn(mMix8, a, jr))
+        return fprintf(stderr, "FAIL callJitFn(mix8) returned false\n"), 1;
+      double iv = interpret(rt, *tc, *mMix8, a).d();
+      if (iv != jr.d() || iv != 38.0)
+        return fprintf(stderr, "FAIL mix8: interp=%g jit=%g\n", iv, jr.d()), 1;
+    }
+    gHeap.freeAll();
+  }
+
+  // 5. Direct calls, CHA, & inline builtins inside try blocks + accurate exception catching
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    ClassWriter cw("GapTryOptTest", "java/lang/Object");
+    uint16_t cIoEx = cw.addClass("java/io/IOException"), cExc = cw.addClass("java/lang/Exception");
+    uint16_t cAl = cw.addClass("java/util/ArrayList"), cHm = cw.addClass("java/util/HashMap");
+    uint16_t sAbc = cw.addString("abc");
+    uint16_t mSq = cw.addMember(CP_Methodref, "GapTryOptTest", "sq", "(I)I");
+    uint16_t mSumArr = cw.addMember(CP_Methodref, "GapTryOptTest", "sumArr", "([I)I");
+    uint16_t mDiv = cw.addMember(CP_Methodref, "GapTryOptTest", "divUnsafe", "(II)I");
+    uint16_t mAlInit = cw.addMember(CP_Methodref, "java/util/ArrayList", "<init>", "()V");
+    uint16_t mAlAdd = cw.addMember(CP_Methodref, "java/util/ArrayList", "add", "(Ljava/lang/Object;)Z");
+    uint16_t mAlGet = cw.addMember(CP_Methodref, "java/util/ArrayList", "get", "(I)Ljava/lang/Object;");
+    uint16_t mAlItr = cw.addMember(CP_Methodref, "java/util/ArrayList", "iterator", "()Ljava/util/Iterator;");
+    uint16_t mItrHas = cw.addMember(CP_InterfaceMethodref, "java/util/Iterator", "hasNext", "()Z");
+    uint16_t mItrNext = cw.addMember(CP_InterfaceMethodref, "java/util/Iterator", "next", "()Ljava/lang/Object;");
+    uint16_t mHmInit = cw.addMember(CP_Methodref, "java/util/HashMap", "<init>", "()V");
+    uint16_t mHmPut = cw.addMember(CP_Methodref, "java/util/HashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mHmGet = cw.addMember(CP_Methodref, "java/util/HashMap", "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mIntVal = cw.addMember(CP_Methodref, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+    uint16_t mIntUnbox = cw.addMember(CP_Methodref, "java/lang/Integer", "intValue", "()I");
+    uint16_t mStrCharAt = cw.addMember(CP_Methodref, "java/lang/String", "charAt", "(I)C");
+    {
+      ByteBuf c;
+      c.put({0x1a, 0x1a, 0x68, 0xac});
+      cw.addMethod(0x0009, "sq", "(I)I", 2, 1, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3c, 0x03, 0x3d});
+      size_t lp = c.b.size();
+      c.put({0x1c, 0x2a, 0xbe});
+      size_t br = c.br(0xa2);
+      c.put({0x1b, 0x2a, 0x1c, 0x2e, 0x60, 0x3c, 0x84, 2, 1});
+      c.patchBr(c.br(0xa7), lp);
+      c.patchBr(br, c.b.size());
+      c.put({0x1b, 0xac});
+      cw.addMethod(0x0009, "sumArr", "([I)I", 4, 3, std::move(c.b));
+    }
+    {
+      ByteBuf c;
+      c.put({0x1a, 0x1b, 0x6c, 0xac});
+      cw.addMethod(0x0009, "divUnsafe", "(II)I", 2, 2, std::move(c.b));
+    }
+    {  // runTryIo(): try { sq + sumArr + ArrayList/Iterator + HashMap.get } catch (IOException)
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      uint16_t t0 = (uint16_t)c.b.size();
+      c.put({0x10, 7});
+      c.op2(0xb8, mSq);  // 49
+      c.put({0x3b});     // loc0 = 49
+      c.put({0x06, 0xbc, 10, 0x4c, 0x2b, 0x03, 0x04, 0x4f, 0x2b, 0x04, 0x05, 0x4f, 0x2b, 0x05, 0x06, 0x4f});
+      c.put({0x1a, 0x2b});
+      c.op2(0xb8, mSumArr);  // +6 = 55
+      c.put({0x60, 0x3b});
+      // ArrayList add + iterator loop inside try
+      c.op2(0xbb, cAl);
+      c.put({0x59});
+      c.op2(0xb7, mAlInit);
+      c.put({0x4d});  // loc2 = al
+      for (int v : {10, 20}) {
+        c.put({0x2c, 0x10, (uint8_t)v});
+        c.op2(0xb8, mIntVal);
+        c.op2(0xb6, mAlAdd);
+        c.put({0x57});
+      }
+      c.put({0x2c});
+      c.op2(0xb6, mAlItr);
+      c.put({0x4e});  // loc3 = it
+      size_t lp = c.b.size();
+      c.put({0x2d});
+      c.op2(0xb9, mItrHas);
+      c.put({0x01, 0x00});
+      size_t brI = c.br(0x99);
+      c.put({0x1a, 0x2d});
+      c.op2(0xb9, mItrNext);
+      c.put({0x01, 0x00});
+      c.op2(0xb6, mIntUnbox);
+      c.put({0x60, 0x3b});  // +30 = 85
+      c.patchBr(c.br(0xa7), lp);
+      c.patchBr(brI, c.b.size());
+      // HashMap put + get inside try
+      c.op2(0xbb, cHm);
+      c.put({0x59});
+      c.op2(0xb7, mHmInit);
+      c.put({0x3a, 4, 0x19, 4});
+      c.op2(0x13, sAbc);
+      c.put({0x10, 15});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHmPut);
+      c.put({0x57, 0x1a, 0x19, 4});
+      c.op2(0x13, sAbc);
+      c.op2(0xb6, mHmGet);
+      c.op2(0xb6, mIntUnbox);
+      c.put({0x60, 0xac});  // 85 + 15 = 100
+      uint16_t e0 = (uint16_t)c.b.size();
+      uint16_t h0 = (uint16_t)c.b.size();
+      c.put({0x57, 0x02, 0xac});
+      ex.push_back({t0, e0, h0, cIoEx});
+      cw.addMethod(0x0009, "runTryIo", "()I", 6, 5, std::move(c.b), std::move(ex));
+    }
+    {  // runTryCatchAll(): verify inline ArrayList.get(-1), new int[neg], charAt(5), div(10,0) all catch!
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      c.put({0x03, 0x3b});  // score = 0
+      c.op2(0xbb, cAl);
+      c.put({0x59});
+      c.op2(0xb7, mAlInit);
+      c.put({0x4c});        // loc1 = al
+      c.put({0x02, 0x3d});  // loc2 = -1 (dynamic!)
+      auto addCatch = [&](auto&& emitTryBody) {
+        uint16_t ts = (uint16_t)c.b.size();
+        emitTryBody();
+        uint16_t te = (uint16_t)c.b.size();
+        size_t brSk = c.br(0xa7);
+        uint16_t th = (uint16_t)c.b.size();
+        c.put({0x57, 0x84, 0, 25});
+        c.patchBr(brSk, c.b.size());
+        ex.push_back({ts, te, th, cExc});
+      };
+      addCatch([&] {
+        c.put({0x2b, 0x1c});
+        c.op2(0xb6, mAlGet);
+        c.put({0x57});
+      });
+      addCatch([&] {
+        c.put({0x1c, 0xbc, 10, 0x57});
+      });
+      addCatch([&] {
+        c.op2(0x13, sAbc);
+        c.put({0x08});
+        c.op2(0xb6, mStrCharAt);
+        c.put({0x57});
+      });
+      addCatch([&] {
+        c.put({0x10, 10, 0x03});
+        c.op2(0xb8, mDiv);
+        c.put({0x57});
+      });
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "runTryCatchAll", "()I", 6, 4, std::move(c.b), std::move(ex));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL GapTryOptTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    JClass* tc = rt.findClass("GapTryOptTest");
+    JMethod* mSqPtr = rt.findMethod(tc, "sq", "(I)I");
+    JMethod* mSumPtr = rt.findMethod(tc, "sumArr", "([I)I");
+    JMethod* mDivPtr = rt.findMethod(tc, "divUnsafe", "(II)I");
+    if (!mSqPtr->jitNoThrow || mSumPtr->jitNoThrow || !mSumPtr->jitOnlyRtThrow || mDivPtr->jitNoThrow || !mDivPtr->jitOnlyRtThrow)
+      return fprintf(stderr, "FAIL GapTryOptTest: unexpected noThrow/onlyRtThrow flags\n"), 1;
+    if (!runInterpAndJit(rt, tc, "runTryIo", "()I", 100))
+      return 1;
+    if (!runInterpAndJit(rt, tc, "runTryCatchAll", "()I", 100))
+      return 1;
+    gHeap.freeAll();
+  }
+
+  return 0;
+}
+
 static int runSelfTest(bool bench, bool verifyIr, bool dumpIr) {
   JvmRuntime rt;
   initRuntimeStreams(rt);
@@ -7402,6 +8195,9 @@ static int runSelfTest(bool bench, bool verifyIr, bool dumpIr) {
     if (runCore3Tests(verifyIr, dumpIr) != 0)
       return 1;
     printf("CORE 3 TESTS PASSED (Dynamic Lazy JIT, Object.clone/Cloneable, JVM exception checks, MethodHandles/VarHandle atomics, ClassLoader/Reflection/Array/Modifier, ObjectSerialization cycles, NIO Selector/Pipe, HttpClient/HttpURLConnection, Comparator combinators, Regex flags/quote/named groups/append, Logger/StringBuffer/StrictMath/Date/Calendar/SimpleDateFormat/Charset)\n");
+    if (runJvmGapOptTests(verifyIr, dumpIr) != 0)
+      return 1;
+    printf("GAP OPT TESTS PASSED (cached String.hashCode, inline String/StringBuilder/HashMap, strided/bit-shift BCE, dom non-null, dyn small newarray, FP/8-arg callJitFn, try-block direct/inline)\n");
   }
   return 0;
 }
