@@ -20469,7 +20469,8 @@ struct JvmJit {
     }
 
     // Lower each method; any method that cannot be lowered cleanly falls back to interpreter.
-    for (auto& c : rt.classes) {
+    for (size_t ci = 0; ci < rt.classes.size(); ci++) {
+      JClass* c = rt.classes[ci].get();
       if (c->isBuiltin)
         continue;
       for (auto& m : c->methods) {
