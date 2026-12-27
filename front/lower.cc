@@ -2253,8 +2253,12 @@ struct Lower {
     i->vol = t->vol;
     i->tc = tc;
     i->aux = t->align() < t->plain()->align();
-    if (known)
+    if (known) {
+      static constexpr u32 MEM_CAP = 64;
+      if (mem.n >= MEM_CAP)
+        mem.erase(0);
       mem.push(MemEnt{sl, off, size, i, nullptr});
+    }
     return i;
   }
   // of a scalar of type t at an address aligned to al, if less than t
@@ -2292,8 +2296,12 @@ struct Lower {
     i->vol = vol;
     i->tc = tc;
     i->aux = misaligned;
-    if (known)
+    if (known) {
+      static constexpr u32 MEM_CAP = 64;
+      if (mem.n >= MEM_CAP)
+        mem.erase(0);
       mem.push(MemEnt{sl, off, size, v, i});
+    }
   }
   u32 addSlot(u32 size, u32 align) {
     f->slots.push(Slot{size, align});
@@ -2853,7 +2861,7 @@ struct Lower {
       }
       return nullptr;
     }
-    res = slotAt(newSlot(ret));
+    res = sretDst && !halves(ret) ? sretDst : slotAt(newSlot(ret));
     for (u32 k = 0; k < ps.n; k++)
       storePiece(res, rs[k], ps[k]);
     return halves(ret) ? load(res, ret, typeClass(ret)) : res;
@@ -3259,7 +3267,7 @@ struct Lower {
     else if (e->k == EK::Call) {
       Type* ft = e->fn ? e->fn->ty : e->a->ty->plain();
       bool isSret = (e->fn ? sigOf(e->fn) : *typeSigs[sigOfType(ft)]).sret;
-      if (isSret && e->ty->plain() == t->plain() && !dstUnion)
+      if ((isSret || !halves(e->ty)) && e->ty->plain() == t->plain() && !dstUnion)
         call(e, nullptr, dst);
       else
         copyMem(dst, call(e), t, e->ty, dstUnion, false);
@@ -3553,6 +3561,24 @@ struct Lower {
       }
     }
   }
+  // multi-result call, also when Sema::virtualCall wrapped the receiver in a block
+  RIVR_NOINLINE Inst* callMulti(Expr* e, Vec<Inst*>& vs) {
+    if (e->k == EK::Block && e->st && e->st->k == SK::Block && e->st->body.n) {
+      Stmt* b = e->st;
+      Stmt* last = b->body[b->body.n - 1];
+      if (last->k == SK::Expr && last->e && last->e->k == EK::Call) {
+        u32 dm = defers.n, tm = tempDtors.n;
+        for (u32 k = 0; k + 1 < b->body.n; k++)
+          stmt(b->body[k]);
+        Inst* r = call(last->e, &vs);
+        runTempDtors(tm);
+        runDefers(dm);
+        return r;
+      }
+      return addr(e);
+    }
+    return call(e, &vs);
+  }
   RIVR_NOINLINE void stmtOf(Stmt* s) {
     switch (s->k) {
     case SK::Let: {
@@ -3561,7 +3587,7 @@ struct Lower {
         // fields, '_' left out
         u32 tm = tempDtors.n;
         Vec<Inst*> vs;
-        Inst* src = call(s->e, &vs);
+        Inst* src = callMulti(s->e, vs);
         for (u32 k = 0; k < s->body.n; k++)
           if (Var* v = s->body[k]->var)
             bind(v, vs.n ? vs[k] : result(src, s->e->ty, k));
@@ -3631,7 +3657,7 @@ struct Lower {
       if (s->list.n) {
         // the call first, then the targets in order; '_' (unchecked) discards
         Vec<Inst*> vs;
-        Inst* src = call(s->e, &vs);
+        Inst* src = callMulti(s->e, vs);
         for (u32 k = 0; k < s->list.n; k++) {
           Expr* t = s->list[k];
           if (!t->ty)
@@ -3839,6 +3865,13 @@ struct Lower {
         }
       }
       if (s->e && fn->ret->kind == Type::Struct) {
+        if (sigOf(fn).sret && !defers.n && !(retVar && retVar->inRet) && s->e->ty->plain() == fn->ret->plain() &&
+            (s->e->k == EK::Ctor || s->e->k == EK::StructLit)) {
+          storeStruct(sretPtr, s->e, fn->ret, fn->ret->align());
+          leaveFn(tm, sretValue());
+          deadBlock();
+          break;
+        }
         u32 sl = newSlot(fn->ret);
         Inst* tmp = slotAt(sl);
         storeStruct(tmp, s->e, fn->ret, f->slots[sl].align);
@@ -4081,9 +4114,31 @@ struct Lower {
           return true;
     return t->kind == Type::Array;
   }
+  void collectExprDefers(Expr* e, Vec<Stmt*>& curD) {
+    if (!e)
+      return;
+    if (e->k == EK::Block || e->k == EK::If || e->k == EK::Switch)
+      collectLabelDefers(e->st, curD);
+    else if (e->k == EK::Binary || e->k == EK::Index)
+      collectExprDefers(e->b, curD);
+    collectExprDefers(e->a, curD);
+    for (Expr* a : e->args)
+      collectExprDefers(a, curD);
+  }
   void collectLabelDefers(Stmt* s, Vec<Stmt*>& curD) {
     if (!s)
       return;
+    collectExprDefers(s->e, curD);
+    collectExprDefers(s->lhs, curD);
+    if (s->k == SK::Assign)
+      for (Expr* x : s->list)
+        collectExprDefers(x, curD);
+    if (s->k == SK::Asm && s->asm_) {
+      for (const AsmOp& op : s->asm_->outs)
+        collectExprDefers(op.e, curD);
+      for (const AsmOp& op : s->asm_->ins)
+        collectExprDefers(op.e, curD);
+    }
     switch (s->k) {
     case SK::Block: {
       u32 m = curD.n;
@@ -4106,8 +4161,11 @@ struct Lower {
       collectLabelDefers(s->else_, curD);
       break;
     case SK::Switch:
-      for (const Case& c : s->cases)
+      for (const Case& c : s->cases) {
+        for (Expr* x : c.labels)
+          collectExprDefers(x, curD);
         collectLabelDefers(c.body, curD);
+      }
       break;
     case SK::Try:
       collectLabelDefers(s->then_, curD);
@@ -4477,6 +4535,16 @@ struct Lower {
             stmt(b->body[k]);
         if (!cur->term())
           retCall(last->e);
+      } else if (sigOf(fn).sret && !retMixed && !(retVar && retVar->inRet) && last->k == SK::Expr &&
+                 last->e->ty->plain() == fn->ret->plain() && (last->e->k == EK::Ctor || last->e->k == EK::StructLit)) {
+        if (b->k == SK::Block)
+          for (u32 k = 0; k + 1 < b->body.n; k++)
+            stmt(b->body[k]);
+        if (!cur->term()) {
+          u32 tm = tempDtors.n;
+          storeStruct(sretPtr, last->e, fn->ret, fn->ret->align());
+          leaveFn(tm, sretValue());
+        }
       } else {
         u32 sl = newSlot(fn->ret);
         Inst* tmp = slotAt(sl);

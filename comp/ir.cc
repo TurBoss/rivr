@@ -889,10 +889,20 @@ void irRewriteUsers(Inst* from, Inst* to, const Vec<Inst*>& users) {
         a = to;
         to->users.push(u);
       }
-    for (u32 q = from->users.n; q-- > 0;)
-      if (from->users[q] == u)
-        from->users.erase(q);
   }
+  u32 w = 0;
+  for (u32 q = 0; q < from->users.n; q++) {
+    Inst* u = from->users[q];
+    bool keep = false;
+    for (Inst* a : u->args)
+      if (a == from) {
+        keep = true;
+        break;
+      }
+    if (keep)
+      from->users[w++] = u;
+  }
+  from->users.n = w;
   if (mem)
     memEpoch++;
 }

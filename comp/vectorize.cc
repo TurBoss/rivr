@@ -7036,11 +7036,11 @@ bool Opt::hoistOuterVRed() {
     u32 pi = 1 - bi;
     Block* P = B->preds[pi];
     Block* E = term->tgt[1];
-    if (E->preds.n != 1)
+    if (P->succs.n != 1 || E->preds.n != 1)
       continue;
     // Match constant trip count K >= 2: iv = Phi(0, iv1), iv1 = Add(iv, 1), CondBr(LtS/LtU/Ne(iv1, K), B, E).
     Inst* cond = term->args[0];
-    if ((cond->op != Op::LtS && cond->op != Op::LtU && cond->op != Op::Ne) || cond->args.n != 2 ||
+    if ((cond->op != Op::LtS && cond->op != Op::LtU && cond->op != Op::Ne) || cond->imm || cond->args.n != 2 ||
         cond->args[1]->op != Op::Const || cond->args[1]->imm < 2)
       continue;
     u64 K = (u64)cond->args[1]->imm;
@@ -7407,6 +7407,13 @@ RIVR_NOINLINE void factorVecLinear(IRModule& M, IRFunc* f) {
     }
     if (!roots.n)
       continue;
+    Vec<u32> rootStart;
+    rootStart.assign(roots.n + 1, terms.n);
+    for (u32 k = terms.n; k-- > 0;)
+      rootStart[terms[k].root] = k;
+    for (u32 ri = roots.n; ri-- > 0;)
+      if (rootStart[ri] > rootStart[ri + 1])
+        rootStart[ri] = rootStart[ri + 1];
     // Phase 2: extract shared signed pairs among unshifted terms across roots.
     for (u32 iter = 0; iter < 64 && roots.n >= 2; iter++) {
       Inst *bestU = nullptr, *bestV = nullptr;
@@ -7419,7 +7426,7 @@ RIVR_NOINLINE void factorVecLinear(IRModule& M, IRFunc* f) {
         u32 ri = terms[i].root;
         u8 ty = roots[ri]->ty;
         u32 pRi = M.vec.bytes ? 0 : instPos(roots[ri]) - 1;
-        for (u32 j = i + 1; j < terms.n && terms[j].root == ri; j++) {
+        for (u32 j = i + 1; j < rootStart[ri + 1]; j++) {
           if (terms[j].sh != 0 || !terms[j].sign || terms[i].v == terms[j].v)
             continue;
           Inst *u = terms[i].v, *v = terms[j].v;
@@ -7433,8 +7440,8 @@ RIVR_NOINLINE void factorVecLinear(IRModule& M, IRFunc* f) {
             if (!M.vec.bytes && vlBarrierBetween(pRi, instPos(roots[rj]) - 1))
               break;
             i32 su = 0, sv = 0;
-            for (u32 k = 0; k < terms.n; k++) {
-              if (terms[k].root != rj || terms[k].sh != 0 || !terms[k].sign)
+            for (u32 k = rootStart[rj]; k < rootStart[rj + 1]; k++) {
+              if (terms[k].sh != 0 || !terms[k].sign)
                 continue;
               if (terms[k].v == u && !su)
                 su = terms[k].sign;
@@ -7479,8 +7486,8 @@ RIVR_NOINLINE void factorVecLinear(IRModule& M, IRFunc* f) {
             continue;
         }
         u32 iu = ~0u, iv = ~0u;
-        for (u32 k = 0; k < terms.n; k++) {
-          if (terms[k].root != ri || terms[k].sh != 0 || !terms[k].sign)
+        for (u32 k = rootStart[ri]; k < rootStart[ri + 1]; k++) {
+          if (terms[k].sh != 0 || !terms[k].sign)
             continue;
           if (terms[k].v == bestU && iu == ~0u)
             iu = k;
@@ -7588,6 +7595,9 @@ RIVR_NOINLINE void factorVecLinear(IRModule& M, IRFunc* f) {
       for (Inst* c : created)
         b->insts.insert(rpos++, c);
       replaceAllUses(r, res);
+      for (u32 k = rootStart[ri + 1]; k < terms.n; k++)
+        if (terms[k].v == r)
+          terms[k].v = res;
     }
   }
 }

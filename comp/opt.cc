@@ -5089,8 +5089,8 @@ void Opt::cse() {
 }
 
 bool Opt::ordered(Inst* i) {
-  return i->op == Op::Load || i->op == Op::DivS || i->op == Op::DivU || i->op == Op::RemS || i->op == Op::RemU ||
-         ((i->op == Op::Clz || i->op == Op::Ctz) && i->sign);
+  return i->op == Op::Load || i->op == Op::VLoad || i->op == Op::DivS || i->op == Op::DivU || i->op == Op::RemS ||
+         i->op == Op::RemU || ((i->op == Op::Clz || i->op == Op::Ctz) && i->sign);
 }
 
 // x and y are one operation of operands equal by eq
@@ -8116,7 +8116,7 @@ void Opt::placeLate() {
     from(t);
     for (u32 k = 0; k < work.n; k++) {
       Block* y = work[k];
-      if (!walk)
+      if (!walk || y->isEhPad)
         return false;
       walk--;
       if (blkMem[y->id].flags & (BM_STORE | BM_CALL | BM_VOL | BM_SLOTEND))

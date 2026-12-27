@@ -152,6 +152,8 @@ void Opt::sroa() {
             u->sign = false;
             rerun = true;
             irEpoch++;
+            memEpoch++;
+            changed = true;
           }
         }
       }

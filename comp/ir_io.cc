@@ -230,7 +230,7 @@ struct Codec {
 
 struct Header {
   u8 wordBits = 0, ptrBits = 0, cc = 0, abiExt = 0;
-  bool bigEndian = false, pe = false, regStack = false, softFloat = false;
+  bool bigEndian = false, pe = false, regStack = false, softFloat = false, softDouble = false;
   bool ownHelpers = false, hasMain = false, debug = false, lib = false;
   bool emitEhFrame = false;
   u64 features = 0;
@@ -256,6 +256,7 @@ RIVR_NOINLINE void codecHeader(Codec& c, Header& h) {
   h.pe = c.flag(h.pe);
   h.regStack = c.flag(h.regStack);
   h.softFloat = c.flag(h.softFloat);
+  h.softDouble = c.flag(h.softDouble);
   h.ownHelpers = c.flag(h.ownHelpers);
   h.hasMain = c.flag(h.hasMain);
   h.debug = c.flag(h.debug);
@@ -961,7 +962,7 @@ bool writeIR(const char* path, const IRModule& M, bool lib, const Vec<u8>* keep)
   Vec<u8> body = std::move(c.buf);
   c.buf.clear();
 
-  Header h{(u8)M.wordBits, (u8)M.ptrBits, M.cc, M.abiExt, M.bigEndian, M.pe, M.regStack, M.softFloat,
+  Header h{(u8)M.wordBits, (u8)M.ptrBits, M.cc, M.abiExt, M.bigEndian, M.pe, M.regStack, M.softFloat, M.softDouble,
            M.ownHelpers, M.hasMain, M.debug, lib, M.emitEhFrame, M.features, M.mainIdx, M.ehFrame,
            M.ehTable, M.ehPersonality};
   codecHeader(c, h);
@@ -1001,7 +1002,8 @@ void readIR(const char* path, IRModule& M, const Target& T, bool lib, u64 featur
   M.ehPersonality = h.ehPersonality;
 
   if (h.wordBits != T.wordBits() || h.ptrBits != T.ptrBits() || h.bigEndian != T.bigEndian || h.cc != T.cc ||
-      h.abiExt != T.abiExt || h.pe != T.pe || h.regStack != T.regStack || h.softFloat != T.softFloat)
+      h.abiExt != T.abiExt || h.pe != T.pe || h.regStack != T.regStack || h.softFloat != T.softFloat ||
+      h.softDouble != T.softDouble)
     fatal("IR file '%s' was compiled for a different target/ABI", path);
   if (!lib && !M.hasMain)
     fatal("IR file '%s' has no main function", path);

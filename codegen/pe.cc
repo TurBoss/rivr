@@ -91,7 +91,7 @@ enum : u8 { UWOP_PUSH_NONVOL = 0,
 const u32 PROLOG_MAX = 255;
 // symbols: a function (type), external or static (storage class), COMDAT selection
 const u32 SYM_FUNCTION = 0x20, SYM_EXTERNAL = 2, SYM_STATIC = 3;
-const u8 COMDAT_SELECT_ANY = 2;
+const u8 COMDAT_SELECT_ANY = 2, COMDAT_SELECT_ASSOCIATIVE = 5;
 // an object's relocation types: an address word (IMAGE_REL_AMD64_ADDR64,
 // IMAGE_REL_I386_DIR32), x86-64's 32-bit address without the image base, the
 // offset in the symbol's section; a relocation's bytes; the most relocations
@@ -706,6 +706,7 @@ struct ObjSect {
   const char* name = "";
   Vec<u8>* raw = nullptr;
   u32 size = 0, flags = 0, sym = 0, nrel = 0, auxOff = 0;
+  u16 assoc = 0;
   Vec<u8> rel;
 };
 
@@ -924,9 +925,43 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
     std::sort(weakDataSpans.p, weakDataSpans.p + weakDataSpans.n, [](const WeakSpan& a, const WeakSpan& b) {
       return a.kind != b.kind ? a.kind < b.kind : a.off < b.off;
     });
+  Vec<Vec<u8>> weakPdataBufs;
+  Vec<u32> weakPdataSecs, weakPdataText;
+  Vec<u8> mainPdata;
   if (pdata.n) {
     xsec = section(".xdata", &xdata, xdata.n, SCN_DATA | SCN_READ, 4);
-    psec = section(".pdata", &pdata, pdata.n, SCN_DATA | SCN_READ, 4);
+    if (!weakFnSpans.n) {
+      psec = section(".pdata", &pdata, pdata.n, SCN_DATA | SCN_READ, 4);
+    } else {
+      weakPdataBufs.resize(weakFnSpans.n);
+      weakPdataSecs.assign(weakFnSpans.n, 0);
+      weakPdataText.assign(weakFnSpans.n, 0);
+      for (u32 at = 0; at < pdata.n; at += PE_FUNCTION) {
+        u32 beg = (u32)getN(&pdata[at], 4, false);
+        u32 lo = (u32)(std::lower_bound(weakFnSpans.p, weakFnSpans.p + weakFnSpans.n, (u64)beg,
+                                        [](const WeakSpan& ws, u64 v) { return ws.end <= v; }) -
+                       weakFnSpans.p);
+        if (lo < weakFnSpans.n && beg >= weakFnSpans[lo].off && beg < weakFnSpans[lo].end) {
+          Vec<u8>& wb = weakPdataBufs[lo];
+          u32 end = (u32)getN(&pdata[at + 4], 4, false);
+          u32 info = (u32)getN(&pdata[at + 8], 4, false);
+          put32(wb, (u32)(beg - weakFnSpans[lo].off));
+          put32(wb, (u32)(end - weakFnSpans[lo].off));
+          put32(wb, info);
+          weakPdataText[lo] = weakFnSpans[lo].sect;
+        } else {
+          appendBytes(mainPdata, &pdata[at], PE_FUNCTION);
+        }
+      }
+      if (mainPdata.n)
+        psec = section(".pdata", &mainPdata, mainPdata.n, SCN_DATA | SCN_READ, 4);
+      for (u32 i = 0; i < weakFnSpans.n; i++)
+        if (weakPdataBufs[i].n) {
+          u32 ps = section(".pdata", &weakPdataBufs[i], weakPdataBufs[i].n, SCN_DATA | SCN_READ | SCN_COMDAT, 4);
+          secs[ps - 1].assoc = (u16)weakPdataText[i];
+          weakPdataSecs[i] = ps;
+        }
+    }
   }
   if (esyms.n)
     esec = section(".elfsym", &esyms, esyms.n, SCN_DATA | SCN_READ, 8);
@@ -954,11 +989,11 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
     if (comdat) {
       secs[k].auxOff = syms.n;
       put32(syms, secs[k].size);
-      put16(syms, 0);  // NumberOfRelocations, patched below
-      put16(syms, 0);  // NumberOfLinenumbers
-      put32(syms, 0);  // CheckSum
-      put16(syms, 0);  // Number
-      put8(syms, COMDAT_SELECT_ANY);
+      put16(syms, 0);              // NumberOfRelocations, patched below
+      put16(syms, 0);              // NumberOfLinenumbers
+      put32(syms, 0);              // CheckSum
+      put16(syms, secs[k].assoc);  // Number
+      put8(syms, secs[k].assoc ? COMDAT_SELECT_ASSOCIATIVE : COMDAT_SELECT_ANY);
       put8(syms, 0);
       put8(syms, 0);
       put8(syms, 0);
@@ -1138,8 +1173,25 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
   };
   for (u32 c : chains)
     entry(xsec, c);
-  for (u32 at = 0; at < pdata.n; at += PE_FUNCTION)
-    entry(psec, at);
+  if (psec) {
+    u32 pn = weakFnSpans.n ? mainPdata.n : pdata.n;
+    for (u32 at = 0; at < pn; at += PE_FUNCTION) {
+      reloc(psec, at, secs[text - 1].sym, REL_ADDR32NB);
+      reloc(psec, at + 4, secs[text - 1].sym, REL_ADDR32NB);
+      reloc(psec, at + 8, secs[xsec - 1].sym, REL_ADDR32NB);
+    }
+  }
+  for (u32 i = 0; i < weakPdataSecs.n; i++) {
+    u32 ps = weakPdataSecs[i];
+    if (!ps)
+      continue;
+    u32 csym = secs[weakPdataText[i] - 1].sym;
+    for (u32 at = 0; at < weakPdataBufs[i].n; at += PE_FUNCTION) {
+      reloc(ps, at, csym, REL_ADDR32NB);
+      reloc(ps, at + 4, csym, REL_ADDR32NB);
+      reloc(ps, at + 8, secs[xsec - 1].sym, REL_ADDR32NB);
+    }
+  }
   // DWARF: an offset in a debug section, the address of code or data
   for (u32 k = 0; k < dbg.n; k++)
     for (const DwarfFix& f : dbg[k].fixes) {

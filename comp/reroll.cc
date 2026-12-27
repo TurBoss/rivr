@@ -187,6 +187,8 @@ struct Reroller {
           break;
         i32 at = a == iv ? 0 : roots[a->id] ? (i32)roots[a->id]
                                             : -1;
+        if (!constLike(a) && a->bb == H && at < 0 && redOf(a) < 0)
+          return false;
         if (constLike(x) || constLike(a) || (!inB(a) && at < 0 && redOf(a) < 0))
           continue;
         if (redOf(a) >= 0) {

@@ -447,8 +447,6 @@ void buildBindOps(Vec<u8>& out, const MachoImports& imp, u32 seg, u64 off) {
 
 // Rebase opcodes for LC_DYLD_INFO_ONLY (compatible with macOS 10.14+ x86-64 dyld)
 void buildRebaseOps(Vec<u8>& out, const Obj& o, const Layout& L, u32 dataSegIdx) {
-  if (!o.dataRelocs.n)
-    return;
   Vec<u64> offs;
   for (const DataReloc& r : o.dataRelocs) {
     if (r.skind == RS_DATA && o.dataSec[r.sym] == Global::NONE)
@@ -456,6 +454,8 @@ void buildRebaseOps(Vec<u8>& out, const Obj& o, const Layout& L, u32 dataSegIdx)
     u64 secVA = r.sect == Global::RELRO ? L.relroVA : L.dataVA;
     offs.push(secVA - L.relroVA + r.off);
   }
+  if (o.ehSyms >= 0)
+    offs.push((u64)o.ehSyms);
   if (!offs.n)
     return;
   msort(offs, [](u64 a, u64 b) { return a < b; });
@@ -587,7 +587,7 @@ void buildExportsTrie(Vec<u8>& out, const Vec<u8>& names, const Vec<ExportSym>& 
 
 // Encodes DYLD_CHAINED_PTR_64_OFFSET fixups in __DATA for all o.dataRelocs
 void buildChainedFixups(Vec<u8>& out, Vec<u8>& dataBuf, const Obj& o, const Layout& L, u64 base, u32 segCount, u32 dataSegIdx,
-                        const MachoImports& imp) {
+                        const MachoImports& imp, u64 ehSymsTarget = 0) {
   struct Fix {
     u64 segOff;  // byte offset inside __DATA
     u64 target;  // target VA - base, of a bind the import's index
@@ -601,6 +601,8 @@ void buildChainedFixups(Vec<u8>& out, Vec<u8>& dataBuf, const Obj& o, const Layo
     u64 S = symAddr(o, L, r.skind, r.sym) + r.addend;
     fixes.push(Fix{secVA - L.relroVA + r.off, S - base, false});
   }
+  if (o.ehSyms >= 0)
+    fixes.push(Fix{(u64)o.ehSyms, ehSymsTarget, false});
   for (u32 k = 0; k < imp.syms.n; k++)
     fixes.push(Fix{L.iatVA - L.relroVA + k * 8, k, true});
   msort(fixes, [](const Fix& a, const Fix& b) { return a.segOff < b.segOff; });
@@ -797,9 +799,13 @@ RIVR_NOINLINE bool writeMachoImage(const char* path, Obj& o, ObjTarget& T, u64 b
   MachoAligns al = machoAligns(o);
   u64 textOff = alignUp(32 + cmdsSize + 72 + DS_COUNT * 80, std::max<u64>(0x1000, al.text));
   u64 roOff = alignUp(textOff + o.text.n, al.ro);
-  u64 textSegSize = alignUp(roOff + o.rodata.n, page);
-
   Layout L;
+  Vec<u8> esyms;
+  if (o.ehSyms >= 0)
+    buildSyms(esyms, o, T, L);
+  u64 symsOff = alignUp(roOff + o.rodata.n, 8);
+  u64 textSegSize = alignUp(symsOff + esyms.n, page);
+
   L.textVA = base + textOff;
   L.roVA = base + roOff;
   L.relroVA = base + textSegSize;
@@ -808,6 +814,10 @@ RIVR_NOINLINE bool writeMachoImage(const char* path, Obj& o, ObjTarget& T, u64 b
   L.bssVA = alignUp(imp.syms.n ? L.iatVA + imp.syms.n * 8 : L.dataVA + o.data.n, al.bss);
   L.loadVA = L.roVA;
   link(o, T, L);
+  if (o.ehSyms >= 0) {
+    buildSyms(esyms, o, T, L);
+    setN(&o.relro[(u32)o.ehSyms], base + symsOff, 8, false);
+  }
 
   Vec<DebugSection> dsecs;
   u32 dwarfNsects = 0;
@@ -848,7 +858,7 @@ RIVR_NOINLINE bool writeMachoImage(const char* path, Obj& o, ObjTarget& T, u64 b
     buildRebaseOps(fixups, o, L, dataSegIdx);
     buildBindOps(binds, imp, dataSegIdx, L.iatVA - L.relroVA);
   } else
-    buildChainedFixups(fixups, dataBuf, o, L, base, segCount, dataSegIdx, imp);
+    buildChainedFixups(fixups, dataBuf, o, L, base, segCount, dataSegIdx, imp, symsOff);
 
   Vec<u8> expNames;
   Vec<ExportSym> expSyms;
@@ -967,6 +977,10 @@ RIVR_NOINLINE bool writeMachoImage(const char* path, Obj& o, ObjTarget& T, u64 b
   if (hasRo) {
     padTo(img, roOff);
     appendBytes(img, o.rodata.p, o.rodata.n);
+  }
+  if (esyms.n) {
+    padTo(img, symsOff);
+    appendBytes(img, esyms.p, esyms.n);
   }
   padTo(img, textSegSize);
   if (hasData) {

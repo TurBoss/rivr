@@ -554,4 +554,11 @@ void softFloatSigs(IRModule& m, bool doubles) {
   SoftFP s(m, nullptr, doubles);
   for (CallSig& c : m.sigs)
     s.signature(c);
+  for (IRFunc* f : m.funcs)
+    if (!f->blocks.n) {
+      f->retTy = s.intTy(f->retTy);
+      for (u8& t : f->paramTy)
+        t = s.intTy(t);
+      s.signature(f->abi);
+    }
 }

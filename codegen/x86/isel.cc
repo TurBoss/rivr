@@ -3262,7 +3262,7 @@ struct Sel : ISel {
       u32 sym = splatPool(i);
       MInst& m = putLd(MOVDQU_LD, v(i), pcb, 0);
       vm(m);
-      m.aux |= X_ALIGN;
+      m.aux |= X_ALIGN | X_POOL;
       m.sym = sym;
       if (pcb)
         m.flags = MF_PCREL;
@@ -3864,6 +3864,7 @@ struct Sel : ISel {
           indices[j] = (u8)j;
         u32 ctl = newV(RC_VEC);
         MInst& ld = vm(putLd(MOVDQU_LD, ctl, 0, 0));
+        ld.aux |= X_POOL;
         ld.nu = 0;
         ld.flags = MF_DATA;
         ld.sym = T->vecPoolEntry(M, indices, sizeof indices);

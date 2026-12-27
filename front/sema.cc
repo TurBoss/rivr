@@ -1680,13 +1680,17 @@ void Sema::checkOverloads() {
     Vec<Func*> group;
     for (Func* p = fnBySym[f->name]; p; p = p->nextSame)
       group.push(p);
-    bool over = false;
-    for (u32 i = 0; i < group.n && !over; i++)
-      for (u32 j = i + 1; j < group.n && !over; j++)
-        if (group[i]->loc.file == group[j]->loc.file || (group[i]->pub && group[j]->pub))
-          over = true;
-    if (over)
-      mangleOverloads(group);
+    Vec<Func*> coll;
+    for (u32 i = 0; i < group.n; i++) {
+      bool hit = false;
+      for (u32 j = 0; j < group.n && !hit; j++)
+        if (i != j && (group[i]->loc.file == group[j]->loc.file || (group[i]->pub && group[j]->pub)))
+          hit = true;
+      if (hit)
+        coll.push(group[i]);
+    }
+    if (coll.n)
+      mangleOverloads(coll);
   }
 }
 

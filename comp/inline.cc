@@ -1461,6 +1461,10 @@ struct Inliner {
         Vec<Block*> blocks;
         blocks.push(b);
         IRFunc* cold = outline(f, blocks, liveIn, localConsts, term->args.n != 0, sig, coldFn);
+        for (DbgVar v : f->dbgVars) {
+          v.slot = -1;
+          cold->dbgVars.push(v);
+        }
         StrBuf nm;
         nm.put("__cold_").put(S(f->name)).put('_').putU64(outIdx++);
         cold->name = nm.intern();
@@ -1788,6 +1792,8 @@ struct Inliner {
           if (costs[fi] + costs[t] <= growthCap)
             reach += costs[t];
         }
+        Vec<Vec<Inst*>> slotInsts;
+        bool slotsValid = false;
         auto runs = [&](Inst* call) { return time < 0 ? 1 : call->bb->id < rel.n ? rel[call->bb->id]
                                                                                  : 0; };
         // the call sequence's part of the time of f and the callee
@@ -1913,9 +1919,18 @@ struct Inliner {
                 continue;
               bool scalar = true, loop = false;
               auto visit = [&](Inst* u) { loop = loop || (!f->cold && !coldBlock(u->bb) && inCycle(u->bb)); };
-              for (Block* b : f->blocks)
-                for (Inst* i : b->insts)
-                  if (scalar && !i->dead && i->op == Op::Slot && i->imm == s->imm)
+              if (!slotsValid) {
+                slotInsts.clear();
+                slotInsts.resize(f->slots.n);
+                for (Block* b : f->blocks)
+                  for (Inst* i : b->insts)
+                    if (!i->dead && i->op == Op::Slot && (u64)i->imm < slotInsts.n)
+                      slotInsts[(u32)i->imm].push(i);
+                slotsValid = true;
+              }
+              if ((u64)s->imm < slotInsts.n)
+                for (Inst* i : slotInsts[(u32)s->imm])
+                  if (scalar && !i->dead)
                     scalar = localAfterInline(i, inlines, visit);
               if (scalar && loop)
                 return true;
@@ -1983,6 +1998,7 @@ struct Inliner {
                   break;
                 }
           bool returned = inlineCall(f, call, g);
+          slotsValid = false;
           // Even a root can retain dead CallRes pieces or an unreachable continuation.
           cleanup |= inlPieces.n != 0 || !returned;
           if (remSites[g->index])

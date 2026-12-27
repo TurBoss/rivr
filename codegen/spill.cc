@@ -730,16 +730,42 @@ void coalesceSlots(MFunc& f, Target& T, u32 first) {
   // non-interfering spill slots of matching size/align to keep the stack frame
   // compact (disp8 encodings and lower L1i/L1d footprint).
   if (ns > 16) {
-    Vec<u32> reps;
+    struct BucketKey {
+      u64 size;
+      u32 align;
+      bool scalable;
+    };
+    Vec<BucketKey> bkeys;
+    Vec<Vec<u32>> breps;
+    auto bucketOf = [&](const MSlot& s) -> Vec<u32>& {
+      for (u32 i = 0; i < bkeys.n; i++)
+        if (bkeys[i].size == s.size && bkeys[i].align == s.align && bkeys[i].scalable == s.scalable)
+          return breps[i];
+      bkeys.push(BucketKey{s.size, s.align, s.scalable});
+      return breps.add();
+    };
+    Vec<u8> single;
+    single.assign(ns, 1);
+    for (u32 x = 0; x < ns; x++)
+      if (find(x) != x)
+        single[find(x)] = 0;
     for (u32 x = 0; x < ns; x++) {
       if (find(x) != x || !known[x])
         continue;
+      Vec<u32>& reps = bucketOf(f.slots[first + x]);
       bool merged = false;
-      for (u32 r : reps)
+      bool sx = single[x] != 0;
+      u32 xw = x >> 6;
+      u64 xbit = 1ull << (x & 63);
+      for (u32 r : reps) {
+        if (sx && (row.p[(size_t)r * W + xw] & xbit))
+          continue;
         if (join(r, x)) {
+          single[r] = 0;
           merged = true;
           break;
         }
+      }
       if (!merged)
         reps.push(x);
     }

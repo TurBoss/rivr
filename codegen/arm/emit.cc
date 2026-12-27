@@ -217,6 +217,8 @@ void ARM::operands(const MInst& m, Vec<u32>& uses, Vec<u32>& defs, bool& clobber
   static constexpr CallOps co = {P_ENTRY, P_CALL, P_CALLR, P_TAIL, P_RET, countof(regs), regs, 0xffffu};
   if (stdOperands(m, co, uses, defs, clobber))
     return;
+  if (m.op >= LDPW && m.op <= STPQ && (m.aux & 3))
+    defs.push(m.r[m.op >= STPW ? 0 : 2]);
   switch (m.op) {
   // structures in v28..: loads define them (lane loads keep the other lanes), stores read them
   case VLDSEG:
@@ -316,9 +318,19 @@ void ARM::schedInfo(const MInst& m, SchedInfo& s) {
         s.defCls.push(OC_NONE);
         s.defCls.push(OC_ALU);
       }
-    } else if (m.op >= LDPW && m.op <= LDPQ) {
-      s.base = 2;
-      s.addr = 1 << 2;
+    } else if (m.op >= LDPW && m.op <= STPQ) {
+      if (m.op <= LDPQ) {
+        s.base = 2;
+        s.addr = 1 << 2;
+      }
+      if (m.aux & 3) {
+        s.bytes = 0;
+        if (s.load) {
+          s.defCls.push(OC_NONE);
+          s.defCls.push(OC_NONE);
+          s.defCls.push(OC_ALU);
+        }
+      }
     } else if (m.op == VLDN || m.op == VSTN) {
       s.bytes = (u8)m.aux;
     } else if (m.op == ZLDFF1) {

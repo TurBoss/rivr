@@ -690,7 +690,7 @@ void pgoApply(IRModule& M, const char* path) {
           continue;
         IRFunc* g = findByHash(addrToHash(hit->targetAddr));
         if (!g || g == f || g->variadic || g->sret || g->abi.retTy.n > 1 || g->retTy != ci->ty ||
-            g->nparams != ci->args.n - 1)
+            g->nparams != ci->args.n - 1 || (u32)ci->imm >= M.sigs.n || !sameCallSig(g->abi, M.sigs[(u32)ci->imm]))
           continue;
         bool sigOk = true;
         for (u32 a = 0; a < g->nparams; a++)
@@ -740,6 +740,8 @@ void pgoApply(IRModule& M, const char* path) {
       // fastB: direct Call(g, args...)
       Inst* dcall = f->emitEnd(fastB, Op::Call, ci->ty, ci->loc);
       dcall->imm = g->index;
+      dcall->size = ci->size;
+      dcall->sign = ci->sign;
       for (u32 a = 1; a < ci->args.n; a++)
         addArg(dcall, ci->args[a]);
       irEmitBr(f, fastB, joinB, ci->loc);

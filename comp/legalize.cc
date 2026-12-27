@@ -91,6 +91,7 @@ struct Legalizer : Rewriter {
     Inst* c = mk(templ ? templ->op : Op::Call, ty == WT ? HT : ty);
     c->imm = fn;
     c->aux = templ ? templ->aux : 0;
+    c->vol = templ ? templ->vol : false;
     for (Inst* a : words)
       addArg(c, a);
     // the result in pieces, CallRes may become dead

@@ -633,7 +633,7 @@ void X86::schedInfo(const MInst& m, SchedInfo& s) {
 // pool; x87 arithmetic of registers (a product's operand scaled by 2^-15360)
 bool X86::invariant(const MInst& m) {
   return row(m.op).flags & OF_INV || (m.op == LEA && ((m.flags & MF_FRAME) || m.index)) || ((m.op == LDF || (m32 && m.op == XLD)) && (m.aux & XK_POOL)) ||
-         (m.op == MOVDQU_LD && (m.flags & MF_DATA) && !(m.aux & X_MASK));
+         (m.op == MOVDQU_LD && (m.flags & MF_DATA) && (m.aux & X_POOL));
 }
 
 SpillForm X86::spillForm(u32 reg, u8 cls) {
@@ -1149,10 +1149,8 @@ RIVR_NOINLINE u8 X86::flagsRW(const MInst& m) {
   // the i386 operations too (AHOP tests ah after fnstsw)
   if (m.op >= OP_COUNT)
     return 0;
-  static u8 cache[OP_COUNT];
-  static bool init = false;
-  if (!init) {
-    init = true;
+  if (!flagsCacheInit) {
+    flagsCacheInit = true;
     SchedInfo s;
     for (u32 op = 0; op < OP_COUNT; op++) {
       switch (op) {
@@ -1166,7 +1164,7 @@ RIVR_NOINLINE u8 X86::flagsRW(const MInst& m) {
       case WINPROBE:
       case MFENCE:
       case ATOMIC_RMW:
-      case ATOMIC_CAS: cache[op] = 2; continue;
+      case ATOMIC_CAS: flagsCache[op] = 2; continue;
       default: break;
       }
       MInst probe{};
@@ -1181,10 +1179,10 @@ RIVR_NOINLINE u8 X86::flagsRW(const MInst& m) {
       for (u32 r : s.defs)
         if (r == RES0)
           a |= 2;
-      cache[op] = a;
+      flagsCache[op] = a;
     }
   }
-  return cache[m.op];
+  return flagsCache[m.op];
 }
 
 // test r, r goes where an earlier ALU instruction in the block set ZF and SF
@@ -1787,7 +1785,8 @@ void X86::finalize(MFunc& f) {
     frameNeed(f, *this, regs, need);
   }
 
-  patchFrame(f, realign ? (i64)saved.n * W : F, MF_HERE | MF_DBG | MF_DATA | MF_PCREL);
+  i64 xmmBytes = realign ? (i64)savedX.n * 16 : 0;
+  patchFrame(f, realign ? (i64)saved.n * W + xmmBytes : F, MF_HERE | MF_DBG | MF_DATA | MF_PCREL);
   if (!F)
     return;
   // the CFA is rsp + W at entry, above the return address
@@ -1847,19 +1846,34 @@ void X86::finalize(MFunc& f) {
     p.creg = dwarfReg(s.first);
     p.coff = cfa;
   }
+  u32 xaux = vexAll ? X_VEX | X_V128 : 0u;
   if (realign) {
     i64 alLocal = alignUp(local, maxSlotAlign);
-    markCfiCfaReg(pushI(pro, P_MV, RBP, RSP), dwarfReg(RBP), cfa);
+    if (xmmBytes)
+      markCfiDef(push2i(pro, SUBI, RSP, xmmBytes), cfa + xmmBytes);
+    markCfiCfaReg(pushI(pro, P_MV, RBP, RSP), dwarfReg(RBP), cfa + xmmBytes);
+    for (u32 k = 0; k < savedX.n; k++) {
+      i64 xo = (i64)k * 16;
+      MInst& m = pushSt(pro, MOVDQU_ST, RBP, savedX[k].first, xo);
+      m.aux = xaux;
+      markCfiSave(m, dwarfReg(savedX[k].first), xo - (cfa + xmmBytes));
+    }
     push2i(pro, ANDI, RSP, -(i64)maxSlotAlign);
     probe(alLocal);
     if (alLocal)
       push2i(pro, SUBI, RSP, alLocal);
-    markCfiCfaReg(pushI(epi, P_MV, RSP, RBP), dwarfReg(RSP), cfa);
+    markCfiCfaReg(pushI(epi, P_MV, RSP, RBP), dwarfReg(RSP), cfa + xmmBytes);
+    for (u32 k = 0; k < savedX.n; k++) {
+      MInst& m = pushLd(epi, MOVDQU_LD, savedX[k].first, RSP, (i64)k * 16);
+      m.aux = xaux;
+      markCfiRestore(m, dwarfReg(savedX[k].first));
+    }
+    if (xmmBytes)
+      markCfiDef(push2i(epi, ADDI, RSP, xmmBytes), cfa);
   } else {
     probe(local);
     if (local)
       markCfiDef(push2i(pro, SUBI, RSP, local), F + W);
-    u32 xaux = vexAll ? X_VEX | X_V128 : 0u;
     for (auto& s : savedX) {
       MInst& m = pushSt(pro, MOVDQU_ST, RSP, s.first, s.second);
       m.aux = xaux;

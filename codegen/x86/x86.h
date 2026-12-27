@@ -57,7 +57,8 @@ enum : u32 { X_W = 1u << 0,
              X_FMA213 = 1u << 18,
              X_V256 = 1u << 19,
              X_KREG = 20,
-             X_KMASK = 1u << 22 };
+             X_KMASK = 1u << 22,
+             X_POOL = 1u << 23 };
 // SSSE3, SSE4.1 and AVX are levels: each includes the ones before, AVX2 all
 enum Ext : u32 { EXT_AVX2 = 1u << 0,
                  EXT_MMX = 1u << 1,
@@ -226,6 +227,8 @@ struct X86 : Target {
   u32 immCost(::Op op, i64 v) const override { return v >= INT32_MIN && v <= INT32_MAX ? 0 : 1; }
   bool m32 = false;   // i386: 32-bit mode, x87 floats (i386.cc, x87.cc)
   bool krnl = false;  // krnl microkernel: int $0x80 IoRing ABI, baseAddr 0x1000000000
+  u8 flagsCache[OP_COUNT] = {};
+  bool flagsCacheInit = false;
   explicit X86(bool i386 = false, bool macos = false, bool krnl = false, bool windows = false, bool ilp32 = false,
                bool dos = false);
   void isel(IRModule& m, IRFunc& f, MFunc& mf) override;
@@ -255,7 +258,7 @@ struct X86 : Target {
   bool onePlace(const MInst& m) override { return m.op == PCBASE || (m.flags & MF_HERE); }
   bool remat(const MInst& m) override {
     if (m.nd == 1 && !m.nu &&
-        ((m.op == MOVDQU_LD && (m.flags & MF_DATA) && !(m.aux & X_MASK)) || m.op == VZERO || m.op == VONES ||
+        ((m.op == MOVDQU_LD && (m.flags & MF_DATA) && (m.aux & X_POOL)) || m.op == VZERO || m.op == VONES ||
          m.op == FZERO || m.op == P_LA || m.op == P_LAF || (m.op == LDF && (m.aux & XK_POOL))))
       return true;
     if (m.op == LEA && (m.flags & MF_FRAME) && m.nd == 1 && m.nu == 1 && m.r[1] == RSP)

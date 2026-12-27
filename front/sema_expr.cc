@@ -1158,9 +1158,10 @@ RIVR_NOINLINE Type* Sema::expr(Expr* e, Type* ex) {
   case EK::If:
   case EK::Block:
   case EK::Switch:
-    // { x } for a struct: a literal of one value
+    // { x } for a struct: a literal of one value (unless a move expression or empty struct)
     if (e->k == EK::Block && ex && ex->plain()->kind == Type::Struct && e->st->body.n == 1 && e->st->tail &&
-        e->st->body[0]->k == SK::Expr) {
+        e->st->body[0]->k == SK::Expr && e->st->body[0]->e->k != EK::Move &&
+        (!ex->plain()->sd || ex->plain()->sd->fields.n || hasCtors(ex->plain()->sd))) {
       Stmt* st = e->st;
       e->st = nullptr;
       e->k = EK::StructLit;
@@ -2733,10 +2734,15 @@ Type* Sema::switchStmt(Stmt* s, bool val, Type* ex) {
   u32 nmiss = 0;
   if (!def && !bad(t) && !strSw) {
     auto covered = [&](i64 v) {
-      for (const Lab& lb : labs)
-        if (leVal(lb.lo, v) && leVal(v, lb.hi))
-          return true;
-      return false;
+      u32 lo = 0, hi = labs.n;
+      while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (leVal(labs[mid].hi, v) && labs[mid].hi != v)
+          lo = mid + 1;
+        else
+          hi = mid;
+      }
+      return lo < labs.n && leVal(labs[lo].lo, v) && leVal(v, labs[lo].hi);
     };
     if (t->ed && !t->ed->flags) {
       if (!t->ed->valued)
@@ -2831,7 +2837,9 @@ bool Sema::matches(TypeExpr* te, Type* t, Sema& s) {
 }
 
 void Sema::typeSwitch(Stmt* s) {
+  uneval++;
   Type* t = expr(s->e, nullptr);
+  uneval--;
   Type* pt = bad(t) ? nullptr : t->plain();
   Case* pick = nullptr;
   Case* def = nullptr;

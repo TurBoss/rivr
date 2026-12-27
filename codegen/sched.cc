@@ -809,9 +809,10 @@ struct Sched {
         if (t + es[x].lat > ready[es[x].to])
           ready[es[x].to] = t + es[x].lat;
       done[k] = 1;
-      for (const Edge& b : bk)
-        if (b.from == k && !done[b.to] && t + b.lat > ready[b.to])
-          ready[b.to] = t + b.lat;
+      if (nodes[s + k].inc)
+        for (const Edge& b : bk)
+          if (b.from == k && !done[b.to] && t + b.lat > ready[b.to])
+            ready[b.to] = t + b.lat;
     }
     return end;
   }
@@ -890,9 +891,10 @@ struct Sched {
     for (u32 q = succ0[k]; q < succ0[k + 1]; q++)
       if (t + es[q].lat > ready[es[q].to])
         ready[es[q].to] = t + es[q].lat;
-    for (const Edge& b : bk)
-      if (b.from == k && !done[b.to] && t + b.lat > ready[b.to])
-        ready[b.to] = t + b.lat;
+    if (x.inc)
+      for (const Edge& b : bk)
+        if (b.from == k && !done[b.to] && t + b.lat > ready[b.to])
+          ready[b.to] = t + b.lat;
     return t + (x.lat ? x.lat : 1);
   }
   // the model's cycles to run the region's nodes in order from group G
@@ -1076,7 +1078,27 @@ struct Sched {
         }
       }
       if (best == NONE) {
-        t++;
+        if (slots) {
+          t++;
+        } else {
+          u32 nextT = ~0u;
+          for (u32 c = 0; c < cand.n; c++) {
+            u32 k = cand[c];
+            Node& x = nodes[s + k];
+            u32 at = ready[k];
+            if (x.units) {
+              u32 umin = ~0u;
+              for (u32 u = 0; u < UNITS; u++)
+                if ((x.units >> u & 1) && unitFree[u] < umin)
+                  umin = unitFree[u];
+              if (umin > at)
+                at = umin;
+            }
+            if (at < nextT)
+              nextT = at;
+          }
+          t = nextT > t && nextT != ~0u ? nextT : t + 1;
+        }
         slots = 0;
         continue;
       }
@@ -1091,9 +1113,10 @@ struct Sched {
       if (x.iss > 1)
         issueFree = t + x.iss;
       done[k] = 1;
-      for (const Edge& b : bk)
-        if (b.from == k && !done[b.to] && t + b.lat > ready[b.to])
-          ready[b.to] = t + b.lat;
+      if (nodes[s + k].inc)
+        for (const Edge& b : bk)
+          if (b.from == k && !done[b.to] && t + b.lat > ready[b.to])
+            ready[b.to] = t + b.lat;
       for (u32 q = succ0[k]; q < succ0[k + 1]; q++) {
         u32 to = es[q].to;
         if (t + es[q].lat > ready[to])

@@ -1788,7 +1788,7 @@ RIVR_NOINLINE static void emitDataSections(IRModule& M, Target& T, const Compile
     for (u32 gi = 0; gi < M.globals.n; gi++) {
       if ((M.globals[gi].exported && (!M.globals[gi].weak || M.globals[gi].keep)) || M.globals[gi].section)
         use(gi);
-      if (M.globals[gi].exported)
+      if (M.globals[gi].exported && !M.globals[gi].tls)
         nexport++;
     }
   // the MIPS GOT: its reserved words and the words of all exported data after them

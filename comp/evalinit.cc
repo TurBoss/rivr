@@ -195,7 +195,8 @@ struct Eval {
     case Op::FLe: r.v = x[0].cmp(x[1]) <= 0; return true;
     case Op::FToI: {
       const Real top = Real::of((u64)1 << (bits - 1)), end = i->sign ? top : top + top;
-      if (x[0].cmp(end) != -1 || (i->sign ? x[0].cmp(-top) == -1 : x[0].neg && x[0].kind != Real::Zero && x[0].e > 0))
+      if (x[0].kind != Real::Finite || x[0].cmp(end) != -1 ||
+          (i->sign ? x[0].cmp(-top) == -1 : x[0].neg && x[0].kind != Real::Zero && x[0].e > 0))
         return false;
       const i64 t = (i64)x[0].trunc();
       r.v = i->imm ? canonW(t >> (i->imm == 2 ? M.wordBits : 0), M.wordBits) : canonW(t, bits);
@@ -510,6 +511,8 @@ struct Eval {
           break;
         }
         case Op::Ret:
+          if (i->imm)
+            return false;
           for (u32 j = 0; j < i->args.n; j++)
             rets.push(arg(j));
           return true;
