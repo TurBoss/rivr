@@ -213,8 +213,8 @@ fn bool service_word(*u8 word) {
 }
 
 // init owns filesystem services. Send a single command and wait for its reply.
-fn i64 volume_command(*u8 src, *u8 tgt, *u8 fstype, bool rw, bool want_loop = false,
-        i64 offset = 0) {
+fn i64 volume_command(*u8 src, *u8 tgt, *u8 fstype, bool rw, bool want_loop = false, i64 offset = 0,
+        *u8 extra_opts = null) {
     String path, cmd;
     i64 r = resolve_path(tgt, &path, true);
     if (r < 0)
@@ -234,11 +234,24 @@ fn i64 volume_command(*u8 src, *u8 tgt, *u8 fstype, bool rw, bool want_loop = fa
             cmd.append(fstype);
             cmd.push(' ');
         }
-        if want_loop || offset > 0 {
-            cmd.append("-o loop");
+        bool has_extra = extra_opts != null && extra_opts[0] != 0;
+        if want_loop || offset > 0 || has_extra {
+            if (has_extra && !service_word(extra_opts))
+                return -22;
+            cmd.append("-o ");
+            bool need_comma = false;
+            if want_loop || offset > 0 {
+                cmd.append("loop");
+                need_comma = true;
+            }
             if offset > 0 {
                 cmd.append(",offset=");
                 cmd.append(offset);
+            }
+            if has_extra {
+                if (need_comma)
+                    cmd.push(',');
+                cmd.append(extra_opts);
             }
             cmd.push(' ');
         }
@@ -261,7 +274,7 @@ fn i64 volume_command(*u8 src, *u8 tgt, *u8 fstype, bool rw, bool want_loop = fa
     if (r < 0) r else if (r == cmd.len() as i64) 0 else -5
 }
 
-fn bool parse_loop_data(*u8 data, *bool want_loop, *i64 offset) {
+fn bool parse_mount_data(*u8 data, *bool want_loop, *i64 offset, *String extra) {
     if (data == null || data[0] == 0)
         return true;
     Str s(data);
@@ -279,6 +292,17 @@ fn bool parse_loop_data(*u8 data, *bool want_loop, *i64 offset) {
                     return false;
                 *want_loop = true;
                 *offset = v;
+            } else if t.starts_with(Str("subvol=")) && t.n > 7 {
+                if (extra.len() > 0)
+                    extra.push(',');
+                extra.append(t);
+            } else if t.starts_with(Str("subvolid=")) && t.n > 9 {
+                i64 v, bool ok = t.from(9).to_i64();
+                if (!ok || v <= 0)
+                    return false;
+                if (extra.len() > 0)
+                    extra.push(',');
+                extra.append(t);
             } else {
                 return false;
             }
@@ -363,16 +387,18 @@ pub fn i64 mount(*u8 src, *u8 tgt, *u8 fstype, u64 flags, *u8 data) {
         return -22;
     bool want_loop = false;
     i64 loop_offset = 0;
-    if (!parse_loop_data(data, &want_loop, &loop_offset))
+    String extra_opts;
+    if (!parse_mount_data(data, &want_loop, &loop_offset, &extra_opts))
         return -ENOSYS;
-    if (flags == MS_BIND && fstype == null && !want_loop)
+    *u8 ep = if (extra_opts.len() > 0) extra_opts.c() else null;
+    if (flags == MS_BIND && fstype == null && !want_loop && ep == null)
         return bind_mount(src, tgt);
     if ((flags & ~MS_RDONLY) != 0)
         return -ENOSYS;
     Str device(src);
     if (!want_loop && (device.starts_with(Str("/dev/")) || device.starts_with(Str("UUID=")) ||
             device.starts_with(Str("PARTUUID=")) || device.starts_with(Str("LABEL="))))
-        return volume_command(src, tgt, fstype, (flags & MS_RDONLY) == 0);
+        return volume_command(src, tgt, fstype, (flags & MS_RDONLY) == 0, false, 0, ep);
 
     // Regular image file: auto-attach via init/loop-srv (and auto-detach on umount).
     KrnlStatInfo st;
@@ -389,8 +415,8 @@ pub fn i64 mount(*u8 src, *u8 tgt, *u8 fstype, u64 flags, *u8 data) {
         i64 rr = resolve_path(src, &src_abs, false);
         if (rr < 0)
             return rr;
-        return volume_command(src_abs.c(), tgt, fstype, (flags & MS_RDONLY) == 0, true,
-            loop_offset);
+        return volume_command(src_abs.c(), tgt, fstype, (flags & MS_RDONLY) == 0, true, loop_offset,
+            ep);
     }
     if (fstype == null && flags == 0) bind_mount(src, tgt) else -ENOSYS
 }
