@@ -1080,6 +1080,8 @@ enum CFuncId : u64 {
   CF_DBG_UPVALUEID,
   CF_DBG_UPVALUEJOIN,
   CF_DBG_GETREGISTRY,
+  CF_DBG_GETUSERVALUE,
+  CF_DBG_SETUSERVALUE,
   // io / os
   CF_IO_OPEN,
   CF_IO_POPEN,
@@ -1227,6 +1229,7 @@ struct CallIC {
   bool mega = false;
   bool isMethod = false;
   u64 targets[MAX_PIC] = {0, 0, 0, 0};  // observed callee LuaVal (closure or cfunc)
+  bool isTail = false;
 };
 
 struct UpvalDesc {
@@ -1370,6 +1373,9 @@ struct HookState {
   u32 count = 0;
   u32 counter = 0;
   u32 lastLine = 0;
+  LuaProto* lastProto = nullptr;
+  u32 ftransfer = 0;
+  u32 ntransfer = 0;
   bool active = false;
 };
 
@@ -1386,10 +1392,11 @@ struct CallFrame {
   size_t pc = 0;
   u16 retDst = 0;
   u16 nwant = 0;
-  u8 callKind = 0;  // 0 = normal call, 1 = OP_TFORLOOP
+  u8 callKind = 0;  // 0 = normal call, 1 = OP_TFORLOOP, 2/3 = cmp, 4 = tostring, 5 = pairs, 6 = pcall yield, 7 = tail return
   i32 tforOff = 0;
   bool isPcall = false;
   bool pcallTail = false;
+  bool isTailCall = false;
   u64 pcallHandler = TAG_NIL;
   size_t pcallBaseVTop = 0;
   size_t pcallTbcSize = 0;
@@ -1534,6 +1541,7 @@ struct alignas(8) LuaUserdata {
   size_t size = 0;
   LuaTable* metatable = nullptr;
   LuaTable* env = nullptr;
+  std::vector<u64> uservalues;
   u32 flags = 0;  // bit 0: marked, bit 1: alive, bit 2: finalized, bit 4: newproxy
   LuaUserdata* nextAll = nullptr;
 };
@@ -1606,10 +1614,11 @@ struct InterpFrame {
   LuaClosure* cl = nullptr;
   size_t pc = 0;
   size_t base = 0;
-  const u64* varargPtr = nullptr;
+  u64* varargPtr = nullptr;
   u64 nvarargs = 0;
   const char* callName = nullptr;
   const char* callNameWhat = nullptr;
+  bool isTailCall = false;
 };
 
 struct TbcSlot {
@@ -1740,6 +1749,7 @@ struct VM {
   int activeErrCFrames = 0;
   const char* pendingCallName = nullptr;
   const char* pendingCallNameWhat = nullptr;
+  bool pendingCallIsTail = false;
   bool curCallIsMethod = false;
   bool directFromPcall = false;
 
@@ -1762,13 +1772,14 @@ struct VM {
   LuaTable* numMeta = nullptr;
   LuaTable* funcMeta = nullptr;
   LuaTable* threadMeta = nullptr;
+  bool anyPrimMeta = false;
   LuaTable* argTbl = nullptr;
   LuaTable* packageTbl = nullptr;
   LuaTable* packageLoaded = nullptr;
   LuaTable* packagePreload = nullptr;
   LuaFile *ioStdin = nullptr, *ioStdout = nullptr, *ioStderr = nullptr;
   LuaFile *ioDefaultIn = nullptr, *ioDefaultOut = nullptr;
-  LuaProto *wrapProto = nullptr, *gmatchProto = nullptr, *linesProto = nullptr;
+  LuaProto *wrapProto = nullptr, *gmatchProto = nullptr, *linesProto = nullptr, *pcallProxyProto = nullptr;
 
   // RNG state for math.random (xoshiro256**)
   u64 rngS[4] = {};
@@ -2135,6 +2146,8 @@ struct VM {
       markTable(ud->metatable);
     if (ud->env)
       markTable(ud->env);
+    for (u64 uv : ud->uservalues)
+      markVal(uv);
   }
   void markCClosure(LuaCClosure* ccl) {
     if (!ccl || (ccl->flags & 1u))
@@ -2963,10 +2976,11 @@ struct VM {
   LuaCData* makeCTypeObj(u32 ctid) {
     return allocCData(ctid, CD_CTYPE);
   }
-  LuaUserdata* allocUserdata(size_t sz) {
+  LuaUserdata* allocUserdata(size_t sz, size_t nuvalues = 1) {
     LuaUserdata* ud = new LuaUserdata();
     ud->size = sz;
     ud->data = sz > 0 ? std::calloc(1, sz) : nullptr;
+    ud->uservalues.assign(nuvalues, TAG_NIL);
     ud->flags = 2u;  // alive
     ud->nextAll = allUserdata;
     allUserdata = ud;
@@ -4510,7 +4524,7 @@ struct VM {
   std::string toString(u64 v) {
     if (isCData(v))
       return cdataToString(asCData(v));
-    if (isTbl(v) || isFile(v) || isBuffer(v) || isUserdata(v) || isLightUD(v)) {
+    if (isTbl(v) || isFile(v) || isBuffer(v) || isUserdata(v) || isLightUD(v) || __builtin_expect(anyPrimMeta, 0)) {
       u64 mm = getMetaEvent(v, sToStr);
       if (mm != TAG_NIL) {
         u64 args[1] = {v};
@@ -4616,19 +4630,19 @@ struct VM {
   bool cdataLt(u64 a, u64 b);
   bool cdataLe(u64 a, u64 b);
   std::string cdataToString(LuaCData* cd);
-  void fireHook(HookState& hs, const char* ev, i64 line = -1);
+  void fireHook(HookState& hs, const char* ev, i64 line = -1, u32 ftransfer = 0, u32 ntransfer = 0);
   std::string dumpProto(LuaProto* fn, bool strip);
   LuaProto* undumpProto(const std::string& data, std::string& errOut);
 
   void initStdLib();
   u64 callCFunc(u64 id, const u64* args, u64 nargs);
   u64 call(u64 callee, u64* args, u64 nargs, u16 nwant = 1);
-  u64 execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, const u64* deoptRegs, size_t startPc, bool resumeDelivered = false);
-  u64 execInterp(LuaClosure* cl, const u64* args, u64 nargs, const u64* deoptRegs = nullptr, size_t startPc = 0) {
+  u64 execBytecode(LuaThread* th, LuaClosure* cl, u64* args, u64 nargs, const u64* deoptRegs, size_t startPc, bool resumeDelivered = false);
+  u64 execInterp(LuaClosure* cl, u64* args, u64 nargs, const u64* deoptRegs = nullptr, size_t startPc = 0) {
     return execBytecode(nullptr, cl, args, nargs, deoptRegs, startPc);
   }
   bool execThread(LuaThread* th, const u64* resumeArgs, u64 nResumeArgs, bool alreadyDelivered = false) {
-    execBytecode(th, nullptr, resumeArgs, nResumeArgs, nullptr, 0, alreadyDelivered);
+    execBytecode(th, nullptr, const_cast<u64*>(resumeArgs), nResumeArgs, nullptr, 0, alreadyDelivered);
     return true;
   }
   int execThreadFast(LuaThread* th, const u64* args, u64 nargs);
@@ -7917,7 +7931,7 @@ static bool callHookProtected(VM& vm, HookState& hs, u64 evStr, i64 line) {
   return false;
 }
 
-void VM::fireHook(HookState& hs, const char* ev, i64 line) {
+void VM::fireHook(HookState& hs, const char* ev, i64 line, u32 ftransfer, u32 ntransfer) {
   if (hs.active || hs.fn == TAG_NIL)
     return;
   u32 savedNret = nret;
@@ -7926,7 +7940,11 @@ void VM::fireHook(HookState& hs, const char* ev, i64 line) {
   if (!savedRets.empty())
     gcTop = &gf;
   hs.active = true;
+  hs.ftransfer = ftransfer;
+  hs.ntransfer = ntransfer;
   bool ok = callHookProtected(*this, hs, valStr(makeStr(ev)), line);
+  hs.ftransfer = 0;
+  hs.ntransfer = 0;
   hs.active = false;
   if (!savedRets.empty())
     gcTop = gf.prev;
@@ -8701,9 +8719,36 @@ RIVR_LUA_API void lua_createtable(lua_State* L, int narr, int nrec) {
 }
 
 RIVR_LUA_API void* lua_newuserdata(lua_State* L, size_t sz) {
-  LuaUserdata* ud = L->vm->allocUserdata(sz);
+  LuaUserdata* ud = L->vm->allocUserdata(sz, 1);
   L->stack.push_back(valUserdata(ud));
   return ud->data;
+}
+
+RIVR_LUA_API void* lua_newuserdatauv(lua_State* L, size_t sz, int nuvalue) {
+  LuaUserdata* ud = L->vm->allocUserdata(sz, nuvalue > 0 ? (size_t)nuvalue : 0);
+  L->stack.push_back(valUserdata(ud));
+  return ud->data;
+}
+
+RIVR_LUA_API int lua_getiuservalue(lua_State* L, int idx, int n) {
+  u64 v = capiGetVal(L, idx);
+  if (!isUserdata(v) || n < 1 || (size_t)n > asUserdata(v)->uservalues.size()) {
+    L->stack.push_back(TAG_NIL);
+    return LUA_TNONE;
+  }
+  u64 uv = asUserdata(v)->uservalues[(size_t)(n - 1)];
+  L->stack.push_back(uv);
+  return lua_type(L, -1);
+}
+
+RIVR_LUA_API int lua_setiuservalue(lua_State* L, int idx, int n) {
+  u64 uv = L->stack.back();
+  L->stack.pop_back();
+  u64 v = capiGetVal(L, idx);
+  if (!isUserdata(v) || n < 1 || (size_t)n > asUserdata(v)->uservalues.size())
+    return 0;
+  asUserdata(v)->uservalues[(size_t)(n - 1)] = uv;
+  return 1;
 }
 
 RIVR_LUA_API int lua_getmetatable(lua_State* L, int idx) {
@@ -9245,6 +9290,8 @@ void VM::initStdLib() {
   setF(dbgT, "upvalueid", valCFunc(CF_DBG_UPVALUEID));
   setF(dbgT, "upvaluejoin", valCFunc(CF_DBG_UPVALUEJOIN));
   setF(dbgT, "getregistry", valCFunc(CF_DBG_GETREGISTRY));
+  setF(dbgT, "getuservalue", valCFunc(CF_DBG_GETUSERVALUE));
+  setF(dbgT, "setuservalue", valCFunc(CF_DBG_SETUSERVALUE));
   setG("debug", valTbl(dbgT));
 
   // jit (LuaJIT control table)
@@ -9328,16 +9375,28 @@ void VM::initStdLib() {
   gmatchProto->code.push_back({OP_TAILCALL, 0, 1, 0});
 
   linesProto = makeProto("<io_lines>");
-  linesProto->nregs = 3;
+  linesProto->nregs = 4;
   linesProto->jitTried = true;
   linesProto->upvalDescs.push_back({false, false, 0});
   linesProto->upvalDescs.push_back({false, false, 1});
+  linesProto->upvalDescs.push_back({false, false, 2});
   linesProto->consts.push_back(valCFunc(CF_FILE_LINES_ITER));
   linesProto->callICs.push_back(CallIC{MULTRET, false, 0, false, false, {0, 0, 0, 0}});
   linesProto->code.push_back({OP_LOADK, 0, 0, 0});
   linesProto->code.push_back({OP_GETUPVAL, 1, 0, 0});
   linesProto->code.push_back({OP_GETUPVAL, 2, 1, 0});
-  linesProto->code.push_back({OP_TAILCALL, 0, 2, 0});
+  linesProto->code.push_back({OP_GETUPVAL, 3, 2, 0});
+  linesProto->code.push_back({OP_TAILCALL, 0, 3, 0});
+
+  pcallProxyProto = makeProto("<pcall>");
+  pcallProxyProto->nparams = 1;
+  pcallProxyProto->isVararg = true;
+  pcallProxyProto->nregs = 2;
+  pcallProxyProto->jitTried = true;
+  pcallProxyProto->callICs.push_back(CallIC{MULTRET, true, 0, false, false, {0, 0, 0, 0}});
+  pcallProxyProto->code.push_back({OP_VARARG, 1, MULTRET, 0});
+  pcallProxyProto->code.push_back({OP_CALL, 0, 0, 0});
+  pcallProxyProto->code.push_back({OP_RET, 0, MULTRET, 0});
 }
 
 LuaFile* VM::checkOpenFile(u64 v, const char* fnName) {
@@ -9392,14 +9451,27 @@ std::string VM::formatStringImpl(const std::string& fmt, const u64* args, u64 na
     char buf[512];
     if (spec == 'd' || spec == 'i') {
       std::string cf = fspec.substr(0, fspec.size() - 1) + "ll" + spec;
-      int n = std::snprintf(buf, sizeof(buf), cf.c_str(), (long long)numAt(ai++));
-      out.append(buf, (size_t)std::max(0, n));
+      long long iv = (long long)numAt(ai++);
+      int n = std::snprintf(buf, sizeof(buf), cf.c_str(), iv);
+      if (n >= 0 && (size_t)n < sizeof(buf)) {
+        out.append(buf, (size_t)n);
+      } else if (n > 0) {
+        std::string tmp((size_t)n + 1, '\0');
+        std::snprintf(tmp.data(), tmp.size(), cf.c_str(), iv);
+        out.append(tmp.data(), (size_t)n);
+      }
     } else if (spec == 'u' || spec == 'x' || spec == 'X' || spec == 'o') {
       std::string cf = fspec.substr(0, fspec.size() - 1) + "ll" + spec;
       double d = numAt(ai++);
       unsigned long long uv = d < 0 ? (unsigned long long)(long long)d : (unsigned long long)d;
       int n = std::snprintf(buf, sizeof(buf), cf.c_str(), uv);
-      out.append(buf, (size_t)std::max(0, n));
+      if (n >= 0 && (size_t)n < sizeof(buf)) {
+        out.append(buf, (size_t)n);
+      } else if (n > 0) {
+        std::string tmp((size_t)n + 1, '\0');
+        std::snprintf(tmp.data(), tmp.size(), cf.c_str(), uv);
+        out.append(tmp.data(), (size_t)n);
+      }
     } else if (spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G' || spec == 'a' || spec == 'A') {
       double dv = numAt(ai++);
       int n = std::snprintf(buf, sizeof(buf), fspec.c_str(), dv);
@@ -9411,25 +9483,67 @@ std::string VM::formatStringImpl(const std::string& fmt, const u64* args, u64 na
         out.append(tmp.data(), (size_t)n);
       }
     } else if (spec == 'p') {
+      if (ai >= nargs)
+        raiseError("bad argument to 'format' (no value)");
       u64 pv = argAt(ai++);
+      static const char kCFuncBase[256] = {};
       const void* ptr = isTbl(pv)        ? (void*)asTbl(pv)
                         : isStr(pv)      ? (void*)asStr(pv)->c_str()
                         : isFunc(pv)     ? (void*)asClosure(pv)
                         : isCClosure(pv) ? (void*)asCClosure(pv)
+                        : isCFunc(pv)    ? (const void*)(kCFuncBase + (asCFunc(pv) & 255u))
                         : isThread(pv)   ? (void*)asThread(pv)
+                        : isFile(pv)     ? (void*)asFile(pv)
+                        : isBuffer(pv)   ? (void*)asBuffer(pv)
                         : isUserdata(pv) ? (asUserdata(pv)->data ? asUserdata(pv)->data : (void*)asUserdata(pv))
                         : isLightUD(pv)  ? asLightUD(pv)
                         : isCData(pv)    ? asCData(pv)->ptr
                                          : nullptr;
-      int n = ptr ? std::snprintf(buf, sizeof(buf), "%p", ptr) : std::snprintf(buf, sizeof(buf), "(null)");
-      out.append(buf, (size_t)std::max(0, n));
+      char pbuf[64];
+      int pn = ptr ? std::snprintf(pbuf, sizeof(pbuf), "%p", ptr) : std::snprintf(pbuf, sizeof(pbuf), "(null)");
+      std::string pstr(pbuf, (size_t)std::max(0, pn));
+      if (fspec == "%p") {
+        out += pstr;
+      } else {
+        std::string sf = fspec.substr(0, fspec.size() - 1) + "s";
+        int n = std::snprintf(buf, sizeof(buf), sf.c_str(), pstr.c_str());
+        if (n >= 0 && (size_t)n < sizeof(buf)) {
+          out.append(buf, (size_t)n);
+        } else if (n > 0) {
+          std::string tmp((size_t)n + 1, '\0');
+          std::snprintf(tmp.data(), tmp.size(), sf.c_str(), pstr.c_str());
+          out.append(tmp.data(), (size_t)n);
+        }
+      }
     } else if (spec == 'c') {
-      out.push_back((char)(unsigned char)(int)numAt(ai++));
+      char ch = (char)(unsigned char)(int)numAt(ai++);
+      if (fspec == "%c") {
+        out.push_back(ch);
+      } else {
+        bool leftAlign = fspec.find('-') != std::string::npos;
+        size_t width = 0;
+        for (size_t k = 1; k + 1 < fspec.size(); k++)
+          if (std::isdigit((unsigned char)fspec[k]))
+            width = width * 10 + (size_t)(fspec[k] - '0');
+        if (width <= 1) {
+          out.push_back(ch);
+        } else if (leftAlign) {
+          out.push_back(ch);
+          out.append(width - 1, ' ');
+        } else {
+          out.append(width - 1, ' ');
+          out.push_back(ch);
+        }
+      }
     } else if (spec == 's') {
+      if (ai >= nargs)
+        raiseError("bad argument to 'format' (no value)");
       std::string sv = toString(argAt(ai++));
       if (fspec == "%s") {
         out += sv;
       } else {
+        if (sv.find('\0') != std::string::npos)
+          raiseError("bad argument to 'format' (string contains zeros)");
         int n = std::snprintf(buf, sizeof(buf), fspec.c_str(), sv.c_str());
         if (n >= 0 && (size_t)n < sizeof(buf))
           out.append(buf, (size_t)n);
@@ -9442,6 +9556,8 @@ std::string VM::formatStringImpl(const std::string& fmt, const u64* args, u64 na
     } else if (spec == 'q') {
       if (fspec != "%q")
         raiseError("specifier '%q' cannot have modifiers");
+      if (ai >= nargs)
+        raiseError("bad argument to 'format' (no value)");
       u64 qv = argAt(ai++);
       if (isNil(qv) || isBool(qv)) {
         out += toString(qv);
@@ -9993,6 +10109,12 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
         if (got < sizeof(chunk))
           break;
       }
+    }
+    if (src.size() >= 3 && (u8)src[0] == 0xEF && (u8)src[1] == 0xBB && (u8)src[2] == 0xBF)
+      src.erase(0, 3);
+    if (!src.empty() && src[0] == '#') {
+      size_t nl = src.find('\n');
+      src.erase(0, nl == std::string::npos ? src.size() : nl);
     }
     bool isBin = (!src.empty() && src[0] == '\x1b');
     if (nargs >= 2 && !isNil(args[1])) {
@@ -11161,7 +11283,7 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     if (nargs == 1) {
       hi = (i64)numArg(0);
       if (hi == 0) {
-        u64 rv = valNum((double)(i64)(nextRand() >> 11));
+        u64 rv = valNum((double)((i64)nextRand() >> 10));
         setRet(rv);
         return rv;
       }
@@ -11180,8 +11302,9 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
   case CF_MATH_RANDOMSEED: {
     u64 s1 = 0, s2 = 0;
     if (nargs == 0 || (isNil(args[0]) && (nargs < 2 || isNil(args[1])))) {
-      s1 = (u64)std::time(nullptr) ^ ((u64)(uintptr_t)this >> 3);
-      s2 = nextRand();
+      constexpr u64 kMask53 = (1ull << 53) - 1ull;
+      s1 = ((u64)std::time(nullptr) ^ ((u64)(uintptr_t)this >> 3)) & kMask53;
+      s2 = nextRand() & kMask53;
     } else {
       s1 = (u64)(i64)numArg(0);
       s2 = (nargs >= 2 && !isNil(args[1])) ? (u64)(i64)numArg(1) : 0ull;
@@ -11849,7 +11972,7 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     while (*fmt) {
       size_t sz = 0, pad = 0;
       LuaPack::OptKind opt = LuaPack::getDetails(h, pos, fmt, sz, pad, *this);
-      if (pad + sz > data.size() - pos)
+      if (pad > data.size() - pos || sz > data.size() - pos - pad)
         raiseError("data string too short in 'unpack'");
       pos += pad;
       switch (opt) {
@@ -11927,6 +12050,8 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
       LuaPack::OptKind opt = LuaPack::getDetails(h, total, fmt, sz, pad, *this);
       if (opt == LuaPack::K_STRING || opt == LuaPack::K_ZSTR)
         raiseError("variable-length format in 'packsize'");
+      if (pad > std::numeric_limits<size_t>::max() - total || sz > std::numeric_limits<size_t>::max() - total - pad)
+        raiseError("format result too large");
       total += pad + sz;
     }
     u64 r = valNum((double)total);
@@ -12316,18 +12441,23 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
       ai = 1;
     }
     u64 fv = ai < nargs ? args[ai] : TAG_NIL;
-    std::string what = (ai + 1 < nargs && !isNil(args[ai + 1])) ? strArg(ai + 1) : "flnStu";
+    std::string what = (ai + 1 < nargs && !isNil(args[ai + 1])) ? strArg(ai + 1) : "flnStru";
     LuaClosure* fcl = nullptr;
     u64 funcVal = TAG_NIL;
     i64 curLine = -1;
     const char* frName = nullptr;
     const char* frNameWhat = nullptr;
+    bool frIsTail = false;
+    bool isLevelQuery = false;
+    bool isActiveHookFrame = false;
+    HookState* hsRef = targetTh ? &targetTh->hook : (!threadStack.empty() ? &threadStack.back()->hook : &hook);
     if (isFunc(fv)) {
       fcl = asClosure(fv);
       funcVal = fv;
     } else if (isCFunc(fv) || isCClosure(fv)) {
       funcVal = fv;
     } else if (isNum(fv)) {
+      isLevelQuery = true;
       int lvl = (int)asNum(fv);
       if (lvl < 0) {
         setRet(TAG_NIL);
@@ -12346,6 +12476,8 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
         funcVal = valClosure(fcl);
         frName = fr.callName;
         frNameWhat = fr.callNameWhat;
+        frIsTail = fr.isTailCall;
+        isActiveHookFrame = (lvl == 0 && hsRef->active);
         size_t epc = fr.pc > 0 ? fr.pc - 1 : 0;
         curLine = epc < fcl->proto->lines.size() ? (i64)fcl->proto->lines[epc] : (i64)fcl->proto->lineDefined;
       } else if (!threadStack.empty()) {
@@ -12359,6 +12491,8 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
         funcVal = valClosure(fcl);
         frName = fr.callName;
         frNameWhat = fr.callNameWhat;
+        frIsTail = fr.isTailCall;
+        isActiveHookFrame = (lvl == 1 && hsRef->active);
         size_t epc = fr.pc > 0 ? fr.pc - 1 : 0;
         curLine = epc < fcl->proto->lines.size() ? (i64)fcl->proto->lines[epc] : (i64)fcl->proto->lineDefined;
       } else {
@@ -12371,6 +12505,8 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
         funcVal = valClosure(fcl);
         frName = fr.callName;
         frNameWhat = fr.callNameWhat;
+        frIsTail = fr.isTailCall;
+        isActiveHookFrame = (lvl == 2 && hsRef->active);
         curLine = fr.pc < fcl->proto->lines.size() ? (i64)fcl->proto->lines[fr.pc] : (i64)fcl->proto->lineDefined;
       }
     } else {
@@ -12419,11 +12555,26 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
         if (frName && frNameWhat) {
           rawSetStr(info, makeStr("name"), valStr(makeStr(frName)));
           rawSetStr(info, makeStr("namewhat"), valStr(makeStr(frNameWhat)));
-        } else if (fcl && !fcl->proto->name.empty()) {
+        } else if (isLevelQuery && fcl && !fcl->proto->name.empty() && fcl->proto->name != "<anon>" &&
+                   fcl->proto->name != "<chunk>" && fcl->proto->name[0] != '@' && fcl->proto->name[0] != '=') {
           rawSetStr(info, makeStr("name"), valStr(makeStr(fcl->proto->name)));
           rawSetStr(info, makeStr("namewhat"), valStr(makeStr("global")));
         } else {
           rawSetStr(info, makeStr("namewhat"), valStr(makeStr("")));
+        }
+      } else if (c == 't') {
+        rawSetStr(info, makeStr("istailcall"), valBool(frIsTail));
+      } else if (c == 'r') {
+        rawSetStr(info, makeStr("ftransfer"), valNum((double)(isActiveHookFrame ? hsRef->ftransfer : 0u)));
+        rawSetStr(info, makeStr("ntransfer"), valNum((double)(isActiveHookFrame ? hsRef->ntransfer : 0u)));
+      } else if (c == 'L') {
+        if (fcl) {
+          LuaTable* al = makeTable();
+          u64 alv = valTbl(al);
+          rawSetStr(info, makeStr("activelines"), alv);
+          for (u32 ln : fcl->proto->lines)
+            if (ln > 0)
+              rawSet(al, valNum((double)ln), VAL_TRUE);
         }
       } else if (c == 'f') {
         rawSetStr(info, makeStr("func"), funcVal);
@@ -12566,6 +12717,9 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
       threadMeta = mt;
       protoEpoch++;
     }
+    anyPrimMeta = (nilMeta != nullptr || boolMeta != nullptr || numMeta != nullptr ||
+                   funcMeta != nullptr || threadMeta != nullptr ||
+                   (strMeta != nullptr && rawGetStr(strMeta, sToStr) != TAG_NIL));
     setRet(obj);
     return obj;
   }
@@ -12646,15 +12800,17 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     }
     u64 lv = ai < nargs ? args[ai] : TAG_NIL;
     i64 idx = (i64)numArg(ai + 1);
-    if (!isSet && isFunc(lv)) {
-      LuaProto* fp = asClosure(lv)->proto;
-      if (idx >= 1 && (u32)idx <= fp->nparams) {
-        for (const LocalVarInfo& lvi : fp->localVars)
-          if (lvi.reg == (u32)(idx - 1) && lvi.startPc == 0) {
-            u64 r = valStr(makeStr(lvi.name));
-            setRet(r);
-            return r;
-          }
+    if (!isSet && (isFunc(lv) || isCFunc(lv) || isCClosure(lv))) {
+      if (isFunc(lv)) {
+        LuaProto* fp = asClosure(lv)->proto;
+        if (idx >= 1 && (u32)idx <= fp->nparams) {
+          for (const LocalVarInfo& lvi : fp->localVars)
+            if (lvi.reg == (u32)(idx - 1) && lvi.startPc == 0) {
+              u64 r = valStr(makeStr(lvi.name));
+              setRet(r);
+              return r;
+            }
+        }
       }
       setRet(TAG_NIL);
       return TAG_NIL;
@@ -12666,10 +12822,8 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     LuaProto* fp = nullptr;
     size_t epc = 0;
     u64* frameBase = nullptr;
-    const u64* vaPtr = nullptr;
+    u64* vaPtr = nullptr;
     u64 nva = 0;
-    bool writableVa = false;
-    std::vector<u64>* thVaVec = nullptr;
     if (targetTh) {
       if ((size_t)lvl >= targetTh->frames.size()) {
         setRet(TAG_NIL);
@@ -12681,8 +12835,6 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
       frameBase = targetTh->vstack.data() + fr.base;
       vaPtr = fr.varargs.data();
       nva = fr.varargs.size();
-      thVaVec = &fr.varargs;
-      writableVa = true;
     } else if (!threadStack.empty()) {
       LuaThread* curTh = threadStack.back();
       if (lvl == 0 || (size_t)lvl > curTh->frames.size()) {
@@ -12695,8 +12847,6 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
       frameBase = curTh->vstack.data() + fr.base;
       vaPtr = fr.varargs.data();
       nva = fr.varargs.size();
-      thVaVec = &fr.varargs;
-      writableVa = true;
     } else {
       int effLvl = (activeErrCFrames > 0 && lvl >= 2) ? (lvl - activeErrCFrames) : lvl;
       if (effLvl <= 0 || (size_t)effLvl > interpStack.size()) {
@@ -12718,8 +12868,8 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
       }
       if (isSet) {
         u64 nv = ai + 2 < nargs ? args[ai + 2] : TAG_NIL;
-        if (writableVa && thVaVec)
-          (*thVaVec)[vi] = nv;
+        if (vaPtr)
+          vaPtr[vi] = nv;
         u64 r = valStr(makeStr("(*vararg)"));
         setRet(r);
         return r;
@@ -12763,10 +12913,14 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
       hs->mask = 0;
       hs->count = hs->counter = 0;
       hs->lastLine = 0;
+      hs->lastProto = nullptr;
+      hs->ftransfer = hs->ntransfer = 0;
       nret = 0;
       return TAG_NIL;
     }
     u64 fn = args[ai];
+    if (!isFunc(fn) && !isCFunc(fn) && !isCClosure(fn))
+      raiseError("bad argument to 'sethook' (function expected, got " + typeNameOf(fn) + ")");
     std::string maskStr = (ai + 1 < nargs && !isNil(args[ai + 1])) ? strArg(ai + 1) : "";
     i64 cnt = (ai + 2 < nargs && !isNil(args[ai + 2])) ? (i64)numArg(ai + 2) : 0;
     u8 m = 0;
@@ -12784,6 +12938,8 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     hs->count = cnt > 0 ? (u32)cnt : 0;
     hs->counter = hs->count;
     hs->lastLine = 0;
+    hs->lastProto = nullptr;
+    hs->ftransfer = hs->ntransfer = 0;
     nret = 0;
     return TAG_NIL;
   }
@@ -12841,6 +12997,40 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     u64 r = valTbl(registryTbl);
     setRet(r);
     return r;
+  }
+
+  case CF_DBG_GETUSERVALUE: {
+    u64 u = arg(0);
+    if (!isUserdata(u)) {
+      setRet(TAG_NIL);
+      return TAG_NIL;
+    }
+    i64 n = (nargs >= 2 && !isNil(args[1])) ? (i64)numArg(1) : 1;
+    LuaUserdata* ud = asUserdata(u);
+    if (n < 1 || (size_t)n > ud->uservalues.size()) {
+      setRet2(TAG_NIL, VAL_FALSE);
+      return TAG_NIL;
+    }
+    u64 r = ud->uservalues[(size_t)(n - 1)];
+    setRet2(r, VAL_TRUE);
+    return r;
+  }
+
+  case CF_DBG_SETUSERVALUE: {
+    u64 u = arg(0);
+    if (!isUserdata(u))
+      raiseError("bad argument #1 to 'setuservalue' (userdata expected, got " + typeNameOf(u) + ")");
+    if (nargs < 2)
+      raiseError("bad argument #2 to 'setuservalue' (value expected)");
+    i64 n = (nargs >= 3 && !isNil(args[2])) ? (i64)numArg(2) : 1;
+    LuaUserdata* ud = asUserdata(u);
+    if (n < 1 || (size_t)n > ud->uservalues.size()) {
+      setRet(TAG_NIL);
+      return TAG_NIL;
+    }
+    ud->uservalues[(size_t)(n - 1)] = args[1];
+    setRet(u);
+    return u;
   }
 
   case CF_STR_DUMP: {
@@ -13275,6 +13465,7 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
   case CF_IO_LINES: {
     LuaFile* f = ioDefaultIn;
     bool closeOnEof = false;
+    u64 fmtStart = 1;
     if (nargs >= 1 && !isNil(args[0])) {
       std::string path = strArg(0);
       FILE* fp = std::fopen(path.c_str(), "r");
@@ -13283,15 +13474,43 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
       f = makeFile(fp, false);
       closeOnEof = true;
     }
-    u64 roots[2] = {valFile(f), TAG_NIL};
-    VmGcFrame gf{gcTop, roots, 2};
+    u64 fmtsVal = TAG_NIL;
+    if (nargs > fmtStart) {
+      LuaTable* ft = makeTable();
+      fmtsVal = valTbl(ft);
+      for (u64 k = fmtStart; k < nargs; k++) {
+        u64 fv = args[k];
+        if (isStr(fv)) {
+          const char* p = asStr(fv)->c_str();
+          if (*p == '*')
+            p++;
+          if (*p != 'n' && *p != 'l' && *p != 'L' && *p != 'a')
+            raiseError("invalid format to 'lines'");
+        } else if (!isNum(fv)) {
+          raiseError("invalid format to 'lines'");
+        }
+        rawSet(ft, valNum((double)(k - fmtStart + 1)), fv);
+      }
+    }
+    u64 roots[3] = {valFile(f), fmtsVal, TAG_NIL};
+    VmGcFrame gf{gcTop, roots, 3};
     gcTop = &gf;
     LuaClosure* lcl = makeClosure(linesProto);
-    roots[1] = valClosure(lcl);
+    roots[2] = valClosure(lcl);
     lcl->upvals[0] = makeClosedUpval(roots[0]);
     lcl->upvals[1] = makeClosedUpval(valBool(closeOnEof));
+    lcl->upvals[2] = makeClosedUpval(roots[1]);
     gcTop = gf.prev;
-    u64 r = roots[1];
+    u64 r = roots[2];
+    if (closeOnEof) {
+      ensureRet(4);
+      retBuf[0] = r;
+      retBuf[1] = TAG_NIL;
+      retBuf[2] = TAG_NIL;
+      retBuf[3] = roots[0];
+      nret = 4;
+      return r;
+    }
     setRet(r);
     return r;
   }
@@ -13472,15 +13691,34 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
 
   case CF_FILE_LINES: {
     LuaFile* f = checkOpenFile(arg(0), "lines");
-    u64 roots[2] = {valFile(f), TAG_NIL};
-    VmGcFrame gf{gcTop, roots, 2};
+    u64 fmtsVal = TAG_NIL;
+    if (nargs > 1) {
+      LuaTable* ft = makeTable();
+      fmtsVal = valTbl(ft);
+      for (u64 k = 1; k < nargs; k++) {
+        u64 fv = args[k];
+        if (isStr(fv)) {
+          const char* p = asStr(fv)->c_str();
+          if (*p == '*')
+            p++;
+          if (*p != 'n' && *p != 'l' && *p != 'L' && *p != 'a')
+            raiseError("invalid format to 'lines'");
+        } else if (!isNum(fv)) {
+          raiseError("invalid format to 'lines'");
+        }
+        rawSet(ft, valNum((double)k), fv);
+      }
+    }
+    u64 roots[3] = {valFile(f), fmtsVal, TAG_NIL};
+    VmGcFrame gf{gcTop, roots, 3};
     gcTop = &gf;
     LuaClosure* lcl = makeClosure(linesProto);
-    roots[1] = valClosure(lcl);
+    roots[2] = valClosure(lcl);
     lcl->upvals[0] = makeClosedUpval(roots[0]);
     lcl->upvals[1] = makeClosedUpval(VAL_FALSE);
+    lcl->upvals[2] = makeClosedUpval(roots[1]);
     gcTop = gf.prev;
-    u64 r = roots[1];
+    u64 r = roots[2];
     setRet(r);
     return r;
   }
@@ -13488,6 +13726,25 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
   case CF_FILE_LINES_ITER: {
     LuaFile* f = checkOpenFile(arg(0), "lines");
     bool closeOnEof = isTruthy(arg(1));
+    u64 fmtsVal = arg(2);
+    if (isTbl(fmtsVal)) {
+      LuaTable* ft = asTbl(fmtsVal);
+      i64 nf = rawTblLen(ft);
+      std::vector<u64> fmts((size_t)nf);
+      for (i64 k = 0; k < nf; k++)
+        fmts[(size_t)k] = rawGet(ft, valNum((double)(k + 1)));
+      u64 first = readFileImpl(f, fmts.data(), fmts.size());
+      if (isNil(first)) {
+        if (closeOnEof && !f->isStd && !f->closed) {
+          std::fclose(f->fp);
+          f->fp = nullptr;
+          f->closed = true;
+        }
+        setRet(TAG_NIL);
+        return TAG_NIL;
+      }
+      return first;
+    }
     ssize_t n = ::getline(&lineBuf, &lineCap, f->fp);
     if (n < 0) {
       if (closeOnEof && !f->isStd && !f->closed) {
@@ -13574,6 +13831,17 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
         setRet(TAG_NIL);
         return TAG_NIL;
       }
+      // Normalize date table fields in-place (Lua 5.1-5.4 spec)
+      rawSetStr(tbl, makeStr("year"), valNum((double)(ts.tm_year + 1900)));
+      rawSetStr(tbl, makeStr("month"), valNum((double)(ts.tm_mon + 1)));
+      rawSetStr(tbl, makeStr("day"), valNum((double)ts.tm_mday));
+      rawSetStr(tbl, makeStr("hour"), valNum((double)ts.tm_hour));
+      rawSetStr(tbl, makeStr("min"), valNum((double)ts.tm_min));
+      rawSetStr(tbl, makeStr("sec"), valNum((double)ts.tm_sec));
+      rawSetStr(tbl, makeStr("wday"), valNum((double)(ts.tm_wday + 1)));
+      rawSetStr(tbl, makeStr("yday"), valNum((double)(ts.tm_yday + 1)));
+      if (ts.tm_isdst >= 0)
+        rawSetStr(tbl, makeStr("isdst"), valBool(ts.tm_isdst > 0));
     } else {
       t = std::time(nullptr);
     }
@@ -13655,7 +13923,8 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
       rawSetStr(dt, makeStr("sec"), valNum((double)tp->tm_sec));
       rawSetStr(dt, makeStr("wday"), valNum((double)(tp->tm_wday + 1)));
       rawSetStr(dt, makeStr("yday"), valNum((double)(tp->tm_yday + 1)));
-      rawSetStr(dt, makeStr("isdst"), valBool(tp->tm_isdst > 0));
+      if (tp->tm_isdst >= 0)
+        rawSetStr(dt, makeStr("isdst"), valBool(tp->tm_isdst > 0));
       u64 r = valTbl(dt);
       setRet(r);
       return r;
@@ -14956,7 +15225,7 @@ struct Parser {
     u32 infoIdx = ~0u;
   };
   struct BreakDesc {
-    u32 jmpPc, closePc;
+    u32 jmpPc, closePc, closeReg;
   };
   struct LoopInfo {
     u32 scope;
@@ -15000,6 +15269,7 @@ struct Parser {
     u32 multPc = 0;  // PC of OP_CALL or OP_VARARG that can be patched for nwant
   };
   FnCtx* cur = nullptr;
+  bool hitEof = false;
 
   Parser(VM& v, const char* s, size_t n) : vm(v), lex(s, n) {
     if (!lex.err.empty())
@@ -15008,6 +15278,7 @@ struct Parser {
   void fail(const std::string& msg) {
     if (ok) {
       ok = false;
+      hitEof = (lex.tok == TK_EOF);
       error = "line " + std::to_string(lex.line) + ": " + msg;
     }
   }
@@ -15084,8 +15355,9 @@ struct Parser {
       if (loc.scope >= lscope && (loc.captured || loc.isClose) && loc.reg < minCloseReg)
         minCloseReg = loc.reg;
     for (const BreakDesc& b : cur->loops.back().breaks) {
-      if (minCloseReg != ~0u)
-        cur->fn->code[b.closePc] = BC{OP_CLOSE, (u8)minCloseReg, 0, 0};
+      u32 cr = std::min(b.closeReg, minCloseReg);
+      if (cr != ~0u)
+        cur->fn->code[b.closePc] = BC{OP_CLOSE, (u8)cr, 0, 0};
       patchJmp(b.jmpPc, endPc);
     }
     cur->loops.pop_back();
@@ -16022,12 +16294,13 @@ struct Parser {
       cur->scope++;
       cur->loops.push_back({cur->scope, {}});
       parseBlock();
-      popScope();
       expect(TK_END, "'end'");
+      closeScopeUpvals(cur->scope);
       patchJmp(emit(OP_JMP, 0, 0, 0), start);
       u32 endPc = (u32)cur->fn->code.size();
       patchJmp(jf, endPc);
       patchBreaks(endPc);
+      leaveScopeLocals();
       return;
     }
     if (accept(TK_REPEAT)) {
@@ -16084,7 +16357,7 @@ struct Parser {
         patchBreaks(endPc);
         leaveScopeLocals();
       } else {
-        // Generic for: `for v1, v2, ... in explist do ... end`
+        // Generic for: `for v1, v2, ... in explist do ... end` (Lua 5.4: 4th value is to-be-closed)
         std::vector<std::string> vars = {firstVar};
         while (accept(TK_COMMA)) {
           if (lex.tok != TK_IDENT) {
@@ -16095,27 +16368,35 @@ struct Parser {
           advance();
         }
         expect(TK_IN, "'in'");
-        cur->scope++;
+        u32 forScope = ++cur->scope;
+        u32 closeReg = allocReg();
         u32 base = allocRegs(3);  // f, s, var
-        parseExplistTo(base, 3);
+        parseExplistTo(base, 4);
+        emit(OP_MOVE, closeReg, base + 3);
+        cur->fn->hasTBC = true;
+        emit(OP_TBC, closeReg);
+        cur->freeReg = base + 3;
         expect(TK_DO, "'do'");
-        cur->locals.push_back({"(f)", base, cur->scope, false, false, false, false, {}, ~0u});
-        cur->locals.push_back({"(s)", base + 1, cur->scope, false, false, false, false, {}, ~0u});
-        cur->locals.push_back({"(v)", base + 2, cur->scope, false, true, false, false, {}, ~0u});
-        for (const std::string& vn : vars)
-          addLocal(vn);
+        cur->locals.push_back({"(close)", closeReg, forScope, false, false, true, true, {}, ~0u});
+        cur->locals.push_back({"(f)", base, forScope, false, false, false, false, {}, ~0u});
+        cur->locals.push_back({"(s)", base + 1, forScope, false, false, false, false, {}, ~0u});
+        cur->locals.push_back({"(v)", base + 2, forScope, false, true, false, false, {}, ~0u});
         u32 jmpToLoop = emit(OP_JMP, 0, 0, 0);
         u32 bodyPc = (u32)cur->fn->code.size();
-        cur->loops.push_back({cur->scope, {}});
+        cur->scope++;
+        for (const std::string& vn : vars)
+          addLocal(vn);
+        cur->loops.push_back({forScope, {}});
         parseBlock();
         expect(TK_END, "'end'");
-        closeScopeUpvals(cur->scope);
+        popScope();  // close & leave bodyScope (loop vars & body locals)
         patchJmp(jmpToLoop, (u32)cur->fn->code.size());
         u32 tforPc = emit(OP_TFORLOOP, base, (u32)vars.size(), 0);
         patchJmp(tforPc, bodyPc);
+        closeScopeUpvals(forScope);
         u32 endPc = (u32)cur->fn->code.size();
         patchBreaks(endPc);
-        leaveScopeLocals();
+        leaveScopeLocals();  // leave forScope
       }
       return;
     }
@@ -16124,9 +16405,14 @@ struct Parser {
         fail("'break' outside loop");
         return;
       }
+      u32 lscope = cur->loops.back().scope;
+      u32 minCloseReg = ~0u;
+      for (const Local& loc : cur->locals)
+        if (loc.scope >= lscope && (loc.captured || loc.isClose) && loc.reg < minCloseReg)
+          minCloseReg = loc.reg;
       u32 closePc = emit(OP_CLOSE, 0, 1);
       u32 jmpPc = emit(OP_JMP, 0, 0, 0);
-      cur->loops.back().breaks.push_back(BreakDesc{jmpPc, closePc});
+      cur->loops.back().breaks.push_back(BreakDesc{jmpPc, closePc, minCloseReg});
       return;
     }
     if (accept(TK_RETURN)) {
@@ -16151,6 +16437,7 @@ struct Parser {
             patchMultWant(er, MULTRET);
             if (cnt == 0 && cur->fn->code[er.multPc].op == OP_CALL && !hasActiveTBC()) {
               cur->fn->code[er.multPc].op = OP_TAILCALL;
+              cur->fn->callICs[(size_t)cur->fn->code[er.multPc].c].isTail = true;
               cur->fn->hasTailCall = true;
               isTailCall = true;
             }
@@ -16422,7 +16709,7 @@ LuaProto* VM::compileStringChunk(const std::string& src, const std::string& name
 }
 
 // ── Unified Bytecode Interpreter (Normal & Stackful Coroutine) ──────────────
-u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, const u64* deoptRegs, size_t startPc, bool resumeDelivered) {
+u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, u64* args, u64 nargs, const u64* deoptRegs, size_t startPc, bool resumeDelivered) {
   std::vector<u64>& stk = th ? th->vstack : vstack;
   size_t& top = th ? th->vtop : vtop;
   Upval*& uvHead = th ? th->openUpvals : openUpvals;
@@ -16540,7 +16827,7 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
   const BC* code = nullptr;
   const u64* K = nullptr;
   std::vector<u64> tailVarargs;
-  const u64* varargPtr = nullptr;
+  u64* varargPtr = nullptr;
   u64 nvarargs = 0;
   bool warmingLoop = false;
 
@@ -16553,8 +16840,61 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
     n = fn->code.size();
     code = fn->code.data();
     K = fn->consts.data();
-    varargPtr = fr.varargs.empty() ? nullptr : fr.varargs.data();
+    varargPtr = fr.varargs.empty() ? nullptr : const_cast<u64*>(fr.varargs.data());
     nvarargs = fr.varargs.size();
+  };
+  auto finishInterp = [&](u64 rv) -> u64 {
+    if (__builtin_expect((hs.mask & HOOK_RET) != 0, 0)) {
+      interpStack.back().pc = pc > 0 ? pc - 1 : 0;
+      fireHook(hs, "return", -1, nret > 0 ? 1u : 0u, nret);
+      if (!hs.active) {
+        hs.lastLine = 0;
+        hs.lastProto = nullptr;
+      }
+    }
+    closeTBCLevel(nullptr, base, false);
+    interpStack.pop_back();
+    if (warmingLoop)
+      interpWarmupDepth--;
+    closeUpvalsIn(uvHead, stk.data() + base);
+    top = base;
+    return rv;
+  };
+  auto popThreadFrame = [&]() -> bool {
+    for (;;) {
+      if (__builtin_expect((hs.mask & HOOK_RET) != 0, 0)) {
+        fireHook(hs, "return", -1, nret > 0 ? 1u : 0u, nret);
+        if (!hs.active) {
+          hs.lastLine = 0;
+          hs.lastProto = nullptr;
+        }
+      }
+      bool wasPcall = th->frames.back().isPcall;
+      size_t popBase = th->frames.back().base;
+      closeTBCLevel(th, popBase, false);
+      closeUpvalsIn(th->openUpvals, th->vstack.data() + popBase);
+      th->vtop = popBase;
+      th->frames.pop_back();
+      if (wasPcall) {
+        u32 nr = nret;
+        ensureRet(nr + 1);
+        for (u32 k = nr; k > 0; k--)
+          retBuf[k] = retBuf[k - 1];
+        retBuf[0] = VAL_TRUE;
+        nret = nr + 1;
+      }
+      if (th->frames.empty()) {
+        th->status = CORO_DEAD;
+        return false;
+      }
+      if (th->frames.back().callKind == 7) {
+        th->frames.back().callKind = 0;
+        continue;
+      }
+      deliverToTop(retBuf.data(), nret);
+      syncThreadFrame();
+      return true;
+    }
   };
   auto pushMetaCall = [&](u64 mm, const u64* margs, u64 mnargs, u16 dst, u16 nwant, u8 ckind = 0, bool isTail = false) -> bool {
     std::vector<u64> wargs;
@@ -16575,7 +16915,16 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
     }
     if (!isFunc(mm))
       return false;
+    bool inhPcall = false;
+    u64 inhHandler = TAG_NIL;
+    size_t inhVTop = 0, inhTbc = 0;
     if (isTail) {
+      CallFrame& fr = th->frames.back();
+      inhPcall = fr.isPcall;
+      inhHandler = fr.pcallHandler;
+      inhVTop = fr.pcallBaseVTop;
+      inhTbc = fr.pcallTbcSize;
+      closeTBCLevel(th, base, false);
       closeUpvalsIn(th->openUpvals, th->vstack.data() + base);
       th->vtop = base;
       th->frames.pop_back();
@@ -16587,9 +16936,24 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
       fr.nwant = nwant;
     }
     pushThreadFrame(asClosure(mm), ap, na);
+    if (isTail) {
+      CallFrame& nfr = th->frames.back();
+      nfr.isTailCall = true;
+      if (inhPcall) {
+        nfr.isPcall = true;
+        nfr.pcallHandler = inhHandler;
+        nfr.pcallBaseVTop = inhVTop;
+        nfr.pcallTbcSize = inhTbc;
+      }
+    }
     syncThreadFrame();
-    if (__builtin_expect((hs.mask & HOOK_CALL) != 0, 0))
-      fireHook(hs, isTail ? "tail call" : "call");
+    if (__builtin_expect((hs.mask & HOOK_CALL) != 0, 0)) {
+      fireHook(hs, isTail ? "tail call" : "call", -1, fn->nparams > 0 ? 1u : 0u, fn->nparams);
+      if (!hs.active) {
+        hs.lastLine = 0;
+        hs.lastProto = nullptr;
+      }
+    }
     return true;
   };
   auto threadGetTable = [&](u64 obj, u64 key, u16 dst, ElemIC* eic) {
@@ -16663,9 +17027,11 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
   };
 
   if (th) {
+    bool freshStart = false;
     if (!resumeDelivered) {
       if (!th->started) {
         th->started = true;
+        freshStart = true;
         pushThreadFrame(th->entryFn, args, nargs);
       } else {
         if (th->frames.empty()) {
@@ -16676,7 +17042,17 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
           th->status = CORO_DEAD;
           return TAG_NIL;
         }
-        deliverToTop(args, nargs);
+        if (th->frames.back().callKind == 7) {
+          th->frames.back().callKind = 0;
+          ensureRet(nargs);
+          for (u64 k = 0; k < nargs; k++)
+            retBuf[k] = args[k];
+          nret = (u32)nargs;
+          if (!popThreadFrame())
+            return TAG_NIL;
+        } else {
+          deliverToTop(args, nargs);
+        }
       }
     }
     if (th->frames.empty()) {
@@ -16684,6 +17060,13 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
       return TAG_NIL;
     }
     syncThreadFrame();
+    if (freshStart && __builtin_expect((hs.mask & HOOK_CALL) != 0, 0)) {
+      fireHook(hs, "call", -1, fn->nparams > 0 ? 1u : 0u, fn->nparams);
+      if (!hs.active) {
+        hs.lastLine = 0;
+        hs.lastProto = nullptr;
+      }
+    }
   } else {
     fn = cl->proto;
     base = top;
@@ -16713,48 +17096,19 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
       interpWarmupDepth++;
     const char* cn = pendingCallName;
     const char* cnw = pendingCallNameWhat;
+    bool isTailEntry = pendingCallIsTail;
     pendingCallName = nullptr;
     pendingCallNameWhat = nullptr;
-    interpStack.push_back({cl, pc, base, varargPtr, nvarargs, cn, cnw});
-    if (__builtin_expect((hs.mask & HOOK_CALL) != 0, 0) && !deoptRegs)
-      fireHook(hs, "call");
+    pendingCallIsTail = false;
+    interpStack.push_back({cl, pc, base, varargPtr, nvarargs, cn, cnw, isTailEntry});
+    if (__builtin_expect((hs.mask & HOOK_CALL) != 0, 0) && !deoptRegs) {
+      fireHook(hs, "call", -1, fn->nparams > 0 ? 1u : 0u, fn->nparams);
+      if (!hs.active) {
+        hs.lastLine = 0;
+        hs.lastProto = nullptr;
+      }
+    }
   }
-
-  auto finishInterp = [&](u64 rv) -> u64 {
-    if (__builtin_expect((hs.mask & HOOK_RET) != 0, 0))
-      fireHook(hs, "return");
-    closeTBCLevel(nullptr, base, false);
-    interpStack.pop_back();
-    if (warmingLoop)
-      interpWarmupDepth--;
-    closeUpvalsIn(uvHead, stk.data() + base);
-    top = base;
-    return rv;
-  };
-  auto popThreadFrame = [&]() -> bool {
-    if (__builtin_expect((hs.mask & HOOK_RET) != 0, 0))
-      fireHook(hs, "return");
-    bool wasPcall = th->frames.back().isPcall;
-    closeTBCLevel(th, base, false);
-    closeUpvalsIn(th->openUpvals, th->vstack.data() + base);
-    th->vtop = base;
-    th->frames.pop_back();
-    if (wasPcall) {
-      u32 nr = nret;
-      ensureRet(nr + 1);
-      for (u32 k = nr; k > 0; k--)
-        retBuf[k] = retBuf[k - 1];
-      retBuf[0] = VAL_TRUE;
-      nret = nr + 1;
-    }
-    if (th->frames.empty()) {
-      th->status = CORO_DEAD;
-      return false;
-    }
-    deliverToTop(retBuf.data(), nret);
-    syncThreadFrame();
-    return true;
-  };
 
   for (;;) {
     if (pc >= n) {
@@ -16765,7 +17119,7 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
         return TAG_NIL;
       continue;
     }
-    if (__builtin_expect((hs.mask & (HOOK_LINE | HOOK_COUNT)) != 0, 0)) {
+    if (__builtin_expect((hs.mask & (HOOK_LINE | HOOK_COUNT)) != 0, 0) && !hs.active) {
       if (th)
         th->frames.back().pc = pc + 1;
       else
@@ -16776,8 +17130,9 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
       }
       if (hs.mask & HOOK_LINE) {
         u32 curLine = pc < fn->lines.size() ? fn->lines[pc] : 0;
-        if (curLine != 0 && curLine != hs.lastLine) {
+        if (curLine != 0 && (curLine != hs.lastLine || fn != hs.lastProto)) {
           hs.lastLine = curLine;
+          hs.lastProto = fn;
           fireHook(hs, "line", (i64)curLine);
         }
       }
@@ -17251,7 +17606,8 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
         const u64* ap = args2;
         u64 na = 2;
         u64 fnIter = iter;
-        while (isTbl(fnIter) || isUserdata(fnIter)) {
+        while (!isFunc(fnIter) && !isCFunc(fnIter) && !isCClosure(fnIter) &&
+               !(isCData(fnIter) && asCData(fnIter)->kind != CD_VALUE)) {
           u64 cm = getMetaEvent(fnIter, sCall);
           if (cm == TAG_NIL)
             break;
@@ -17273,6 +17629,13 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
           fr.tforOff = bc.c;
           pushThreadFrame(asClosure(fnIter), ap, na);
           syncThreadFrame();
+          if (__builtin_expect((hs.mask & HOOK_CALL) != 0, 0)) {
+            fireHook(hs, "call", -1, fn->nparams > 0 ? 1u : 0u, fn->nparams);
+            if (!hs.active) {
+              hs.lastLine = 0;
+              hs.lastProto = nullptr;
+            }
+          }
           break;
         }
       }
@@ -17322,19 +17685,39 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
           argPtr = tmpArgs.data();
           totalArgs = tmpArgs.size();
         }
-        // Derive local variable call name for `t()` / `u()` debug.getinfo
+        // Derive call-site name/namewhat for debug.getinfo(level, "n")
         const char* callNm = nullptr;
         const char* callNw = nullptr;
-        if (callPc > 0 && code[callPc - 1].op == OP_MOVE && code[callPc - 1].a == bc.a) {
-          u32 srcReg = code[callPc - 1].b;
-          for (int li = (int)fn->localVars.size() - 1; li >= 0; li--) {
-            const LocalVarInfo& lvi = fn->localVars[(size_t)li];
-            if (lvi.reg == srcReg && lvi.startPc <= callPc && callPc <= lvi.endPc) {
-              callNm = lvi.name.c_str();
-              callNw = "local";
-              break;
+        for (size_t spc = callPc; spc-- > 0 && spc + 64 >= callPc;) {
+          const BC& pb = code[spc];
+          if (pb.op == OP_JMP || pb.op == OP_JMPF || pb.op == OP_JMPT || pb.op == OP_CALL || pb.op == OP_TAILCALL ||
+              pb.op == OP_TFORLOOP || pb.op == OP_RET)
+            break;
+          if (pb.a != bc.a)
+            continue;
+          if (pb.op == OP_MOVE) {
+            for (int li = (int)fn->localVars.size() - 1; li >= 0; li--) {
+              const LocalVarInfo& lvi = fn->localVars[(size_t)li];
+              if (lvi.reg == pb.b && lvi.startPc <= callPc && callPc <= lvi.endPc) {
+                callNm = lvi.name.c_str();
+                callNw = "local";
+                break;
+              }
             }
+          } else if (pb.op == OP_GETGLOBAL && pb.b < globalNames.size()) {
+            callNm = globalNames[pb.b]->c_str();
+            callNw = "global";
+          } else if (pb.op == OP_GETFIELD && (size_t)pb.c < fn->propICs.size()) {
+            callNm = fn->propICs[(size_t)pb.c].key->c_str();
+            callNw = "field";
+          } else if (pb.op == OP_SELF && (size_t)pb.c < fn->propICs.size()) {
+            callNm = fn->propICs[(size_t)pb.c].key->c_str();
+            callNw = "method";
+          } else if (pb.op == OP_GETUPVAL && pb.b < fn->upvalNames.size()) {
+            callNm = fn->upvalNames[pb.b].c_str();
+            callNw = "upvalue";
           }
+          break;
         }
         pendingCallName = callNm;
         pendingCallNameWhat = callNw;
@@ -17385,14 +17768,23 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
       }
       if (th) {
         if (isCFunc(callee) && asCFunc(callee) == CF_CORO_YIELD) {
+          if (th->nonYieldableDepth > 0)
+            raiseError("attempt to yield across metamethod/C-call boundary");
           ensureRet(totalArgs);
           for (u64 k = 0; k < totalArgs; k++)
             retBuf[k] = argPtr[k];
           nret = (u32)totalArgs;
           if (isTail) {
-            closeUpvalsIn(th->openUpvals, th->vstack.data() + base);
-            th->vtop = base;
-            th->frames.pop_back();
+            if (th->frames.back().isPcall) {
+              CallFrame& fr = th->frames.back();
+              fr.pc = pc;
+              fr.callKind = 7;
+            } else {
+              closeTBCLevel(th, base, false);
+              closeUpvalsIn(th->openUpvals, th->vstack.data() + base);
+              th->vtop = base;
+              th->frames.pop_back();
+            }
           } else {
             CallFrame& fr = th->frames.back();
             fr.pc = pc;
@@ -17423,7 +17815,8 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
           u64* pArgs = argPtr + pArgOff;
           u64 pNargs = totalArgs - pArgOff;
           std::vector<u64> pWrapArgs;
-          while (isTbl(pfn)) {
+          while (!isFunc(pfn) && !isCFunc(pfn) && !isCClosure(pfn) &&
+                 !(isCData(pfn) && asCData(pfn)->kind != CD_VALUE)) {
             u64 mm = getMetaEvent(pfn, sCall);
             if (mm == TAG_NIL)
               break;
@@ -17451,12 +17844,35 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
             th->status = CORO_SUSPENDED;
             return TAG_NIL;
           }
-          if (isFunc(pfn)) {
-            LuaClosure* nextCl = asClosure(pfn);
+          bool proxyCF = isCFunc(pfn) && (asCFunc(pfn) == CF_PCALL || asCFunc(pfn) == CF_XPCALL ||
+                                          asCFunc(pfn) == CF_TOSTRING || asCFunc(pfn) == CF_PAIRS || asCFunc(pfn) == CF_IPAIRS);
+          if (isFunc(pfn) || proxyCF) {
+            LuaClosure* nextCl = nullptr;
+            std::vector<u64> proxyArgs;
+            const u64* callArgs = pArgs;
+            u64 callNargs = pNargs;
+            if (proxyCF) {
+              nextCl = makeClosure(pcallProxyProto);
+              proxyArgs.resize(pNargs + 1);
+              proxyArgs[0] = pfn;
+              for (u64 k = 0; k < pNargs; k++)
+                proxyArgs[k + 1] = pArgs[k];
+              callArgs = proxyArgs.data();
+              callNargs = proxyArgs.size();
+            } else {
+              nextCl = asClosure(pfn);
+            }
             if (isTail) {
-              closeUpvalsIn(th->openUpvals, th->vstack.data() + base);
-              th->vtop = base;
-              th->frames.pop_back();
+              if (th->frames.back().isPcall) {
+                CallFrame& fr = th->frames.back();
+                fr.pc = pc;
+                fr.callKind = 7;
+              } else {
+                closeTBCLevel(th, base, false);
+                closeUpvalsIn(th->openUpvals, th->vstack.data() + base);
+                th->vtop = base;
+                th->frames.pop_back();
+              }
             } else {
               CallFrame& fr = th->frames.back();
               fr.pc = pc;
@@ -17466,7 +17882,7 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
             }
             size_t savedBaseVTop = th->vtop;
             size_t savedTbc = th->tbcList.size();
-            pushThreadFrame(nextCl, pArgs, pNargs);
+            pushThreadFrame(nextCl, callArgs, callNargs);
             CallFrame& pf = th->frames.back();
             pf.isPcall = true;
             pf.pcallTail = isTail;
@@ -17474,8 +17890,13 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
             pf.pcallBaseVTop = savedBaseVTop;
             pf.pcallTbcSize = savedTbc;
             syncThreadFrame();
-            if (__builtin_expect((hs.mask & HOOK_CALL) != 0, 0))
-              fireHook(hs, "call");
+            if (!proxyCF && __builtin_expect((hs.mask & HOOK_CALL) != 0, 0)) {
+              fireHook(hs, "call", -1, fn->nparams > 0 ? 1u : 0u, fn->nparams);
+              if (!hs.active) {
+                hs.lastLine = 0;
+                hs.lastProto = nullptr;
+              }
+            }
             break;
           }
         }
@@ -17507,7 +17928,16 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
               break;
             }
           }
+          bool inhPcall = false;
+          u64 inhHandler = TAG_NIL;
+          size_t inhVTop = 0, inhTbc = 0;
           if (isTail) {
+            CallFrame& fr = th->frames.back();
+            inhPcall = fr.isPcall;
+            inhHandler = fr.pcallHandler;
+            inhVTop = fr.pcallBaseVTop;
+            inhTbc = fr.pcallTbcSize;
+            closeTBCLevel(th, base, false);
             closeUpvalsIn(th->openUpvals, th->vstack.data() + base);
             th->vtop = base;
             th->frames.pop_back();
@@ -17519,9 +17949,24 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
             fr.nwant = ic.nwant;
           }
           pushThreadFrame(nextCl, argPtr, totalArgs);
+          if (isTail) {
+            CallFrame& nfr = th->frames.back();
+            nfr.isTailCall = true;
+            if (inhPcall) {
+              nfr.isPcall = true;
+              nfr.pcallHandler = inhHandler;
+              nfr.pcallBaseVTop = inhVTop;
+              nfr.pcallTbcSize = inhTbc;
+            }
+          }
           syncThreadFrame();
-          if (__builtin_expect((hs.mask & HOOK_CALL) != 0, 0))
-            fireHook(hs, isTail ? "tail call" : "call");
+          if (__builtin_expect((hs.mask & HOOK_CALL) != 0, 0)) {
+            fireHook(hs, isTail ? "tail call" : "call", -1, fn->nparams > 0 ? 1u : 0u, fn->nparams);
+            if (!hs.active) {
+              hs.lastLine = 0;
+              hs.lastProto = nullptr;
+            }
+          }
         } else if (isCFunc(callee) || isCClosure(callee) || isCData(callee)) {
           th->frames.back().pc = pc;
           u64 first = isCFunc(callee)      ? callCFunc(asCFunc(callee), argPtr, totalArgs)
@@ -17606,15 +18051,20 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, const u64* args, u64 nargs, 
         varargPtr = nullptr;
         nvarargs = 0;
       }
-      interpStack.back() = {cl, 0, base, varargPtr, nvarargs};
+      interpStack.back() = {cl, 0, base, varargPtr, nvarargs, nullptr, nullptr, true};
       if (fn->elemICs.size() < fn->code.size())
         fn->elemICs.resize(fn->code.size());
       code = fn->code.data();
       K = fn->consts.data();
       pc = 0;
       n = fn->code.size();
-      if (__builtin_expect((hs.mask & HOOK_CALL) != 0, 0))
-        fireHook(hs, "tail call");
+      if (__builtin_expect((hs.mask & HOOK_CALL) != 0, 0)) {
+        fireHook(hs, "tail call", -1, fn->nparams > 0 ? 1u : 0u, fn->nparams);
+        if (!hs.active) {
+          hs.lastLine = 0;
+          hs.lastProto = nullptr;
+        }
+      }
       break;
     }
     case OP_VARARG: {
@@ -17795,6 +18245,10 @@ int VM::execThreadFast(LuaThread* th, const u64* args, u64 nargs) {
       if (rc == 1) {
         u16 nr = out.argCount;
         u64* retSrc = jR + out.argStart;
+        if (__builtin_expect(fr.isPcall, 0)) {
+          fr.pc = out.nextPc;
+          return -2;
+        }
         if (__builtin_expect(th->frames.size() == 1, 0)) {
           if (nr > retBuf.size())
             ensureRet(nr);
@@ -18855,7 +19309,11 @@ static u64 hostCoroResume(VM* vm, u64 thVal, u64* args, u64 nargs, u64* outBuf, 
 static u64 hostCall(VM* vm, u64 c, u64* a, u64 n, CallIC* ic) {
   if (ic)
     VM::recordCallIC(ic, c);
-  return vm->call(c, a, n, ic ? ic->nwant : 1);
+  bool prevTail = vm->pendingCallIsTail;
+  vm->pendingCallIsTail = (ic && ic->isTail);
+  u64 rv = vm->call(c, a, n, ic ? ic->nwant : 1);
+  vm->pendingCallIsTail = prevTail;
+  return rv;
 }
 static u64 hostCallMult(VM* vm, u64 c, u64* fixed, u64 nfixed, CallIC* ic) {
   if (ic)
@@ -18865,7 +19323,11 @@ static u64 hostCallMult(VM* vm, u64 c, u64* fixed, u64 nfixed, CallIC* ic) {
     tmp[k] = fixed[k];
   for (u32 k = 0; k < vm->nret; k++)
     tmp[nfixed + k] = vm->retBuf[k];
-  return vm->call(c, tmp.data(), tmp.size(), ic ? ic->nwant : 1);
+  bool prevTail = vm->pendingCallIsTail;
+  vm->pendingCallIsTail = (ic && ic->isTail);
+  u64 rv = vm->call(c, tmp.data(), tmp.size(), ic ? ic->nwant : 1);
+  vm->pendingCallIsTail = prevTail;
+  return rv;
 }
 static void hostCopyRets(VM* vm, u64* dst, u64 nwant) {
   for (u64 k = 0; k < nwant; k++)
@@ -30775,6 +31237,11 @@ static int capiGetGcSum(lua_State* L) {
   lua_getfield(L, LUA_REGISTRYINDEX, "_capi_gc_sum");
   return 1;
 }
+static int capiNewUv(lua_State* L) {
+  lua_Integer nuv = luaL_optinteger(L, 1, 1);
+  lua_newuserdatauv(L, sizeof(i64), (int)nuv);
+  return 1;
+}
 static int luaopen_capi_test(lua_State* L) {
   if (luaL_newmetatable(L, "CapiCounter")) {
     static const luaL_Reg mtRegs[] = {
@@ -30796,6 +31263,7 @@ static int luaopen_capi_test(lua_State* L) {
   lua_settop(L, -2);
   static const luaL_Reg modRegs[] = {
       {"new", capiCounterNew},
+      {"new_uv", capiNewUv},
       {"stack_test", capiStackAndTableTest},
       {"pcall_fn", capiCallAndPcall},
       {"throw_obj", capiThrowObj},
@@ -32088,6 +32556,410 @@ function core3_test()
 end
 )lua",
        "return core3_test()"},
+      {"lua-core4",
+       R"lua(
+function core4_test()
+  local acc = 0
+
+  -- 1. Coroutine yielding across nested pcall/xpcall, tail calls, metamethods & generic for
+  assert(coroutine.isyieldable() == false)
+  local nestedCo = coroutine.create(function()
+    assert(coroutine.isyieldable() == true)
+    -- Direct nested pcall(pcall, ...) with yield and normal return
+    local ok1, ok2, val = pcall(pcall, function(x)
+      local y = coroutine.yield("np1:" .. x)
+      return x + y
+    end, 10)
+    assert(ok1 == true and ok2 == true and val == 15)
+
+    -- Nested pcall(xpcall, ...) where inner yields then raises error
+    local xpLog = {}
+    local ok3, ok4, err4 = pcall(xpcall, function()
+      local c <close> = setmetatable({}, {
+        __close = function(_, e) xpLog[#xpLog + 1] = "closed:" .. tostring(e) end,
+      })
+      local y = coroutine.yield("np2")
+      error("boom:" .. y, 0)
+    end, function(e)
+      xpLog[#xpLog + 1] = "msgh:" .. tostring(e)
+      return "handled:" .. tostring(e)
+    end)
+    assert(ok3 == true and ok4 == false and err4 == "handled:boom:99")
+    assert(#xpLog == 2 and xpLog[1] == "msgh:boom:99" and xpLog[2] == "closed:handled:boom:99")
+
+    -- Tail call inside pcall: normal tail return + tail error + tail yield
+    local function tailInner(n)
+      local y = coroutine.yield("tail:" .. n)
+      if y < 0 then error("neg", 0) end
+      return n * y
+    end
+    local tok1, tv1 = pcall(function() return tailInner(7) end)
+    assert(tok1 == true and tv1 == 42)
+    local tok2, tv2 = pcall(function() return tailInner(3) end)
+    assert(tok2 == false and tv2 == "neg")
+    local tok3, tv3 = pcall(function() return coroutine.yield("tyield") end)
+    assert(tok3 == true and tv3 == 88)
+    local tok4, tok5, tv5 = pcall(function() return pcall(tailInner, 4) end)
+    assert(tok4 == true and tok5 == true and tv5 == 20)
+
+    -- Yielding across __len, __concat, __sub, __mul, __le, __index, __newindex, __call, for-iter
+    local obj = setmetatable({ v = 5 }, {
+      __len = function(t) return t.v + coroutine.yield("len") end,
+      __concat = function(a, b) return tostring(a.v) .. ":" .. tostring(b) .. ":" .. coroutine.yield("cat") end,
+      __sub = function(a, b) return a.v - b + coroutine.yield("sub") end,
+      __le = function(a, b) return coroutine.yield("le") == 1 end,
+    })
+    local l = #obj
+    local cat = obj .. "hi"
+    local d = obj - 2
+    local le = (obj <= obj)
+    return val + tv1 + tv3 + tv5 + l + d, cat, le
+  end)
+  local function step(co, ...)
+    local r = table.pack(coroutine.resume(co, ...))
+    assert(r[1] == true, tostring(r[2]))
+    return table.unpack(r, 2, r.n)
+  end
+  assert(step(nestedCo) == "np1:10")
+  assert(step(nestedCo, 5) == "np2")
+  assert(step(nestedCo, 99) == "tail:7")
+  assert(step(nestedCo, 6) == "tail:3")
+  assert(step(nestedCo, -1) == "tyield")
+  assert(step(nestedCo, 88) == "tail:4")
+  assert(step(nestedCo, 5) == "len")
+  assert(step(nestedCo, 10) == "cat")
+  assert(step(nestedCo, "ok") == "sub")
+  assert(step(nestedCo, 4) == "le")
+  local nSum, nCat, nLe = step(nestedCo, 1)
+  assert(nSum == 187 and nCat == "5:hi:ok" and nLe == true)
+  acc = acc + nSum
+
+  -- 2. Full debug hooks, getlocal/setlocal (incl. varargs), getuservalue/setuservalue, primitive metatables, getinfo
+  local hookEvs = {}
+  local sawTransfer = false
+  local function hookTarget(a, b)
+    local c = a + b
+    return c * 2
+  end
+  local function tailCaller(x)
+    return hookTarget(x, 3)
+  end
+  local hookFn = function(ev, line)
+    hookEvs[ev] = (hookEvs[ev] or 0) + 1
+    if ev == "call" or ev == "return" then
+      local ri = debug.getinfo(2, "r")
+      if ri and ri.ntransfer >= 1 then sawTransfer = true end
+    end
+  end
+  debug.sethook(hookFn, "crl", 2)
+  local gfn, gmask, gcnt = debug.gethook()
+  assert(gfn == hookFn and gcnt == 2 and gmask:find("c") and gmask:find("r") and gmask:find("l"))
+  assert(tailCaller(4) == 14)
+  debug.sethook()
+  local gfn2, gmask2, gcnt2 = debug.gethook()
+  assert(gfn2 == nil and gmask2 == "" and gcnt2 == 0)
+  assert((hookEvs["call"] or 0) >= 1 and (hookEvs["tail call"] or 0) >= 1 and
+         (hookEvs["return"] or 0) >= 1 and (hookEvs["line"] or 0) >= 1 and
+         (hookEvs["count"] or 0) >= 1 and sawTransfer)
+
+  -- Coroutine hook
+  local coHookEvs = {}
+  local hco = coroutine.create(function(x)
+    local y = x + 1
+    coroutine.yield(y)
+    return y * 2
+  end)
+  debug.sethook(hco, function(ev) coHookEvs[ev] = (coHookEvs[ev] or 0) + 1 end, "crl", 1)
+  local hok1, hv1 = coroutine.resume(hco, 10)
+  local hok2, hv2 = coroutine.resume(hco)
+  assert(hok1 and hv1 == 11 and hok2 and hv2 == 22)
+  assert((coHookEvs["call"] or 0) >= 1 and (coHookEvs["return"] or 0) >= 1 and
+         (coHookEvs["line"] or 0) >= 1 and (coHookEvs["count"] or 0) >= 1)
+
+  -- debug.getlocal / setlocal: params, locals, negative vararg indices on main thread & coroutine, fn param inspection
+  assert(debug.getlocal(hookTarget, 1) == "a" and debug.getlocal(hookTarget, 2) == "b" and debug.getlocal(hookTarget, 3) == nil)
+  assert(debug.getlocal(print, 1) == nil)
+  local function inspectVarargs(p1, ...)
+    local vn1, vv1 = debug.getlocal(1, -1)
+    local vn2, vv2 = debug.getlocal(1, -2)
+    assert(vn1 == "(*vararg)" and vv1 == 100 and vn2 == "(*vararg)" and vv2 == 200)
+    assert(debug.setlocal(1, -1, 111) == "(*vararg)")
+    local _, nv1 = debug.getlocal(1, -1)
+    assert(nv1 == 111)
+    local a, b = ...
+    return p1 + a + b
+  end
+  assert(inspectVarargs(1, 100, 200) == 312)
+
+  -- debug.getinfo fields: S, l, u, n, t, r, f, L (activelines, istailcall)
+  local function infoCallee(p1, p2, ...)
+    local i1 = debug.getinfo(1, "flnSturL")
+    assert(i1.what == "Lua" and i1.func == infoCallee and i1.nparams == 2 and i1.isvararg == true)
+    assert(i1.linedefined > 0 and i1.lastlinedefined >= i1.linedefined and i1.currentline >= i1.linedefined)
+    assert(type(i1.source) == "string" and type(i1.short_src) == "string")
+    assert(type(i1.activelines) == "table" and i1.activelines[i1.currentline] == true)
+    assert(type(i1.ftransfer) == "number" and type(i1.ntransfer) == "number")
+    return i1.istailcall, i1.name, i1.namewhat
+  end
+  local tc1, nm1, nw1 = infoCallee(1, 2, 3)
+  assert(tc1 == false and nm1 == "infoCallee" and nw1 == "local")
+  local function tailWrap() return infoCallee(1, 2) end
+  local tc2 = tailWrap()
+  assert(tc2 == true)
+  local ci = debug.getinfo(print, "SufnL")
+  assert(ci.what == "C" and ci.func == print and ci.isvararg == true and ci.activelines == nil and ci.namewhat == "")
+
+  -- debug.getuservalue / setuservalue (single-slot newproxy + multi-slot C API userdata + GC safety)
+  local px = newproxy()
+  local uv0, hasUv0 = debug.getuservalue(px)
+  assert(uv0 == nil and hasUv0 == true)
+  local uvOob, hasUvOob = debug.getuservalue(px, 2)
+  assert(uvOob == nil and hasUvOob == false)
+  assert(debug.getuservalue(42) == nil)
+  assert(not pcall(debug.setuservalue, 42, "x"))
+  assert(debug.setuservalue(px, { tag = "single" }) == px)
+  assert(debug.setuservalue(px, "nope", 2) == nil)
+  collectgarbage("collect")
+  local uv1, hasUv1 = debug.getuservalue(px, 1)
+  assert(hasUv1 == true and uv1.tag == "single")
+
+  local capi = require("_capi_test")
+  local muv = capi.new_uv(3)
+  assert(debug.setuservalue(muv, { k = 11 }, 1) == muv)
+  assert(debug.setuservalue(muv, "slot2", 2) == muv)
+  assert(debug.setuservalue(muv, 33, 3) == muv)
+  assert(debug.setuservalue(muv, 44, 4) == nil)
+  collectgarbage("collect")
+  local mv1, mh1 = debug.getuservalue(muv, 1)
+  local mv2, mh2 = debug.getuservalue(muv, 2)
+  local mv3, mh3 = debug.getuservalue(muv, 3)
+  local mv4, mh4 = debug.getuservalue(muv, 4)
+  assert(mh1 and mv1.k == 11 and mh2 and mv2 == "slot2" and mh3 and mv3 == 33 and not mh4 and mv4 == nil)
+  acc = acc + mv1.k + mv3
+
+  -- Primitive metatables (number, boolean, nil, function, thread) + cleanup
+  debug.setmetatable(0, {
+    __index = { dbl = function(n) return n * 2 end },
+    __tostring = function(n) return "N(" .. tostring(n + 0 == n and string.format("%d", n) or 0) .. ")" end,
+    __call = function(n, k) return n + k end,
+  })
+  debug.setmetatable(true, {
+    __index = { tag = "BOOL" },
+    __len = function(b) return b and 1 or 0 end,
+  })
+  debug.setmetatable(nil, { __index = { kind = "NIL" } })
+  debug.setmetatable(function() end, { __index = { kind = "FUNC" } })
+  debug.setmetatable(hco, { __index = { kind = "THREAD" } })
+  local okPrim, errPrim = pcall(function()
+    assert((21):dbl() == 42)
+    assert((5)(7) == 12)
+    assert(string.format("%s", 9) == "N(9)")
+    assert((true).tag == "BOOL" and #(true) == 1 and #(false) == 0)
+    assert((nil).kind == "NIL")
+    assert((hookTarget).kind == "FUNC")
+    assert(hco.kind == "THREAD")
+    assert(debug.getmetatable(0).__call ~= nil)
+  end)
+  debug.setmetatable(0, nil)
+  debug.setmetatable(true, nil)
+  debug.setmetatable(nil, nil)
+  debug.setmetatable(function() end, nil)
+  debug.setmetatable(hco, nil)
+  assert(okPrim, errPrim)
+
+  -- 3. string.format, string.pack/unpack/packsize, tonumber/hex floats, math.random/randomseed, utf8
+  local fObj = setmetatable({}, { __tostring = function() return "FMT_OBJ" end })
+  assert(string.format("%s|%10s|%-5s", fObj, "hi", "x") == "FMT_OBJ|        hi|x    ")
+  assert(string.format("%+05d|%#x|%#X|%#o|%.2f", 7, 26, 26, 8, 3.14159) == "+0007|0x1a|0X1A|010|3.14")
+  assert(string.format("%4c|%-4c", 65, 66) == "   A|B   ")
+  assert(string.format("%p", nil) == "(null)")
+  assert(#string.format("%20p", {}) >= 20 and string.format("%p", print) ~= "(null)")
+  assert(string.format("%a", 0x1.8p+1) == "0x1.8p+1" and string.format("%A", -0x1.4p-2) == "-0X1.4P-2")
+  assert(not pcall(string.format, "%s"))
+  assert(not pcall(string.format, "%5s", "a\0b"))
+  assert(string.format("%s", "a\0b") == "a\0b")
+  assert(string.format("%q", -0.0) == "-0x0p+0")
+
+  -- string.pack / unpack / packsize comprehensive specifiers
+  local pkFmt = "<bBhHlLjJTi3I3fdnc4zs2x>I2=i2"
+  local pk = string.pack(pkFmt, -5, 200, -1234, 54321, -99999, 99999, -1234567, 7654321, 1024,
+                         -100000, 100000, 1.5, -2.25, 3.5, "ab", "zstr", "lenstr", 0x1234, -42)
+  local u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16, u17, u18, u19, nextPos =
+    string.unpack(pkFmt, pk)
+  assert(u1 == -5 and u2 == 200 and u3 == -1234 and u4 == 54321 and u5 == -99999 and u6 == 99999 and
+         u7 == -1234567 and u8 == 7654321 and u9 == 1024 and u10 == -100000 and u11 == 100000 and
+         u12 == 1.5 and u13 == -2.25 and u14 == 3.5 and u15 == "ab\0\0" and u16 == "zstr" and
+         u17 == "lenstr" and u18 == 0x1234 and u19 == -42 and nextPos == #pk + 1)
+  -- Alignment !4 + X
+  assert(string.packsize("!4bXi4i4") == 8 and string.packsize("!4bi4") == 8)
+  local alPk = string.pack("!4bi4", 1, 0x01020304)
+  assert(#alPk == 8)
+  local al1, al2, alNext = string.unpack("!4bi4", alPk)
+  assert(al1 == 1 and al2 == 0x01020304 and alNext == 9)
+  assert(not pcall(string.packsize, "z") and not pcall(string.packsize, "s2"))
+  assert(not pcall(string.pack, "b", 128) and not pcall(string.pack, "B", -1) and not pcall(string.pack, "B", 256))
+  assert(not pcall(string.pack, "c2", "abc") and not pcall(string.pack, "z", "a\0b"))
+  -- Large integer sizes (>8 bytes)
+  local bigPk = string.pack("<i10I10", -12345, 54321)
+  local bi1, bi2 = string.unpack("<i10I10", bigPk)
+  assert(bi1 == -12345 and bi2 == 54321)
+
+  -- Hex float literals, tonumber base 2..36, math.* 5.4
+  assert(0x1.8p+1 == 3.0 and 0x1.fp-2 == 0.484375 and 0x.8p4 == 8.0)
+  assert(tonumber("0x1.8p+1") == 3.0 and tonumber("  +zZ ", 36) == 1295 and tonumber(" -10101 ", 2) == -21)
+  assert(math.type(math.maxinteger) == "integer" and math.type(math.mininteger) == "integer")
+  assert(math.tointeger(42.0) == 42 and math.tointeger(42.5) == nil and math.tointeger("17") == 17)
+  assert(math.ult(1, 2) and not math.ult(-1, 1) and math.ult(1, -1))
+  local rs1, rs2 = math.randomseed()
+  assert(type(rs1) == "number" and type(rs2) == "number")
+  local rseq1, rseq2, rseq3 = math.random(), math.random(0), math.random(10, 20)
+  assert(math.type(rseq2) == "integer" and rseq3 >= 10 and rseq3 <= 20)
+  local s1b, s2b = math.randomseed(rs1, rs2)
+  assert(s1b == rs1 and s2b == rs2)
+  assert(math.random() == rseq1 and math.random(0) == rseq2 and math.random(10, 20) == rseq3)
+  -- Verify math.random(0) produces both negative and positive integers
+  math.randomseed(12345, 67890)
+  local sawPos, sawNeg = false, false
+  for _ = 1, 64 do
+    local rv = math.random(0)
+    if rv > 0 then sawPos = true elseif rv < 0 then sawNeg = true end
+  end
+  assert(sawPos and sawNeg)
+
+  -- 4. <const>, <close> (while+break nested if, goto, return, error, coroutine.close, generic for 4th val, file), load, io.lines, os.date/time, table.move/pack/unpack
+  assert(load("local x <const> = 1; x = 2") == nil)
+  assert(load("local x <const> = 1; local function f() x = 2 end") == nil)
+  assert(load("local x <const> = 1; function x() end") == nil)
+
+  local clog = {}
+  local function mkCloser(tag)
+    return setmetatable({ tag = tag }, {
+      __close = function(self, err) clog[#clog + 1] = self.tag .. (err and ("!" .. tostring(err)) or "") end,
+    })
+  end
+  -- while + break inside nested if!
+  local wi = 0
+  while wi < 5 do
+    wi = wi + 1
+    local a <close> = mkCloser("wA" .. wi)
+    if wi == 2 then
+      local b <close> = mkCloser("wB2")
+      break
+    end
+  end
+  -- goto out of <close> scope
+  do
+    local g1 <close> = mkCloser("g1")
+    do
+      local g2 <close> = mkCloser("g2")
+      goto after_g
+    end
+  end
+  ::after_g::
+  -- generic for 4th closing variable (normal exit + break)
+  local function genIter(limit)
+    local i = 0
+    return function()
+      i = i + 1
+      if i <= limit then return i end
+    end, nil, nil, mkCloser("gf" .. limit)
+  end
+  local gfSum = 0
+  for v in genIter(3) do gfSum = gfSum + v end
+  for v in genIter(10) do
+    gfSum = gfSum + v
+    if v == 2 then break end
+  end
+  assert(gfSum == 9)
+  assert(table.concat(clog, ",") == "wA1,wB2,wA2,g2,g1,gf3,gf10")
+
+  -- coroutine.close with <close>
+  local cclog = {}
+  local cco = coroutine.create(function()
+    local x <close> = setmetatable({}, { __close = function() cclog[#cclog + 1] = "cc1" end })
+    local y <close> = setmetatable({}, { __close = function() cclog[#cclog + 1] = "cc2" end })
+    coroutine.yield("ready")
+  end)
+  assert(coroutine.resume(cco) == true)
+  local ccOk = coroutine.close(cco)
+  assert(ccOk == true and coroutine.status(cco) == "dead" and table.concat(cclog, ",") == "cc2,cc1")
+
+  -- File handle <close> + io.lines with multiple formats & auto-close on break + loadfile with #! shebang & BOM
+  local tmpP = os.tmpname()
+  do
+    local wf <close> = assert(io.open(tmpP, "w"))
+    wf:write("10 alpha\n20 beta\n30 gamma\n")
+  end
+  -- Verify file was auto-closed and io.lines reads multiple formats (*n, *l)
+  local lineNums, lineRest = {}, {}
+  for num, rest in io.lines(tmpP, "*n", "*l") do
+    lineNums[#lineNums + 1] = num
+    lineRest[#lineRest + 1] = rest
+  end
+  assert(#lineNums == 3 and lineNums[1] == 10 and lineNums[2] == 20 and lineNums[3] == 30)
+  assert(lineRest[1] == " alpha" and lineRest[3] == " gamma")
+  -- Verify io.lines returns 4th to-be-closed file handle and auto-closes on early break
+  local itFn, itS, itV, itFile = io.lines(tmpP)
+  assert(io.type(itFile) == "file")
+  for line in itFn, itS, itV, itFile do
+    assert(line == "10 alpha")
+    break
+  end
+  assert(io.type(itFile) == "closed file")
+  -- Verify f:lines with numeric byte count + *l
+  do
+    local rf <close> = assert(io.open(tmpP, "r"))
+    local got = {}
+    for a, b in rf:lines(2, "*l") do got[#got + 1] = a .. "|" .. b end
+    assert(#got == 3 and got[1] == "10| alpha" and got[2] == "20| beta")
+  end
+  -- Verify loadfile with UTF-8 BOM + #! shebang + custom _ENV
+  local shP = os.tmpname()
+  do
+    local sf <close> = assert(io.open(shP, "wb"))
+    sf:write("\xEF\xBB\xBF#!/usr/bin/env lua\nreturn _ENV.k + v\n")
+  end
+  local lfFn = assert(loadfile(shP, "t", { k = 30, v = 12 }))
+  assert(lfFn() == 42)
+  os.remove(tmpP)
+  os.remove(shP)
+
+  -- load(readerFn, source, mode, env)
+  local pieces = { "local a = ", "base * 2; ", "return function() return _ENV.a or (a + bonus) end", "" }
+  local pi = 0
+  local rFn = assert(load(function() pi = pi + 1; return pieces[pi] end, "=reader", "t", { base = 15, bonus = 7 }))
+  assert(rFn()() == 37)
+  local dumped = string.dump(function(x) return x + 1 end)
+  assert(load(dumped, nil, "t") == nil and load("return 1", nil, "b") == nil)
+  assert(assert(load(dumped, nil, "b"))(9) == 10)
+
+  -- table.move / pack / unpack
+  local tm = { 10, 20, 30, 40, 50 }
+  table.move(tm, 1, 3, 2)  -- overlapping forward
+  assert(table.concat(tm, ",") == "10,10,20,30,50")
+  table.move(tm, 2, 4, 1)  -- overlapping backward
+  assert(table.concat(tm, ",") == "10,20,30,30,50")
+  local dst = table.move(tm, 1, 3, 1, {})
+  assert(#dst == 3 and dst[1] == 10 and dst[3] == 30)
+  local pkT = table.pack(1, nil, 3, nil)
+  assert(pkT.n == 4 and pkT[1] == 1 and pkT[2] == nil and pkT[3] == 3)
+  local up1, up2, up3 = table.unpack(pkT, 1, pkT.n)
+  assert(up1 == 1 and up2 == nil and up3 == 3)
+
+  -- os.date & os.time normalization
+  local dt = { year = 2024, month = 1, day = 32, hour = 25, min = 61, sec = 65 }
+  local ts = os.time(dt)
+  assert(type(ts) == "number" and dt.year == 2024 and dt.month == 2 and dt.day == 2 and
+         dt.hour == 2 and dt.min == 2 and dt.sec == 5 and dt.yday == 33 and dt.wday >= 1 and dt.wday <= 7)
+  local utc = os.date("!*t", 0)
+  assert(utc.year == 1970 and utc.month == 1 and utc.day == 1 and utc.hour == 0 and
+         utc.min == 0 and utc.sec == 0 and utc.wday == 5 and utc.yday == 1 and utc.isdst == false)
+  assert(os.date("!%Y-%m-%d %H:%M:%S", 0) == "1970-01-01 00:00:00")
+
+  return acc + gfSum + 42 + 37
+end
+)lua",
+       "return core4_test()"},
   };
 
   // Verify LUA_PATH / LUA_CPATH ';;' default substitution
@@ -32168,16 +33040,179 @@ end
   return allOk;
 }
 
+static bool runProtectedChunk(VM& vm, const std::string& src, const char* name, u64* args = nullptr, u64 nargs = 0,
+                              bool printRets = false, bool* hitEofOut = nullptr) {
+  Parser P(vm, src.data(), src.size());
+  LuaProto* chunk = P.compileChunk(name);
+  if (!chunk) {
+    if (hitEofOut)
+      *hitEofOut = P.hitEof;
+    if (!hitEofOut || !P.hitEof)
+      std::fprintf(stderr, "luajit: %s: %s\n", name, P.error.c_str());
+    return false;
+  }
+  if (hitEofOut)
+    *hitEofOut = false;
+  ErrFrame ef;
+  vm.initErrFrame(ef);
+  if (setjmp(ef.env) == 0) {
+    LuaClosure* cl = vm.makeClosure(chunk);
+    vm.call(valClosure(cl), args, nargs, MULTRET);
+    if (printRets && vm.nret > 0) {
+      std::vector<u64> rets(vm.retBuf.begin(), vm.retBuf.begin() + std::min<size_t>(vm.nret, vm.retBuf.size()));
+      u64 printFn = vm.globalVals[vm.internGlobal("print")];
+      if (!isNil(printFn)) {
+        vm.call(printFn, rets.data(), rets.size(), 0);
+      } else {
+        for (size_t k = 0; k < rets.size(); k++) {
+          if (k > 0)
+            std::fputc('\t', stdout);
+          std::fputs(vm.toString(rets[k]).c_str(), stdout);
+        }
+        std::fputc('\n', stdout);
+      }
+    }
+    vm.errTop = ef.prev;
+    return true;
+  }
+  std::fprintf(stderr, "luajit: %s\n", vm.toString(vm.errVal).c_str());
+  return false;
+}
+
+static bool requireLibCli(VM& vm, const std::string& spec) {
+  std::string modName = spec, globalName;
+  size_t eq = spec.find('=');
+  if (eq != std::string::npos) {
+    globalName = spec.substr(0, eq);
+    modName = spec.substr(eq + 1);
+  } else {
+    globalName = modName;
+    size_t dash = globalName.find('-');
+    if (dash != std::string::npos)
+      globalName.resize(dash);
+  }
+  ErrFrame ef;
+  vm.initErrFrame(ef);
+  if (setjmp(ef.env) == 0) {
+    u64 arg0 = valStr(vm.makeStr(modName));
+    u64 reqFn = vm.globalVals[vm.internGlobal("require")];
+    u64 res = vm.call(reqFn, &arg0, 1, 1);
+    vm.errTop = ef.prev;
+    if (!globalName.empty())
+      vm.globalVals[vm.internGlobal(globalName)] = res;
+    return true;
+  }
+  std::fprintf(stderr, "luajit: %s\n", vm.toString(vm.errVal).c_str());
+  return false;
+}
+
+static void stripShebangAndBom(std::string& src) {
+  if (src.size() >= 3 && (u8)src[0] == 0xEF && (u8)src[1] == 0xBB && (u8)src[2] == 0xBF)
+    src.erase(0, 3);
+  if (!src.empty() && src[0] == '#') {
+    size_t nl = src.find('\n');
+    src.erase(0, nl == std::string::npos ? src.size() : nl);
+  }
+}
+
+static bool runFileCli(VM& vm, const char* path, u64* args = nullptr, u64 nargs = 0) {
+  std::string src;
+  std::string chunkName;
+  if (std::string_view(path) == "-") {
+    chunkName = "=stdin";
+    char buf[4096];
+    for (;;) {
+      size_t got = std::fread(buf, 1, sizeof(buf), stdin);
+      if (got > 0)
+        src.append(buf, got);
+      if (got < sizeof(buf))
+        break;
+    }
+  } else {
+    u32 len = 0;
+    char* raw = readFile(path, len);
+    if (!raw) {
+      std::fprintf(stderr, "luajit: cannot open %s: %s\n", path, std::strerror(errno));
+      return false;
+    }
+    src.assign(raw, len);
+    std::free(raw);
+    chunkName = std::string("@") + path;
+  }
+  stripShebangAndBom(src);
+  return runProtectedChunk(vm, src, chunkName.c_str(), args, nargs);
+}
+
+static void runRepl(VM& vm) {
+  char* line = nullptr;
+  size_t cap = 0;
+  std::string buf;
+  bool isTty = (::isatty(STDIN_FILENO) != 0);
+  auto getPrompt = [&](bool first) -> std::string {
+    u64 pv = vm.globalVals[vm.internGlobal(first ? "_PROMPT" : "_PROMPT2")];
+    if (isStr(pv))
+      return asStr(pv)->str();
+    return first ? "> " : ">> ";
+  };
+  for (;;) {
+    bool first = buf.empty();
+    if (isTty) {
+      std::string pr = getPrompt(first);
+      std::fputs(pr.c_str(), stdout);
+      std::fflush(stdout);
+    }
+    ssize_t n = ::getline(&line, &cap, stdin);
+    if (n < 0) {
+      if (isTty)
+        std::fputc('\n', stdout);
+      break;
+    }
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+      n--;
+    std::string cur(line, (size_t)n);
+    if (first && !cur.empty() && cur[0] == '=') {
+      std::string expr = "return " + cur.substr(1);
+      runProtectedChunk(vm, expr, "=stdin", nullptr, 0, true);
+      continue;
+    }
+    if (!first)
+      buf.push_back('\n');
+    buf += cur;
+    if (buf.empty())
+      continue;
+    // Try bare expression evaluation first (Lua 5.3/5.4 REPL)
+    {
+      std::string expr = "return " + buf;
+      Parser pe(vm, expr.data(), expr.size());
+      if (pe.compileChunk("=stdin")) {
+        runProtectedChunk(vm, expr, "=stdin", nullptr, 0, true);
+        buf.clear();
+        continue;
+      }
+    }
+    bool hitEof = false;
+    runProtectedChunk(vm, buf, "=stdin", nullptr, 0, true, &hitEof);
+    if (!hitEof)
+      buf.clear();
+  }
+  std::free(line);
+}
+
 int main(int argc, char** argv) {
+  struct CliAction {
+    bool isLib;
+    std::string arg;
+  };
   bool runBench = false, interpOnly = false, forceJit = false, dumpIr = false, verifyIr = false;
+  bool interactive = false, ignoreEnv = false, printedVersion = false;
   const char* file = nullptr;
-  std::vector<const char*> evalExprs;
+  std::vector<CliAction> actions;
   int fileIdx = argc;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a == "-v" || a == "--version") {
       std::printf("rivr-luajit 0.1 (%s)\n", hostTarget() ? hostTarget() : "interp-only");
-      return 0;
+      printedVersion = true;
     } else if (a == "--bench" || a == "--test")
       runBench = true;
     else if (a == "--interp")
@@ -32190,44 +33225,96 @@ int main(int argc, char** argv) {
       verifyIr = true;
     else if (a == "--no-verify-ir")
       verifyIr = false;
-    else if (a == "-e" && i + 1 < argc)
-      evalExprs.push_back(argv[++i]);
-    else {
+    else if (a == "-i")
+      interactive = true;
+    else if (a == "-E")
+      ignoreEnv = true;
+    else if (a == "--") {
+      if (i + 1 < argc) {
+        file = argv[i + 1];
+        fileIdx = i + 1;
+      }
+      break;
+    } else if (a == "-") {
+      file = "-";
+      fileIdx = i;
+      break;
+    } else if (a == "-e") {
+      if (i + 1 >= argc) {
+        std::fprintf(stderr, "luajit: '-e' needs argument\n");
+        return 1;
+      }
+      actions.push_back({false, argv[++i]});
+    } else if (a.size() > 2 && a[0] == '-' && a[1] == 'e') {
+      actions.push_back({false, a.substr(2)});
+    } else if (a == "-l") {
+      if (i + 1 >= argc) {
+        std::fprintf(stderr, "luajit: '-l' needs argument\n");
+        return 1;
+      }
+      actions.push_back({true, argv[++i]});
+    } else if (a.size() > 2 && a[0] == '-' && a[1] == 'l') {
+      actions.push_back({true, a.substr(2)});
+    } else if (!a.empty() && a[0] == '-') {
+      std::fprintf(stderr, "luajit: unrecognized option '%s'\n", a.c_str());
+      return 1;
+    } else {
       file = argv[i];
       fileIdx = i;
       break;
     }
   }
-  if (runBench || (!file && evalExprs.empty()))
+  if (runBench)
     return runBenchSuite(verifyIr, dumpIr) ? 0 : 1;
+  if (!file && actions.empty() && !interactive) {
+    if (printedVersion)
+      return 0;
+    if (!::isatty(STDIN_FILENO))
+      return runBenchSuite(verifyIr, dumpIr) ? 0 : 1;
+    interactive = true;
+  }
   VM vm;
   vm.interpOnly = interpOnly;
   vm.jitEnabled = !interpOnly;
   vm.forceJit = forceJit;
   vm.dumpIr = dumpIr;
   vm.verifyIr = verifyIr;
+  if (ignoreEnv) {
+    vm.rawSetStr(vm.packageTbl, vm.makeStr("path"), valStr(vm.makeStr("./?.lua;./?/init.lua;?.lua")));
+    vm.rawSetStr(vm.packageTbl, vm.makeStr("cpath"), valStr(vm.makeStr("./?.so")));
+  }
   for (int i = 0; i < argc; i++)
     vm.rawSet(vm.argTbl, valNum((double)(i - fileIdx)), valStr(vm.makeStr(argv[i])));
-  for (const char* expr : evalExprs) {
-    bool ok = false;
-    runSource(vm, expr, "=(command line)", ok);
+  if (!ignoreEnv) {
+    const char* envName = "LUA_INIT_5_4";
+    const char* initVal = std::getenv(envName);
+    if (!initVal) {
+      envName = "LUA_INIT";
+      initVal = std::getenv(envName);
+    }
+    if (initVal && *initVal) {
+      bool ok = (initVal[0] == '@') ? runFileCli(vm, initVal + 1)
+                                    : runProtectedChunk(vm, initVal, (std::string("=") + envName).c_str());
+      if (!ok)
+        return 1;
+    }
+  }
+  for (const CliAction& act : actions) {
+    bool ok = act.isLib ? requireLibCli(vm, act.arg) : runProtectedChunk(vm, act.arg, "=(command line)");
     if (!ok)
       return 1;
   }
-  if (!file)
-    return 0;
-  u32 len = 0;
-  char* src = readFile(file, len);
-  if (!src) {
-    std::fprintf(stderr, "luajit: cannot open %s\n", file);
-    return 1;
+  if (file) {
+    std::vector<u64> scriptArgs;
+    for (int i = fileIdx + 1; i < argc; i++)
+      scriptArgs.push_back(valStr(vm.makeStr(argv[i])));
+    if (!runFileCli(vm, file, scriptArgs.empty() ? nullptr : scriptArgs.data(), scriptArgs.size()))
+      return 1;
   }
-  bool ok = false;
-  std::string chunkName = std::string("@") + file;
-  std::vector<u64> scriptArgs;
-  for (int i = fileIdx + 1; i < argc; i++)
-    scriptArgs.push_back(valStr(vm.makeStr(argv[i])));
-  runSource(vm, src, chunkName.c_str(), ok, scriptArgs.empty() ? nullptr : scriptArgs.data(), scriptArgs.size());
-  std::free(src);
-  return ok ? 0 : 1;
+  if (interactive) {
+    if (!printedVersion)
+      std::printf("rivr-luajit 0.1 (%s)\n", hostTarget() ? hostTarget() : "interp-only");
+    runRepl(vm);
+  }
+  return 0;
 }
