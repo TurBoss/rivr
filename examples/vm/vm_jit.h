@@ -80,70 +80,97 @@ inline Inst* vmEmitCondBrProb(IRFunc* f, Block* from, Inst* cond, Block* t, Bloc
 struct VmIRBuilder {
   IRFunc* f;
 
-  Inst* cW(Block* b, i64 v) const { return f->emitConstEnd(b, v, IT_W); }
-  Inst* cF(Block* b, double d) const { return f->emitConstEnd(b, (i64)vmF64Bits(d), IT_F64); }
-  Inst* cF32(Block* b, float v) const {
+  [[gnu::noinline]] Inst* cW(Block* b, i64 v) const { return f->emitConstEnd(b, v, IT_W); }
+  [[gnu::noinline]] Inst* cF(Block* b, double d) const { return f->emitConstEnd(b, (i64)vmF64Bits(d), IT_F64); }
+  [[gnu::noinline]] Inst* cF32(Block* b, float v) const {
     u32 u = 0;
     std::memcpy(&u, &v, sizeof(u));
     return f->emitConstEnd(b, (i64)u, IT_F32);
   }
-  Inst* arg(Block* b, u32 i, u8 ty = IT_W) const {
+  [[gnu::noinline]] Inst* arg(Block* b, u32 i, u8 ty = IT_W) const {
     Inst* a = f->emitEnd(b, Op::Arg, ty);
     a->imm = i;
     return a;
   }
-  Inst* slot(Block* b, u32 bytes = 8, u32 align = 8) const {
+  [[gnu::noinline]] Inst* slot(Block* b, u32 bytes = 8, u32 align = 8) const {
     u32 idx = f->slots.n;
     f->slots.push(Slot{bytes, align});
     Inst* s = f->emitEnd(b, Op::Slot, IT_W);
     s->imm = idx;
     return s;
   }
-  Inst* ld(Block* b, Inst* p, u8 ty = IT_W, u8 tc = TC_ANY, u8 sz = 8, bool sgn = false) const {
+  [[gnu::noinline]] Inst* ld(Block* b, Inst* p, u8 ty = IT_W, u8 tc = TC_ANY, u8 sz = 8, bool sgn = false) const {
     Inst* i = f->emitEnd(b, Op::Load, ty, IRFunc::zeroLoc, p);
     i->size = sz;
     i->sign = sgn;
     i->tc = tc;
     return i;
   }
-  void st(Block* b, Inst* p, Inst* v, u8 tc = TC_ANY, u8 sz = 8) const {
+  [[gnu::noinline]] void st(Block* b, Inst* p, Inst* v, u8 tc = TC_ANY, u8 sz = 8) const {
     Inst* i = f->emitEnd(b, Op::Store, IT_VOID, IRFunc::zeroLoc, p, v);
     i->size = sz;
     i->tc = tc;
   }
-  Inst* ext(Block* b, Op op, Inst* x, u32 bits = 32) const {
+  [[gnu::noinline]] Inst* ldOff(Block* b, Inst* base, i64 off, u8 ty = IT_W, u8 tc = TC_ANY, u8 sz = 8,
+                                bool sgn = false) const {
+    Inst* p = off ? bin(b, Op::Add, IT_W, base, cW(b, off)) : base;
+    return ld(b, p, ty, tc, sz, sgn);
+  }
+  [[gnu::noinline]] void stOff(Block* b, Inst* base, i64 off, Inst* v, u8 tc = TC_ANY, u8 sz = 8) const {
+    Inst* p = off ? bin(b, Op::Add, IT_W, base, cW(b, off)) : base;
+    st(b, p, v, tc, sz);
+  }
+  [[gnu::noinline]] Inst* elemPtr(Block* b, Inst* base, Inst* idx, u32 sh = 3) const {
+    Inst* off = sh ? bin(b, Op::Shl, IT_W, idx, cW(b, sh)) : idx;
+    return bin(b, Op::Add, IT_W, base, off);
+  }
+  [[gnu::noinline]] Inst* ext(Block* b, Op op, Inst* x, u32 bits = 32) const {
     Inst* r = f->emitEnd(b, op, IT_W, IRFunc::zeroLoc, x);
     r->imm = bits;
     return r;
   }
-  Inst* fToI(Block* b, Inst* x, bool sgn = true, u8 ty = IT_W) const {
+  [[gnu::noinline]] Inst* fToI(Block* b, Inst* x, bool sgn = true, u8 ty = IT_W) const {
     Inst* r = f->emitEnd(b, Op::FToI, ty, IRFunc::zeroLoc, x);
     r->sign = sgn;
     return r;
   }
-  Inst* iToF(Block* b, Inst* x, bool sgn = true, u8 ty = IT_F64) const {
+  [[gnu::noinline]] Inst* iToF(Block* b, Inst* x, bool sgn = true, u8 ty = IT_F64) const {
     Inst* r = f->emitEnd(b, Op::IToF, ty, IRFunc::zeroLoc, x);
     r->sign = sgn;
     return r;
   }
-  Inst* un(Block* b, Op op, u8 ty, Inst* a) const { return f->emitEnd(b, op, ty, IRFunc::zeroLoc, a); }
-  Inst* bin(Block* b, Op op, u8 ty, Inst* a, Inst* y) const { return f->emitEnd(b, op, ty, IRFunc::zeroLoc, a, y); }
-  Inst* cmp(Block* b, Op op, Inst* a, Inst* y) const { return f->emitEnd(b, op, IT_W, IRFunc::zeroLoc, a, y); }
-  Inst* sel(Block* b, Inst* c, Inst* t, Inst* e, u8 ty = IT_W) const {
+  [[gnu::noinline]] Inst* un(Block* b, Op op, u8 ty, Inst* a) const {
+    return f->emitEnd(b, op, ty, IRFunc::zeroLoc, a);
+  }
+  [[gnu::noinline]] Inst* bin(Block* b, Op op, u8 ty, Inst* a, Inst* y) const {
+    return f->emitEnd(b, op, ty, IRFunc::zeroLoc, a, y);
+  }
+  [[gnu::noinline]] Inst* cmp(Block* b, Op op, Inst* a, Inst* y) const {
+    return f->emitEnd(b, op, IT_W, IRFunc::zeroLoc, a, y);
+  }
+  [[gnu::noinline]] Inst* sel(Block* b, Inst* c, Inst* t, Inst* e, u8 ty = IT_W) const {
     return f->emitEnd(b, Op::Select, ty, IRFunc::zeroLoc, c, t, e);
   }
-  Inst* call(Block* b, u32 idx, u8 retTy, std::initializer_list<Inst*> args) const {
+  [[gnu::noinline]] Inst* bitcastW(Block* b, Inst* v) const { return un(b, Op::Bitcast, IT_W, v); }
+  [[gnu::noinline]] Inst* bitcastF(Block* b, Inst* v) const { return un(b, Op::Bitcast, IT_F64, v); }
+  [[gnu::noinline]] Inst* phi2(Block* b, u8 ty, Inst* a, Inst* y) const {
+    Inst* p = f->emitEnd(b, Op::Phi, ty);
+    addArg(p, a);
+    addArg(p, y);
+    return p;
+  }
+  [[gnu::noinline]] Inst* call(Block* b, u32 idx, u8 retTy, std::initializer_list<Inst*> args) const {
     Inst* c = f->emitEnd(b, Op::Call, retTy);
     c->imm = idx;
     for (Inst* a : args)
       addArg(c, a);
     return c;
   }
-  Inst* br(Block* from, Block* to) const { return irEmitBr(f, from, to, IRFunc::zeroLoc); }
-  Inst* condBr(Block* from, Inst* c, Block* t, Block* e, u32 prob = 0) const {
+  [[gnu::noinline]] Inst* br(Block* from, Block* to) const { return irEmitBr(f, from, to, IRFunc::zeroLoc); }
+  [[gnu::noinline]] Inst* condBr(Block* from, Inst* c, Block* t, Block* e, u32 prob = 0) const {
     return vmEmitCondBrProb(f, from, c, t, e, prob);
   }
-  Inst* ret(Block* b, Inst* v = nullptr) const {
+  [[gnu::noinline]] Inst* ret(Block* b, Inst* v = nullptr) const {
     return v ? f->emitEnd(b, Op::Ret, IT_VOID, IRFunc::zeroLoc, v) : f->emitEnd(b, Op::Ret, IT_VOID, IRFunc::zeroLoc);
   }
 };
