@@ -6,11 +6,15 @@ CXX ?= g++
 CXXFLAGS ?= -O2 -g
 # -ffp-contract=off: the compiler's own arithmetic is the same on hosts with
 # and without fused multiply-add, and with it the code it writes
-RIVR_CXXFLAGS := $(CXXFLAGS) -I. -Icomp -std=c++17 -Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-asynchronous-unwind-tables -ffp-contract=off
+RIVR_BASE_CXXFLAGS := $(CXXFLAGS) -I. -Icomp -std=c++17 -Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-asynchronous-unwind-tables -ffp-contract=off
 
 ALL_BACKENDS := alpha arm arm32 avr bfin bpf hppa i860 ia64 m68k mips ppc riscv sh sparc x86
 BACKENDS ?= $(ALL_BACKENDS)
-RIVR_CXXFLAGS += $(addprefix -DRIVR_BACKEND_,$(shell echo $(BACKENDS) | tr a-z A-Z))
+RIVR_CXXFLAGS := $(RIVR_BASE_CXXFLAGS) $(addprefix -DRIVR_BACKEND_,$(shell echo $(BACKENDS) | tr a-z A-Z))
+
+HOST_MACHINE := $(shell $(CXX) $(CXXFLAGS) -dumpmachine 2>/dev/null)
+HOST_BACKEND ?= $(if $(filter x86_64% i386% i486% i586% i686%,$(HOST_MACHINE)),x86,$(if $(filter aarch64% arm64%,$(HOST_MACHINE)),arm,$(if $(filter arm%,$(HOST_MACHINE)),arm32,$(if $(filter riscv%,$(HOST_MACHINE)),riscv,$(if $(filter powerpc% ppc%,$(HOST_MACHINE)),ppc,$(if $(filter mips%,$(HOST_MACHINE)),mips,$(if $(filter sparc%,$(HOST_MACHINE)),sparc,$(if $(filter alpha%,$(HOST_MACHINE)),alpha,$(if $(filter ia64%,$(HOST_MACHINE)),ia64,$(if $(filter m68k%,$(HOST_MACHINE)),m68k,$(if $(filter hppa%,$(HOST_MACHINE)),hppa,$(if $(filter sh4%,$(HOST_MACHINE)),sh,$(BACKENDS)))))))))))))
+HOST_BACKEND_DEFS := $(addprefix -DRIVR_BACKEND_,$(shell echo $(HOST_BACKEND) | tr a-z A-Z))
 
 SRC := $(shell find comp front -name "*.cc" | sort) \
        $(sort $(wildcard codegen/*.cc)) \
@@ -33,8 +37,9 @@ all: $(BUILD)/rivr
 # Update each stamp only when its command changes, including removed backends.
 .PHONY: FORCE
 $(BUILD)/.compile: export RIVR_COMMAND := $(CXX) $(RIVR_CXXFLAGS)
+$(BUILD)/.compile-host: export RIVR_COMMAND := $(CXX) $(RIVR_BASE_CXXFLAGS) $(HOST_BACKEND_DEFS)
 $(BUILD)/.link: export RIVR_COMMAND := $(CXX) $(LDFLAGS) $(OBJ)
-$(BUILD)/.compile $(BUILD)/.link: FORCE
+$(BUILD)/.compile $(BUILD)/.compile-host $(BUILD)/.link: FORCE
 	@mkdir -p $(BUILD)
 	@printf '%s\n' "$$RIVR_COMMAND" >$@.tmp && \
 		if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
@@ -55,6 +60,25 @@ $(BUILD)/librivr.a: $(LIB_OBJ)
 
 .PHONY: librivr
 librivr: $(BUILD)/librivr.a
+
+HOST_BACKEND_SRC := codegen/emit.cc
+LIB_HOST_SRC := $(filter-out comp/main.cc comp/compile.cc comp/prelude.cc,$(sort $(wildcard comp/*.cc))) \
+                $(filter-out $(HOST_BACKEND_SRC),$(sort $(wildcard codegen/*.cc))) \
+                $(sort $(foreach b,$(HOST_BACKEND),$(wildcard codegen/$(b)/*.cc)))
+LIB_HOST_OBJ := $(LIB_HOST_SRC:%.cc=$(BUILD)/%.o) \
+                $(HOST_BACKEND_SRC:%.cc=$(BUILD)/lib-host/%.o) \
+                $(BUILD)/lib/comp/compile.o
+
+$(BUILD)/lib-host/%.o: %.cc $(BUILD)/.compile-host
+	@mkdir -p $(dir $@)
+	$(CXX) $(RIVR_BASE_CXXFLAGS) $(HOST_BACKEND_DEFS) -MMD -MP -c -o $@ $<
+
+$(BUILD)/librivr-host.a: $(LIB_HOST_OBJ)
+	rm -f $@
+	$(AR) rcs $@ $(LIB_HOST_OBJ)
+
+.PHONY: librivr-host
+librivr-host: $(BUILD)/librivr-host.a
 
 $(BUILD)/rivr: $(OBJ) $(BUILD)/.link
 	$(CXX) $(LDFLAGS) -o $@ $(OBJ)
@@ -169,8 +193,11 @@ test-jit-api: $(BUILD)/librivr.a tests/jit_api.cc
 	$(BUILD)/jit_api
 
 VM_PROGS := $(BUILD)/luajit $(BUILD)/jsjit $(BUILD)/jvm
-$(VM_PROGS): $(BUILD)/%: examples/vm/%.cc $(BUILD)/librivr.a
-	$(CXX) $(RIVR_CXXFLAGS) -o $@ $< $(BUILD)/librivr.a $(LDFLAGS)
+$(BUILD)/examples/vm/%.o: examples/vm/%.cc $(BUILD)/.compile-host
+	@mkdir -p $(dir $@)
+	$(CXX) $(RIVR_BASE_CXXFLAGS) $(HOST_BACKEND_DEFS) -MMD -MP -c -o $@ $<
+$(VM_PROGS): $(BUILD)/%: $(BUILD)/examples/vm/%.o $(BUILD)/librivr-host.a
+	$(CXX) -o $@ $< $(BUILD)/librivr-host.a $(LDFLAGS)
 
 .PHONY: examples-vm test-vm bench-lua bench-js bench-jvm
 examples-vm: $(VM_PROGS)
@@ -256,7 +283,7 @@ clean:
 
 .PHONY: all test test-all test-tools test-posix fuzz ulp bench bench-deflate cross clean
 
--include $(OBJ:.o=.d) $(BUILD)/lib/comp/compile.d
+-include $(OBJ:.o=.d) $(BUILD)/lib/comp/compile.d $(HOST_BACKEND_SRC:%.cc=$(BUILD)/lib-host/%.d) $(wildcard $(BUILD)/examples/vm/*.d)
 
 .PHONY: test-runners
 test test-all: test-runners

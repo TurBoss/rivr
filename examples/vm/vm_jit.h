@@ -1,0 +1,214 @@
+// rivr - shared JIT and IR-building helpers for example VMs
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+#pragma once
+
+#include "codegen/jit.h"
+#include "codegen/target.h"
+#include "comp/ir.h"
+#include <chrono>
+#include <cstring>
+#include <initializer_list>
+#include <memory>
+
+inline double vmNowMs() {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+inline u64 vmF64Bits(double d) {
+  u64 u = 0;
+  std::memcpy(&u, &d, sizeof(u));
+  return u;
+}
+
+inline double vmBitsToF64(u64 u) {
+  double d = 0.0;
+  std::memcpy(&d, &u, sizeof(d));
+  return d;
+}
+
+inline std::unique_ptr<Target> vmMakeHostTarget(bool allowWide = true) {
+  const char* host = hostTarget();
+  std::unique_ptr<Target> t(host ? targetByName(host) : nullptr);
+  if (t)
+    enableHostExts(*t, allowWide);
+  return t;
+}
+
+inline void vmInitModule(IRModule& M, const Target& T) {
+  M.wordBits = T.wordBits();
+  M.ptrBits = T.ptrBits();
+  M.bigEndian = T.bigEndian;
+  M.cc = T.cc;
+}
+
+inline IRFunc* vmAddIRFunc(IRModule& M, const char* name, u8 ret, std::initializer_list<u8> params,
+                           bool exported = false) {
+  IRFunc* f = M.A.make<IRFunc>();
+  f->name = strtab.intern(name);
+  f->index = M.funcs.n;
+  f->retTy = ret;
+  f->retVal = ret != IT_VOID;
+  f->exported = exported;
+  for (u8 t : params)
+    f->paramTy.push(t);
+  f->nparams = f->paramTy.n;
+  M.funcs.push(f);
+  return f;
+}
+
+inline u32 vmRegHost(IRModule& M, Vec<JitSym>& syms, const char* name, void* fn, u8 ret,
+                     std::initializer_list<u8> params, bool nothrow = false) {
+  syms.push(JitSym{name, fn});
+  IRFunc* f = vmAddIRFunc(M, name, ret, params, false);
+  f->nothrow = nothrow;
+  return f->index;
+}
+
+inline constexpr u32 VM_PROB_LIKELY = 1000;  // 99.9% tgt[0] (hot fast path)
+inline constexpr u32 VM_PROB_UNLIKELY = 2;   //  0.1% tgt[0] (cold slow path)
+inline constexpr u32 VM_PROB_LOOP = 951;     // 95.0% back-edge taken
+
+inline Inst* vmEmitCondBrProb(IRFunc* f, Block* from, Inst* cond, Block* t, Block* e, u32 prob = 0,
+                              const Loc& loc = IRFunc::zeroLoc) {
+  Inst* br = irEmitCondBr(f, from, cond, t, e, loc);
+  if (prob)
+    br->aux = prob;
+  return br;
+}
+
+struct VmIRBuilder {
+  IRFunc* f;
+
+  Inst* cW(Block* b, i64 v) const { return f->emitConstEnd(b, v, IT_W); }
+  Inst* cF(Block* b, double d) const { return f->emitConstEnd(b, (i64)vmF64Bits(d), IT_F64); }
+  Inst* cF32(Block* b, float v) const {
+    u32 u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    return f->emitConstEnd(b, (i64)u, IT_F32);
+  }
+  Inst* arg(Block* b, u32 i, u8 ty = IT_W) const {
+    Inst* a = f->emitEnd(b, Op::Arg, ty);
+    a->imm = i;
+    return a;
+  }
+  Inst* slot(Block* b, u32 bytes = 8, u32 align = 8) const {
+    u32 idx = f->slots.n;
+    f->slots.push(Slot{bytes, align});
+    Inst* s = f->emitEnd(b, Op::Slot, IT_W);
+    s->imm = idx;
+    return s;
+  }
+  Inst* ld(Block* b, Inst* p, u8 ty = IT_W, u8 tc = TC_ANY, u8 sz = 8, bool sgn = false) const {
+    Inst* i = f->emitEnd(b, Op::Load, ty, IRFunc::zeroLoc, p);
+    i->size = sz;
+    i->sign = sgn;
+    i->tc = tc;
+    return i;
+  }
+  void st(Block* b, Inst* p, Inst* v, u8 tc = TC_ANY, u8 sz = 8) const {
+    Inst* i = f->emitEnd(b, Op::Store, IT_VOID, IRFunc::zeroLoc, p, v);
+    i->size = sz;
+    i->tc = tc;
+  }
+  Inst* ext(Block* b, Op op, Inst* x, u32 bits = 32) const {
+    Inst* r = f->emitEnd(b, op, IT_W, IRFunc::zeroLoc, x);
+    r->imm = bits;
+    return r;
+  }
+  Inst* fToI(Block* b, Inst* x, bool sgn = true, u8 ty = IT_W) const {
+    Inst* r = f->emitEnd(b, Op::FToI, ty, IRFunc::zeroLoc, x);
+    r->sign = sgn;
+    return r;
+  }
+  Inst* iToF(Block* b, Inst* x, bool sgn = true, u8 ty = IT_F64) const {
+    Inst* r = f->emitEnd(b, Op::IToF, ty, IRFunc::zeroLoc, x);
+    r->sign = sgn;
+    return r;
+  }
+  Inst* un(Block* b, Op op, u8 ty, Inst* a) const { return f->emitEnd(b, op, ty, IRFunc::zeroLoc, a); }
+  Inst* bin(Block* b, Op op, u8 ty, Inst* a, Inst* y) const { return f->emitEnd(b, op, ty, IRFunc::zeroLoc, a, y); }
+  Inst* cmp(Block* b, Op op, Inst* a, Inst* y) const { return f->emitEnd(b, op, IT_W, IRFunc::zeroLoc, a, y); }
+  Inst* sel(Block* b, Inst* c, Inst* t, Inst* e, u8 ty = IT_W) const {
+    return f->emitEnd(b, Op::Select, ty, IRFunc::zeroLoc, c, t, e);
+  }
+  Inst* call(Block* b, u32 idx, u8 retTy, std::initializer_list<Inst*> args) const {
+    Inst* c = f->emitEnd(b, Op::Call, retTy);
+    c->imm = idx;
+    for (Inst* a : args)
+      addArg(c, a);
+    return c;
+  }
+  Inst* br(Block* from, Block* to) const { return irEmitBr(f, from, to, IRFunc::zeroLoc); }
+  Inst* condBr(Block* from, Inst* c, Block* t, Block* e, u32 prob = 0) const {
+    return vmEmitCondBrProb(f, from, c, t, e, prob);
+  }
+  Inst* ret(Block* b, Inst* v = nullptr) const {
+    return v ? f->emitEnd(b, Op::Ret, IT_VOID, IRFunc::zeroLoc, v) : f->emitEnd(b, Op::Ret, IT_VOID, IRFunc::zeroLoc);
+  }
+};
+
+// Shared fixed-width IT_VF64 SIMD helpers
+alignas(64) inline constexpr double kVmVecRampF64[8] = {0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0};
+
+inline u32 vmSimdF64Lanes(const Target& T, u32 requiredCaps = 0) {
+  if (!(T.features & FT_VEC) || !T.vec.bytes || T.vec.words)
+    return 0;
+  u32 bytes = T.vec.width(IT_VF64);
+  if (bytes < 16 || (bytes & 7u) != 0 || bytes > sizeof(kVmVecRampF64))
+    return 0;
+  if ((T.vec.caps[IT_VF64 - IT_V8] & requiredCaps) != requiredCaps)
+    return 0;
+  return bytes / 8;
+}
+
+inline Inst* vmEmitVLoad(IRFunc* f, Block* b, Inst* addr, u32 lanes, u8 tc = TC_ANY, u8 elemSize = 8,
+                         u8 vecTy = IT_VF64) {
+  Inst* vl = f->emitEnd(b, Op::VLoad, vecTy, IRFunc::zeroLoc, addr, f->emitConstEnd(b, (i64)lanes, IT_W));
+  vl->size = elemSize;
+  vl->tc = tc;
+  return vl;
+}
+
+inline Inst* vmEmitVStore(IRFunc* f, Block* b, Inst* addr, Inst* val, u32 lanes, u8 tc = TC_ANY, u8 elemSize = 8) {
+  Inst* vs = f->emitEnd(b, Op::VStore, IT_VOID, IRFunc::zeroLoc, addr, val, f->emitConstEnd(b, (i64)lanes, IT_W));
+  vs->size = elemSize;
+  vs->tc = tc;
+  return vs;
+}
+
+inline Inst* vmEmitVSplatF64(IRFunc* f, Block* b, Inst* scalar) {
+  return f->emitEnd(b, Op::VSplat, IT_VF64, IRFunc::zeroLoc, scalar);
+}
+
+inline Inst* vmEmitVSplatF64(IRFunc* f, Block* b, double d) {
+  return vmEmitVSplatF64(f, b, f->emitConstEnd(b, (i64)vmF64Bits(d), IT_F64));
+}
+
+inline Inst* vmEmitVecRampF64(IRFunc* f, Block* b, u32 lanes, u8 tc = TC_RO) {
+  Inst* addr = f->emitConstEnd(b, (i64)(uintptr_t)kVmVecRampF64, IT_W);
+  return vmEmitVLoad(f, b, addr, lanes, tc, 8, IT_VF64);
+}
+
+inline Inst* vmEmitVRedFAdd(IRFunc* f, Block* b, const Target& T, Inst* vec, u32 lanes, u8 spillTc = TC_FLOAT + 3) {
+  if (T.vec.caps[IT_VF64 - IT_V8] & VC_RED) {
+    Inst* r = f->emitEnd(b, Op::VRed, IT_F64, IRFunc::zeroLoc, vec, f->emitConstEnd(b, (i64)lanes, IT_W));
+    r->imm = (i64)Op::FAdd;
+    return r;
+  }
+  u32 bytes = lanes * 8;
+  u32 sIdx = f->slots.n;
+  f->slots.push(Slot{bytes, bytes});
+  Inst* sp = f->emitEnd(b, Op::Slot, IT_W);
+  sp->imm = sIdx;
+  vmEmitVStore(f, b, sp, vec, lanes, spillTc, 8);
+  Inst* sum = nullptr;
+  for (u32 j = 0; j < lanes; j++) {
+    Inst* p = j ? f->emitEnd(b, Op::Add, IT_W, IRFunc::zeroLoc, sp, f->emitConstEnd(b, (i64)j * 8, IT_W)) : sp;
+    Inst* lv = f->emitEnd(b, Op::Load, IT_F64, IRFunc::zeroLoc, p);
+    lv->size = 8;
+    lv->tc = spillTc;
+    sum = sum ? f->emitEnd(b, Op::FAdd, IT_F64, IRFunc::zeroLoc, sum, lv) : lv;
+  }
+  return sum;
+}

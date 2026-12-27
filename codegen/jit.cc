@@ -94,24 +94,32 @@ void enableHostExts(Target& T, bool allowWide) {
   const bool hasSse42 = (ecx & (1u << 20)) != 0;
   const bool hasOsxsave = (ecx & (1u << 27)) != 0;
   const bool hasAvx = (ecx & (1u << 28)) != 0;
-  bool osAvx = false;
+  const uint32_t c1Avx512 = (1u << 1) | (1u << 20) | (1u << 27) | (1u << 28);
+  const bool hasC1Avx512 = (ecx & c1Avx512) == c1Avx512;
+  bool osAvx = false, osAvx512 = false;
   if (hasOsxsave && hasAvx) {
     uint32_t xlo = 0, xhi = 0;
     __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
     osAvx = (xlo & 6u) == 6u;
+    osAvx512 = (xlo & 0xe6u) == 0xe6u;
   }
-  bool hasAvx2 = false;
+  bool hasAvx2 = false, hasAvx512 = false;
   if (osAvx && allowWide) {
     uint32_t maxLeaf = 0;
     __asm__ volatile("cpuid" : "=a"(maxLeaf), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
     if (maxLeaf >= 7) {
       __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
       hasAvx2 = (ebx & (1u << 5)) != 0;
+      const uint32_t b7Avx512 =
+          (1u << 3) | (1u << 5) | (1u << 8) | (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
+      hasAvx512 = hasC1Avx512 && osAvx512 && (ebx & b7Avx512) == b7Avx512;
     }
   }
-  // Note: avoid enabling VEX (AVX/FMA) for in-process 128-bit JIT unless allowWide is set,
+  // Note: avoid enabling VEX/EVEX (AVX/FMA/AVX-512) for in-process 128-bit JIT unless allowWide is set,
   // because mixing legacy SSE host code with VEX without vzeroupper incurs SSE-AVX transition penalties.
-  if (hasAvx2)
+  if (hasAvx512)
+    T.enableExt({"avx512"});
+  else if (hasAvx2)
     T.enableExt({"avx2"});
   else if (hasSse42)
     T.enableExt({"sse4.2"});
