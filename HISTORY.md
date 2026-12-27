@@ -2235,8 +2235,17 @@ Working end to end on all targets:
     `ElemIC` specialization, lazy host declarations, `OP_FORLOOP`/`OP_JMP`
     OSR with TBAA, and polymorphic ICs). Passes 8 standard Lua benchmarks
     byte-for-byte against Lua 5.1.5, Lua 5.5.1, and LuaJIT 2.1 with
-    `--verify-ir` clean: **17.03x** Lua 5.1.5, **11.04x** Lua 5.5.1, and
-    **1.79x** LuaJIT 2.1 geomean (`16.3 ms` vs `29.2 ms`, `make bench-lua`).
+    `--verify-ir` clean (**16.95x** Lua 5.1.5, **11.01x** Lua 5.5.1, and
+    **1.81x** LuaJIT 2.1 geomean, `16.2 ms` vs `29.2 ms`, `make bench-lua`),
+    passes **510/515** tests in upstream `LuaJIT-test-cleanup/test/test.lua`
+    (100% of functional `lang/`, `lib/` incl. `ffi`/`bit`, `opt/`, `trace/`,
+    `bc/` tests with `--verify-ir`; only 5 strict Lua-5.1 `lib/contents.lua`
+    checks fail for Lua 5.4 additions, vs 505/508 on LuaJIT 2.1), and matches
+    MD5 byte-for-byte with `--verify-ir` on all **30/30** upstream
+    `LuaJIT-test-cleanup/bench/` benchmarks (**0.67x** geomean vs LuaJIT 2.1
+    across all 30, beating LuaJIT 2.1 on 12/30 including `spectral-norm`
+    5.73x, `nsieve` 4.98x, `scimark-lu` 2.77x, `binary-trees` 2.65x, `nbody`
+    1.81x, `scimark-sor` 1.60x, `recursive-ack` 1.45x).
   - `examples/vm/jsjit.cc` & `examples/vm/bench-js/`: ES6–ES2026 + Node/Web
     JavaScript VM (`??`, `&&=`/`||=`/`??=`, lazy `arguments`, `new.target`,
     `super.method`/`super[k]` in classes & object literals, computed/async/
