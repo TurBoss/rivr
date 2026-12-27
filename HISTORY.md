@@ -2252,18 +2252,22 @@ Working end to end on all targets:
     cache, slot-indexed TBAA, integer-domain `OP_MOD`/`OP_DIV`, inline bump
     `LuaTable` allocation, speculative side-exit deoptimization `hostDeopt`,
     monomorphic `ElemIC` specialization, lazy host declarations, `OP_FORLOOP`/
-    `OP_JMP` OSR with TBAA, and polymorphic ICs; `-131.5 KB` `.text` to
-    `3.45 MB`). Passes 8 standard Lua benchmarks byte-for-byte against Lua
-    5.1.5, Lua 5.5.1, and LuaJIT 2.1 with `--verify-ir` clean (**16.71x** Lua
-    5.1.5, **10.75x** Lua 5.5.1, **1.75x** LuaJIT 2.1 geomean, `16.6 ms` vs
-    `29.1 ms`, **8/8** faster than LuaJIT 2.1 incl. `richards` 1.03x,
-    `make bench-lua`), passes **510/515** tests in upstream
-    `LuaJIT-test-cleanup/test/test.lua` (100% of functional `lang/`, `lib/`
-    incl. `ffi`/`bit`, `opt/`, `trace/`, `bc/` tests with `--verify-ir`; only
-    5 strict Lua-5.1 `lib/contents.lua` checks fail for Lua 5.4 additions, vs
-    505/508 on LuaJIT 2.1), and matches MD5 byte-for-byte with `--verify-ir`
-    on all **30/30** upstream `LuaJIT-test-cleanup/bench/` benchmarks (with
-    `ray 9` 0.94x, `meteor` 0.94x, `md5` 0.92x–0.96x, `array3d` 0.65x).
+    `OP_JMP` OSR with TBAA, `liveMask` in `hostDeopt`, 1-level self-recursion
+    peeling `peelSelfCalls`, BFS-prefetch iterative `markTable`, clean-chunk
+    `tblPool` sweep, `KnownTbl::numSlotsMask` & power-of-2 constant div/mod
+    strength reduction, and polymorphic ICs; `-347` LOC and `-256.4 KB` `.text`
+    to `3.14 MB`). Passes 8 standard Lua benchmarks byte-for-byte against Lua
+    5.1.5, Lua 5.5.1, and LuaJIT 2.1 with `--verify-ir` clean (**17.16x** Lua
+    5.1.5, **10.98x** Lua 5.5.1, **1.81x** LuaJIT 2.1 geomean, `16.6 ms` vs
+    `30.0 ms`, **8/8** faster than LuaJIT 2.1 incl. `binarytrees` 3.58x at
+    `52.1 ms` and `richards` 1.10x at `23.8 ms`, `make bench-lua`), passes
+    **510/515** tests in upstream `LuaJIT-test-cleanup/test/test.lua` (100%
+    of functional `lang/`, `lib/` incl. `ffi`/`bit`, `opt/`, `trace/`, `bc/`
+    tests with `--verify-ir`; only 5 strict Lua-5.1 `lib/contents.lua` checks
+    fail for Lua 5.4 additions, vs 505/508 on LuaJIT 2.1), and matches MD5
+    byte-for-byte with `--verify-ir` on all **30/30** upstream
+    `LuaJIT-test-cleanup/bench/` benchmarks (with `k-nucleotide` 1.09x,
+    `meteor` 1.00x, `ray 9` 0.93x, `md5` 0.92x, `array3d` 0.68x).
   - `examples/vm/jsjit.cc` (+ `examples/vm/js_node_tier1.h`) &
     `examples/vm/bench-js/`: ES6–ES2026 + Node.js Tier 1 + Web JavaScript VM
     (direct & indirect `eval()` with enclosing `Upval` scope & strictness,
@@ -2317,16 +2321,19 @@ Working end to end on all targets:
     transitive `noShapeMut` entry-hoisted shape guards + zero-branch constant
     `===`, 1-level self-recursion peeling with numeric param unboxing & lazy
     `GcFrame`, `emitFmodF64` IEEE-754 range check, inline bump `JSObject`
-    allocation, 16 disjoint `JsTbaa` classes, 3-tier `-O2`/`-Os`/`-O1`
-    compaction, tiered OSR, and polymorphic ICs; `-1,517` LOC and `-204.9 KB`
-    `.text` to `4.28 MB`). Passes 9 standard JS benchmarks byte-for-byte
+    allocation, preheader pairwise distinctness in `tryEmitNestedObjArrayLoop`,
+    `VK_INT_UNDEF` integer Add/Sub fast path, `locElemHint` IC propagation,
+    delayed multi-loop setup OSR, cold `execColdOp` outlining, shared
+    `vm_url.h` & `VmIRBuilder`, 16 disjoint `JsTbaa` classes, 3-tier
+    `-O2`/`-Os`/`-O1` compaction, tiered OSR, and polymorphic ICs; `-231.5 KB`
+    `.text` to `4.05 MB`). Passes 9 standard JS benchmarks byte-for-byte
     against QuickJS and Node.js v26.8.1 (V8) with `--verify-ir` clean:
-    **25.72x** QuickJS and **2.80x** Node v26 geomean (`13.1 ms` vs `36.6 ms`,
-    `spectralnorm` 6.23x, `mandelbrot` 6.03x, `json_map` `6.4 ms` = 4.27x
-    Node / 2.01x QuickJS, `nsieve` 3.28x, `scimark` `22.8 ms` = 2.29x,
-    `fannkuchredux` 1.90x, `nbody` 1.88x, `binarytrees` `23.8 ms` = 1.85x,
-    `richards` `19.8 ms` = 1.31x, 9/9 sweep, `make bench-js`), plus 100%
-    Node.js v26.8.1 parity across all 10 Tier 1 categories.
+    **26.42x** QuickJS and **2.89x** Node v26 geomean (`13.0 ms` vs `37.7 ms`,
+    `spectralnorm` 6.63x, `mandelbrot` 6.11x, `json_map` `6.5 ms` = 3.73x
+    Node / 2.02x QuickJS, `nsieve` 3.33x, `scimark` `21.6 ms` = 2.45x,
+    `fannkuchredux` `14.6 ms` = 2.19x, `nbody` 2.03x, `binarytrees` `23.3 ms`
+    = 1.81x, `richards` `20.2 ms` = 1.41x, 9/9 sweep, `make bench-js`), plus
+    100% Node.js v26.8.1 parity across all 10 Tier 1 categories.
   - `examples/vm/jvm.cc` (+ `examples/vm/jvm_tests.h`) & `examples/vm/bench-jvm/`:
     multi-class Java 8–21 JVM (`-cp` + ZIP/DEFLATE `.jar` loader & `-jar`
     `MANIFEST.MF`, `0xCAFEBABE`, thread-safe `<clinit>` once-init, lazy
@@ -2380,18 +2387,23 @@ Working end to end on all targets:
     interface/lambda calls, 4-byte LE/BE `byte[]` assembly fusion, inline
     unaligned `ByteBuffer` 32/64-bit load/store + `Op::Bswap`, 8-wide AVX-512
     SPMD lockstep SIMD `IT_VF64`, `VM_PROB_LOOP` loop header probabilities,
-    BCE index `noSextPc`, inline `String.substring`/`String.equals`/
-    `HashMap<String|Integer, V>` probe-0 + `BlkHmProbe`, subclass-tree CHA +
-    lambda devirtualization/inlining + 4-way PIC, JIT `try`/`catch` &
-    `ACC_SYNCHRONIZED`; `-1,875` LOC and `-305.3 KB` `.text` to `3.92 MB`).
-    Passes 9 `javac 26`-compiled Java benchmarks byte-for-byte against
-    OpenJDK 26 HotSpot with `--verify-ir` clean: **4.16x** OpenJDK 26 geomean
-    (`10.2 ms` vs `42.6 ms`, `SpectralNorm` 8.32x at `4.7 ms`, `Mandelbrot`
-    6.80x, `CollectionsBench` 6.05x at `8.0 ms`, `NSieve` 5.82x,
-    `FannkuchRedux` 3.23x, `SciMark` 3.13x at `16.2 ms`, `Richards` 3.01x,
-    `BinaryTrees` 2.59x at `19.3 ms`, `NBody` 2.38x, 9/9 sweep,
-    `make bench-jvm`).
-  - Shared VM headers (`examples/vm/vm_{jit,slab,bigint,hash,crypto,zlib}.h`)
+    BCE index `noSextPc`, inner-loop invariant-object `FieldPromo` + 2-lane
+    `IT_VF64` `emitPromoVec2Loop` with alias bailout, dual-stream 16-wide
+    outer-loop SIMD + `sqPhi` square reuse + multi-step early-exit unrolling
+    (`Mandelbrot` -33.1% cycles), 2-level self-peel (`BinaryTrees` -11.1%
+    cycles), `hasDeepFpLoop` `-O2` (`SciMark`), inline `String.substring`/
+    `String.equals`/`HashMap<String|Integer, V>` probe-0 + `BlkHmProbe`,
+    subclass-tree CHA + lambda devirtualization/inlining + 4-way PIC, shared
+    `vm_url.h` & `VmIRBuilder`, `ClassWriter` `string_view` refactoring, JIT
+    `try`/`catch` & `ACC_SYNCHRONIZED`; `-438` LOC and `-454.0 KB` `.text` to
+    `3.47 MB`). Passes 9 `javac 26`-compiled Java benchmarks byte-for-byte
+    against OpenJDK 26 HotSpot with `--verify-ir` clean: **4.43x** OpenJDK 26
+    geomean (`9.6 ms` vs `42.3 ms`, `Mandelbrot` 9.35x at `6.7 ms`,
+    `SpectralNorm` 8.61x at `4.6 ms`, `CollectionsBench` 6.16x at `7.3 ms`,
+    `NSieve` 5.96x at `5.7 ms`, `SciMark` 3.43x at `14.0 ms`, `FannkuchRedux`
+    3.40x at `11.2 ms`, `Richards` 2.95x at `8.0 ms`, `BinaryTrees` 2.65x at
+    `19.1 ms`, `NBody` 2.45x at `21.2 ms`, 9/9 sweep, `make bench-jvm`).
+  - Shared VM headers (`examples/vm/vm_{jit,slab,bigint,hash,crypto,zlib,url}.h`)
     and `Makefile` (`librivr-host`, `examples-vm`, `test-vm`, `bench-lua`,
     `bench-js`, `bench-jvm`).
 - Performance, missed optimizations, and deduplication pass (2026-12-26):
