@@ -315,7 +315,7 @@ static JSVal makeCallSiteObj(JSRuntime* rt, const JSProto* p) {
   return ov;
 }
 
-static void captureErrorStackTier1(JSRuntime* rt, JSObject* target, JSVal ctorOpt) {
+[[gnu::noinline, gnu::cold]] static void captureErrorStackTier1(JSRuntime* rt, JSObject* target, JSVal ctorOpt) {
   if (!target)
     return;
   const JSProto* skipProto = nullptr;
@@ -360,18 +360,21 @@ static void captureErrorStackTier1(JSRuntime* rt, JSObject* target, JSVal ctorOp
   }
   JSVal nv = rt->getObjProp(target, rt->propName);
   JSVal mv = rt->getObjProp(target, rt->propMessage);
-  std::string name = nv == JS_UNDEF ? "Error" : rt->toString(nv);
+  std::string st = nv == JS_UNDEF ? "Error" : rt->toString(nv);
   std::string msg = mv == JS_UNDEF ? "" : rt->toString(mv);
-  std::string st = msg.empty() ? name : (name + ": " + msg);
+  if (!msg.empty()) {
+    st += ": ";
+    st += msg;
+  }
+  char numBuf[32];
   for (const JSProto* p : frames) {
     st += "\n    at ";
-    std::string fn = (p && !p->name.empty()) ? p->name : "<anonymous>";
-    if (p && !p->fileName.empty()) {
-      st += fn + " (" + p->fileName + ":" + std::to_string(p->startLine) + ":" + std::to_string(p->startCol) + ")";
-    } else {
-      st += fn;
-      if (p && p->startLine > 0)
-        st += " (<anonymous>:" + std::to_string(p->startLine) + ":" + std::to_string(p->startCol) + ")";
+    st += (p && !p->name.empty()) ? p->name.c_str() : "<anonymous>";
+    if (p && (!p->fileName.empty() || p->startLine > 0)) {
+      st += " (";
+      st += !p->fileName.empty() ? p->fileName.c_str() : "<anonymous>";
+      snprintf(numBuf, sizeof numBuf, ":%u:%u)", p->startLine, p->startCol);
+      st += numBuf;
     }
   }
   if (frames.empty())
@@ -2845,71 +2848,78 @@ static JSVal makeImportMetaObj(JSRuntime* rt, const std::string& absPath, const 
   return ov;
 }
 
-std::string JSRuntime::resolveModulePathTier1(std::string_view reqPath, const std::string& fromDir, bool isImport) {
+[[gnu::noinline, gnu::cold]] static std::string tryResolveFileTier1(const std::filesystem::path& base) {
   namespace fs = std::filesystem;
   std::error_code ec;
-  auto tryFile = [&](const fs::path& base) -> std::string {
-    if (fs::is_regular_file(base, ec))
-      return base.string();
-    static const char* kExts[] = {".js", ".mjs", ".cjs", ".json"};
-    for (const char* ext : kExts) {
-      fs::path cand = base;
-      cand += ext;
-      if (fs::is_regular_file(cand, ec))
-        return cand.string();
-    }
+  if (fs::is_regular_file(base, ec))
+    return base.string();
+  static const char* const kExts[] = {".js", ".mjs", ".cjs", ".json"};
+  for (const char* ext : kExts) {
+    fs::path cand = base;
+    cand += ext;
+    if (fs::is_regular_file(cand, ec))
+      return cand.string();
+  }
+  return "";
+}
+
+[[gnu::noinline, gnu::cold]] static std::string tryResolvePkgDirTier1(JSRuntime* rt, const std::filesystem::path& dir,
+                                                                      std::string_view subKey, bool isImport) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec))
     return "";
-  };
-  auto tryPkgDir = [&](const fs::path& dir, std::string_view subKey) -> std::string {
-    if (!fs::is_directory(dir, ec))
-      return "";
-    JSVal pkg = parsePkgJsonFile(this, dir / "package.json");
-    if (isTag(pkg, TAG_OBJ)) {
-      GcFrame gf{gcTop, &pkg, 1};
-      gcTop = &gf;
-      JSObject* po = asPtr<JSObject>(pkg);
-      JSVal exps = getObjProp(po, internProp("exports"));
-      std::string entry;
-      if (isTag(exps, TAG_STR) && subKey == ".") {
-        entry = std::string(strView(asPtr<JSString>(exps)));
-      } else if (isTag(exps, TAG_OBJ)) {
-        entry = matchPatternMap(this, asPtr<JSObject>(exps), subKey, isImport);
-        if (entry.empty() && subKey == ".")
-          entry = resolveConditionalTarget(this, exps, isImport);
-      }
-      if (entry.empty() && subKey == ".") {
-        JSVal mv = isImport ? getObjProp(po, internProp("module")) : JS_UNDEF;
-        if (!isTag(mv, TAG_STR))
-          mv = getObjProp(po, internProp("main"));
-        if (!isTag(mv, TAG_STR))
-          mv = getObjProp(po, internProp("module"));
-        if (isTag(mv, TAG_STR))
-          entry = std::string(strView(asPtr<JSString>(mv)));
-      }
-      gcTop = gf.prev;
-      if (!entry.empty()) {
-        fs::path target = dir / entry;
-        std::string r = tryFile(target);
+  JSVal pkg = parsePkgJsonFile(rt, dir / "package.json");
+  if (isTag(pkg, TAG_OBJ)) {
+    GcFrame gf{rt->gcTop, &pkg, 1};
+    rt->gcTop = &gf;
+    JSObject* po = asPtr<JSObject>(pkg);
+    JSVal exps = rt->getObjProp(po, rt->internProp("exports"));
+    std::string entry;
+    if (isTag(exps, TAG_STR) && subKey == ".") {
+      entry = std::string(strView(asPtr<JSString>(exps)));
+    } else if (isTag(exps, TAG_OBJ)) {
+      entry = matchPatternMap(rt, asPtr<JSObject>(exps), subKey, isImport);
+      if (entry.empty() && subKey == ".")
+        entry = resolveConditionalTarget(rt, exps, isImport);
+    }
+    if (entry.empty() && subKey == ".") {
+      JSVal mv = isImport ? rt->getObjProp(po, rt->internProp("module")) : JS_UNDEF;
+      if (!isTag(mv, TAG_STR))
+        mv = rt->getObjProp(po, rt->internProp("main"));
+      if (!isTag(mv, TAG_STR))
+        mv = rt->getObjProp(po, rt->internProp("module"));
+      if (isTag(mv, TAG_STR))
+        entry = std::string(strView(asPtr<JSString>(mv)));
+    }
+    rt->gcTop = gf.prev;
+    if (!entry.empty()) {
+      fs::path target = dir / entry;
+      std::string r = tryResolveFileTier1(target);
+      if (!r.empty())
+        return r;
+      if (fs::is_directory(target, ec)) {
+        r = tryResolveFileTier1(target / "index");
         if (!r.empty())
           return r;
-        if (fs::is_directory(target, ec)) {
-          r = tryFile(target / "index");
-          if (!r.empty())
-            return r;
-        }
       }
     }
-    if (subKey == ".")
-      return tryFile(dir / "index");
-    return "";
+  }
+  return subKey == "." ? tryResolveFileTier1(dir / "index") : "";
+}
+
+[[gnu::noinline, gnu::cold]] std::string JSRuntime::resolveModulePathTier1(std::string_view reqPath,
+                                                                           const std::string& fromDir, bool isImport) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  auto canonicalDir = [&]() {
+    fs::path cur = fs::weakly_canonical(fs::path(fromDir), ec);
+    return (ec || cur.empty()) ? fs::current_path(ec) : cur;
   };
 
   // Package "#imports" resolution
   if (!reqPath.empty() && reqPath[0] == '#') {
-    fs::path cur = fs::weakly_canonical(fs::path(fromDir), ec);
-    if (ec || cur.empty())
-      cur = fs::current_path(ec);
-    for (;;) {
+    for (fs::path cur = canonicalDir();;) {
       JSVal pkg = parsePkgJsonFile(this, cur / "package.json");
       if (isTag(pkg, TAG_OBJ)) {
         GcFrame gf{gcTop, &pkg, 1};
@@ -2925,17 +2935,17 @@ std::string JSRuntime::resolveModulePathTier1(std::string_view reqPath, const st
       fs::path parent = cur.parent_path();
       if (parent == cur || parent.empty())
         break;
-      cur = parent;
+      cur = std::move(parent);
     }
     return "";
   }
 
   // Handle file:// URLs in specifiers
   if (reqPath.size() > 7 && reqPath.compare(0, 7, "file://") == 0) {
-    std::string p(reqPath.substr(7));
+    std::string_view p = reqPath.substr(7);
     if (p.compare(0, 9, "localhost") == 0)
-      p = p.substr(9);
-    return tryFile(fs::path(p));
+      p.remove_prefix(9);
+    return tryResolveFileTier1(fs::path(p));
   }
 
   bool isRelOrAbs = (!reqPath.empty() && reqPath[0] == '/') ||
@@ -2945,58 +2955,48 @@ std::string JSRuntime::resolveModulePathTier1(std::string_view reqPath, const st
     fs::path p(reqPath);
     if (p.is_relative())
       p = fs::path(fromDir) / p;
-    std::string r = tryFile(p);
-    if (!r.empty())
-      return r;
-    return tryPkgDir(p, ".");
+    std::string r = tryResolveFileTier1(p);
+    return !r.empty() ? r : tryResolvePkgDirTier1(this, p, ".", isImport);
   }
 
   // Bare specifier: walk parent directories for node_modules/<pkg>
-  std::string pkgName, subPath;
+  std::string_view pkgName = reqPath, subPath;
   size_t slash = reqPath.find('/');
   if (!reqPath.empty() && reqPath[0] == '@' && slash != std::string_view::npos) {
     size_t slash2 = reqPath.find('/', slash + 1);
     if (slash2 != std::string_view::npos) {
-      pkgName = std::string(reqPath.substr(0, slash2));
-      subPath = std::string(reqPath.substr(slash2 + 1));
-    } else
-      pkgName = std::string(reqPath);
+      pkgName = reqPath.substr(0, slash2);
+      subPath = reqPath.substr(slash2 + 1);
+    }
   } else if (slash != std::string_view::npos) {
-    pkgName = std::string(reqPath.substr(0, slash));
-    subPath = std::string(reqPath.substr(slash + 1));
-  } else {
-    pkgName = std::string(reqPath);
+    pkgName = reqPath.substr(0, slash);
+    subPath = reqPath.substr(slash + 1);
   }
 
-  fs::path cur = fs::weakly_canonical(fs::path(fromDir), ec);
-  if (ec || cur.empty())
-    cur = fs::current_path(ec);
-  for (;;) {
+  for (fs::path cur = canonicalDir();;) {
     fs::path pkgDir = cur / "node_modules" / pkgName;
     if (fs::exists(pkgDir, ec)) {
+      std::string r;
       if (subPath.empty()) {
-        std::string r = tryFile(pkgDir);
-        if (!r.empty())
+        if (!(r = tryResolveFileTier1(pkgDir)).empty())
           return r;
-        r = tryPkgDir(pkgDir, ".");
-        if (!r.empty())
+        if (!(r = tryResolvePkgDirTier1(this, pkgDir, ".", isImport)).empty())
           return r;
       } else {
-        std::string r = tryPkgDir(pkgDir, "./" + subPath);
-        if (!r.empty())
+        std::string subKey = "./";
+        subKey.append(subPath);
+        if (!(r = tryResolvePkgDirTier1(this, pkgDir, subKey, isImport)).empty())
           return r;
-        r = tryFile(pkgDir / subPath);
-        if (!r.empty())
+        if (!(r = tryResolveFileTier1(pkgDir / subPath)).empty())
           return r;
-        r = tryPkgDir(pkgDir / subPath, ".");
-        if (!r.empty())
+        if (!(r = tryResolvePkgDirTier1(this, pkgDir / subPath, ".", isImport)).empty())
           return r;
       }
     }
     fs::path parent = cur.parent_path();
     if (parent == cur || parent.empty())
       break;
-    cur = parent;
+    cur = std::move(parent);
   }
   return "";
 }
@@ -5429,14 +5429,11 @@ void JSRuntime::initTier1Builtins() {
   gcEnabled = prevGc;
 }
 
-JSVal JSRuntime::getTier1BuiltinModule(std::string_view mod) {
-  if (mod == "tls") {
+[[gnu::noinline, gnu::cold]] JSVal JSRuntime::getTier1BuiltinModule(std::string_view mod) {
+  if (mod == "tls" || mod == "https") {
     ensureWebFetchTier1();
-    return getTier1(this).tlsModVal;
-  }
-  if (mod == "https") {
-    ensureWebFetchTier1();
-    return getTier1(this).httpsModVal;
+    Tier1State& t = getTier1(this);
+    return mod == "tls" ? t.tlsModVal : t.httpsModVal;
   }
   if (mod == "crypto") {
     attachCryptoTier1Exts(this);
@@ -5444,7 +5441,7 @@ JSVal JSRuntime::getTier1BuiltinModule(std::string_view mod) {
   }
   if (mod == "fs" || mod == "fs/promises") {
     attachFsTier1Exts(this);
-    return (mod == "fs") ? fsModVal : fsPromisesModVal;
+    return mod == "fs" ? fsModVal : fsPromisesModVal;
   }
   if (mod == "zlib") {
     attachZlibTier1Exts(this);
@@ -5468,44 +5465,34 @@ JSVal JSRuntime::getTier1BuiltinModule(std::string_view mod) {
     }
     return t.moduleModVal;
   }
-  if (mod == "util" || mod == "url" || mod == "assert" || mod == "assert/strict" || mod == "test" ||
-      mod == "querystring" || mod == "string_decoder" || mod == "tty" || mod == "readline" ||
-      mod == "readline/promises" || mod == "perf_hooks" || mod == "async_hooks" || mod == "timers" ||
-      mod == "timers/promises" || mod == "dns" || mod == "dns/promises") {
+  if (mod == "util" || mod == "url") {
     ensureTier1CoreBundle(this);
-    Tier1State& t = getTier1(this);
-    if (mod == "util")
-      return utilModVal;
-    if (mod == "url")
-      return urlModVal;
-    if (mod == "assert")
-      return t.assertModVal;
-    if (mod == "assert/strict")
-      return t.assertStrictModVal;
-    if (mod == "test")
-      return t.testModVal;
-    if (mod == "querystring")
-      return t.querystringModVal;
-    if (mod == "string_decoder")
-      return t.stringDecoderModVal;
-    if (mod == "tty")
-      return t.ttyModVal;
-    if (mod == "readline")
-      return t.readlineModVal;
-    if (mod == "readline/promises")
-      return t.readlinePromisesModVal;
-    if (mod == "perf_hooks")
-      return t.perfHooksModVal;
-    if (mod == "async_hooks")
-      return t.asyncHooksModVal;
-    if (mod == "timers")
-      return t.timersModVal;
-    if (mod == "timers/promises")
-      return t.timersPromisesModVal;
-    if (mod == "dns")
-      return t.dnsModVal;
-    if (mod == "dns/promises")
-      return t.dnsPromisesModVal;
+    return mod == "util" ? utilModVal : urlModVal;
+  }
+  static constexpr struct {
+    const char* name;
+    JSVal Tier1State::* slot;
+  } kCoreMods[] = {
+      {"assert", &Tier1State::assertModVal},
+      {"assert/strict", &Tier1State::assertStrictModVal},
+      {"test", &Tier1State::testModVal},
+      {"querystring", &Tier1State::querystringModVal},
+      {"string_decoder", &Tier1State::stringDecoderModVal},
+      {"tty", &Tier1State::ttyModVal},
+      {"readline", &Tier1State::readlineModVal},
+      {"readline/promises", &Tier1State::readlinePromisesModVal},
+      {"perf_hooks", &Tier1State::perfHooksModVal},
+      {"async_hooks", &Tier1State::asyncHooksModVal},
+      {"timers", &Tier1State::timersModVal},
+      {"timers/promises", &Tier1State::timersPromisesModVal},
+      {"dns", &Tier1State::dnsModVal},
+      {"dns/promises", &Tier1State::dnsPromisesModVal},
+  };
+  for (const auto& m : kCoreMods) {
+    if (mod == m.name) {
+      ensureTier1CoreBundle(this);
+      return getTier1(this).*m.slot;
+    }
   }
   return JS_UNDEF;
 }
@@ -5875,7 +5862,14 @@ async function run_tier1_async(tmpDir) {
 }
 )JS";
 
-static int runTier1SelfTests(bool dumpIr, bool verifyIr) {
+[[gnu::noinline, gnu::cold]] static void writeTestFileTier1(const std::filesystem::path& p, const char* body) {
+  if (FILE* f = std::fopen(p.c_str(), "wb")) {
+    std::fputs(body, f);
+    std::fclose(f);
+  }
+}
+
+[[gnu::noinline, gnu::cold]] static int runTier1SelfTests(bool dumpIr, bool verifyIr) {
   namespace fs = std::filesystem;
   fs::path tmpDir = fs::path("tmp") / ("jsjit_tier1_" + std::to_string((uint64_t)vmNowMs()));
   std::error_code ec;
@@ -5941,32 +5935,26 @@ static int runTier1SelfTests(bool dumpIr, bool verifyIr) {
     fs::path mdir = tmpDir / "modtest";
     fs::create_directories(mdir / "src" / "feat", ec);
     fs::create_directories(mdir / "node_modules" / "dual-pkg" / "dist", ec);
-    auto wt = [&](const fs::path& p, const char* body) {
-      if (FILE* f = std::fopen(p.c_str(), "wb")) {
-        std::fputs(body, f);
-        std::fclose(f);
-      }
-    };
-    wt(mdir / "package.json",
-       "{\"name\":\"app\",\"type\":\"module\",\"imports\":{\"#internal/*\":\"./src/*.js\"}}\n");
-    wt(mdir / "src" / "helper.js",
-       "export const tag = 'HASH_OK';\n"
-       "export const metaInfo = [import.meta.url.startsWith('file://'), import.meta.filename.endsWith('helper.js'), import.meta.dirname.endsWith('src'), import.meta.resolve('./feat/x.js').endsWith('/feat/x.js')].join(',');\n");
-    wt(mdir / "src" / "feat" / "x.js", "export const x = 99;\n");
-    wt(mdir / "node_modules" / "dual-pkg" / "package.json",
-       "{\"name\":\"dual-pkg\",\"exports\":{\".\":{\"import\":\"./dist/esm.mjs\",\"require\":\"./dist/cjs.cjs\"},\"./sub/*\":\"./dist/*.js\"}}\n");
-    wt(mdir / "node_modules" / "dual-pkg" / "dist" / "esm.mjs", "export const mode = 'ESM';\n");
-    wt(mdir / "node_modules" / "dual-pkg" / "dist" / "cjs.cjs", "module.exports = { mode: 'CJS', fn: __filename.endsWith('cjs.cjs'), dn: __dirname.endsWith('dist') };\n");
-    wt(mdir / "node_modules" / "dual-pkg" / "dist" / "wild.js", "exports.w = 'WILD';\n");
+    writeTestFileTier1(mdir / "package.json",
+                       "{\"name\":\"app\",\"type\":\"module\",\"imports\":{\"#internal/*\":\"./src/*.js\"}}\n");
+    writeTestFileTier1(mdir / "src" / "helper.js",
+                       "export const tag = 'HASH_OK';\n"
+                       "export const metaInfo = [import.meta.url.startsWith('file://'), import.meta.filename.endsWith('helper.js'), import.meta.dirname.endsWith('src'), import.meta.resolve('./feat/x.js').endsWith('/feat/x.js')].join(',');\n");
+    writeTestFileTier1(mdir / "src" / "feat" / "x.js", "export const x = 99;\n");
+    writeTestFileTier1(mdir / "node_modules" / "dual-pkg" / "package.json",
+                       "{\"name\":\"dual-pkg\",\"exports\":{\".\":{\"import\":\"./dist/esm.mjs\",\"require\":\"./dist/cjs.cjs\"},\"./sub/*\":\"./dist/*.js\"}}\n");
+    writeTestFileTier1(mdir / "node_modules" / "dual-pkg" / "dist" / "esm.mjs", "export const mode = 'ESM';\n");
+    writeTestFileTier1(mdir / "node_modules" / "dual-pkg" / "dist" / "cjs.cjs", "module.exports = { mode: 'CJS', fn: __filename.endsWith('cjs.cjs'), dn: __dirname.endsWith('dist') };\n");
+    writeTestFileTier1(mdir / "node_modules" / "dual-pkg" / "dist" / "wild.js", "exports.w = 'WILD';\n");
     // Circular live ESM bindings!
-    wt(mdir / "live_a.mjs",
-       "import { getA } from './live_b.mjs';\n"
-       "export let counter = 1;\n"
-       "export function bump() { counter += 5; }\n"
-       "export function readViaB() { return getA(); }\n");
-    wt(mdir / "live_b.mjs",
-       "import { counter } from './live_a.mjs';\n"
-       "export function getA() { return counter; }\n");
+    writeTestFileTier1(mdir / "live_a.mjs",
+                       "import { getA } from './live_b.mjs';\n"
+                       "export let counter = 1;\n"
+                       "export function bump() { counter += 5; }\n"
+                       "export function readViaB() { return getA(); }\n");
+    writeTestFileTier1(mdir / "live_b.mjs",
+                       "import { counter } from './live_a.mjs';\n"
+                       "export function getA() { return counter; }\n");
 
     rt.currentDir = mdir.string();
     rt.evalSource(

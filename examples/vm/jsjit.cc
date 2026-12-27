@@ -9,6 +9,7 @@
 #include "examples/vm/vm_hash.h"
 #include "examples/vm/vm_jit.h"
 #include "examples/vm/vm_slab.h"
+#include "examples/vm/vm_url.h"
 #include "examples/vm/vm_zlib.h"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -1657,12 +1658,14 @@ struct JSRuntime {
   ~JSRuntime() {
     cleanupTier1();
     objPool.forEachChunk([](JSObject* c, size_t n) {
+      constexpr u32 kNeedFin = OBJ_NATIVE | OBJ_DICT | OBJ_EXT_SLOTS;
       for (size_t i = 0; i < n; i++) {
-        if (!(c[i].flags & GC_LIVE))
+        u32 fl = c[i].flags;
+        if (!(fl & GC_LIVE) || !(fl & kNeedFin))
           continue;
-        if (c[i].flags & OBJ_NATIVE)
+        if (fl & OBJ_NATIVE)
           destroyNativeObj(c[i]);
-        if (c[i].flags & OBJ_DICT)
+        if (fl & OBJ_DICT)
           delete reinterpret_cast<JSDict*>(c[i].slots);
         else if (c[i].slots && c[i].slots != c[i].inlineSlots)
           delete[] c[i].slots;
@@ -1861,15 +1864,17 @@ struct JSRuntime {
       return;
     const u32* nsArr = shapeNslots.data();
     size_t base = gcMarkStack.size();
+    o->flags |= GC_MARK;
     for (;;) {
-      o->flags |= GC_MARK;
-      if (o->proto && !(o->proto->flags & (GC_MARK | GC_PIN))) {
-        o->proto->flags |= GC_MARK;
-        gcMarkStack.push_back(o->proto);
+      u32 fl = o->flags;
+      JSObject* pr = o->proto;
+      if (pr && !(pr->flags & (GC_MARK | GC_PIN))) {
+        pr->flags |= GC_MARK;
+        gcMarkStack.push_back(pr);
       }
       JSObject* next = nullptr;
-      if (o->flags & OBJ_HAS_HEAP) {
-        if (!(o->flags & OBJ_DICT)) {
+      if (fl & OBJ_HAS_HEAP) {
+        if (!(fl & OBJ_DICT)) {
           u32 n = nsArr[o->shapeId];
           JSVal* sl = o->slots;
           for (u32 i = 0; i < n; i++) {
@@ -1894,7 +1899,7 @@ struct JSRuntime {
           markObjDict(o);
         }
       }
-      if (o->flags & (OBJ_HAS_ACC | OBJ_NATIVE))
+      if (fl & (OBJ_HAS_ACC | OBJ_NATIVE))
         markObjExtra(o);
       if (next) {
         o = next;
@@ -2137,10 +2142,47 @@ struct JSRuntime {
     markedWeakRefs.clear();
     markedFinRegs.clear();
 
-    // Sweep pools (reclaim completely-dead object slabs directly for bump-pointer refill!)
+    // Sweep pools (reclaim empty slabs directly for bump-pointer refill; skip 2nd pass on 100%-live slabs!)
+    auto sweepPoolFast = [](auto& pool, auto&& fin) {
+      constexpr size_t CHUNK = std::decay_t<decltype(pool)>::chunkSize();
+      pool.freeList = nullptr;
+      size_t totalLive = 0;
+      for (size_t ci = 0; ci < pool.chunks.size(); ci++) {
+        if (pool.chunkEmpty[ci])
+          continue;
+        auto* c = pool.chunks[ci];
+        size_t chunkLive = 0;
+        for (size_t i = 0; i < CHUNK; i++) {
+          auto& o = c[i];
+          u32 fl = o.flags;
+          if (!(fl & GC_LIVE))
+            continue;
+          if (fl & (GC_MARK | GC_PIN)) {
+            o.flags = fl & ~GC_MARK;
+            chunkLive++;
+          } else {
+            fin(o, fl);
+            o.flags = 0;
+          }
+        }
+        totalLive += chunkLive;
+        if (chunkLive == 0) {
+          pool.chunkEmpty[ci] = 1;
+          pool.emptyChunks.push_back(ci);
+        } else if (chunkLive < CHUNK) {
+          for (size_t i = 0; i < CHUNK; i++) {
+            if (!(c[i].flags & GC_LIVE)) {
+              c[i].nextFree = pool.freeList;
+              pool.freeList = &c[i];
+            }
+          }
+        }
+      }
+      pool.live = totalLive;
+    };
     objBump = objEnd = nullptr;
-    objPool.sweepBumpable(GC_LIVE, GC_MARK | GC_PIN, GC_MARK, [&](JSObject& o) {
-      if (o.flags & (OBJ_HAS_ACC | OBJ_HAS_META | OBJ_NATIVE | OBJ_DICT | OBJ_EXT_SLOTS))
+    sweepPoolFast(objPool, [&](JSObject& o, u32 fl) {
+      if (__builtin_expect((fl & (OBJ_HAS_ACC | OBJ_HAS_META | OBJ_NATIVE | OBJ_DICT | OBJ_EXT_SLOTS)) != 0, 0))
         finalizeSlowObj(o);
     });
     // Prime objBump/objEnd immediately from reclaimed empty slabs so post-GC JIT alloc stays fast
@@ -2152,58 +2194,66 @@ struct JSRuntime {
       allocSinceGC += objPool.chunkSize();
     }
     arrBump = arrEnd = nullptr;
-    arrPool.sweepBumpable(GC_LIVE, GC_MARK | GC_PIN, GC_MARK, [&](JSArray& a) {
-      if (a.flags & ARR_HAS_PROPS)
-        arrProps.erase(&a);
-      if (a.data && a.data != a.inlineData)
-        std::free(a.data);
-      a.data = nullptr;
-      a.len = a.cap = 0;
-    });
-    if (!arrPool.emptyChunks.empty()) {
-      JSArray* mem = arrPool.allocChunk();
-      arrBump = mem;
-      arrEnd = mem + arrPool.chunkSize();
-      allocSinceGC += arrPool.chunkSize();
+    if (!arrPool.chunks.empty()) {
+      sweepPoolFast(arrPool, [&](JSArray& a, u32 fl) {
+        if (fl & ARR_HAS_PROPS)
+          arrProps.erase(&a);
+        if (a.data && a.data != a.inlineData)
+          std::free(a.data);
+        a.data = nullptr;
+        a.len = a.cap = 0;
+      });
+      if (!arrPool.emptyChunks.empty()) {
+        JSArray* mem = arrPool.allocChunk();
+        arrBump = mem;
+        arrEnd = mem + arrPool.chunkSize();
+        allocSinceGC += arrPool.chunkSize();
+      }
     }
-    taPool.sweep(GC_LIVE, GC_MARK | GC_PIN, GC_MARK, [](JSTypedArray& t) {
-      if (t.data && !t.backing && !t.bufferObj)
-        std::free(t.data);
-      t.data = nullptr;
-      t.backing = nullptr;
-      t.bufferObj = nullptr;
-      t.len = 0;
-      t.byteOffset = 0;
-    });
+    if (taPool.live)
+      taPool.sweep(GC_LIVE, GC_MARK | GC_PIN, GC_MARK, [](JSTypedArray& t) {
+        if (t.data && !t.backing && !t.bufferObj)
+          std::free(t.data);
+        t.data = nullptr;
+        t.backing = nullptr;
+        t.bufferObj = nullptr;
+        t.len = 0;
+        t.byteOffset = 0;
+      });
     strBump = strEnd = nullptr;
-    strPool.sweepBumpable(GC_LIVE, GC_MARK | GC_PIN, GC_MARK, [](JSString& s) {
-      if (s.data && s.data != s.inlineBuf)
-        std::free(s.data);
-      s.data = nullptr;
-      s.len = 0;
-    });
+    if (!strPool.chunks.empty()) {
+      sweepPoolFast(strPool, [](JSString& s, u32) {
+        if (s.data && s.data != s.inlineBuf)
+          std::free(s.data);
+        s.data = nullptr;
+        s.len = 0;
+      });
+      if (!strPool.emptyChunks.empty()) {
+        JSString* mem = strPool.allocChunk();
+        strBump = mem;
+        strEnd = mem + strPool.chunkSize();
+        allocSinceGC += strPool.chunkSize();
+      }
+    }
     if (shortStrCache)
       shortStrCache->clear();
-    if (!strPool.emptyChunks.empty()) {
-      JSString* mem = strPool.allocChunk();
-      strBump = mem;
-      strEnd = mem + strPool.chunkSize();
-      allocSinceGC += strPool.chunkSize();
-    }
-    clPool.sweep(GC_LIVE, GC_MARK | GC_PIN, GC_MARK, [](JSClosure& cl) {
-      std::free(cl.upvals);
-      cl.upvals = nullptr;
-      cl.props = nullptr;
-      cl.superProto = nullptr;
-    });
-    uvPool.sweep(GC_LIVE, GC_MARK | GC_PIN, GC_MARK, [](Upval& u) {
-      u.val = JS_UNDEF;
-    });
-    biPool.sweep(GC_LIVE, GC_MARK | GC_PIN, GC_MARK, [](JSBigInt& b) {
-      std::free(b.limbs);
-      b.limbs = nullptr;
-      b.len = b.neg = 0;
-    });
+    if (clPool.live)
+      clPool.sweep(GC_LIVE, GC_MARK | GC_PIN, GC_MARK, [](JSClosure& cl) {
+        std::free(cl.upvals);
+        cl.upvals = nullptr;
+        cl.props = nullptr;
+        cl.superProto = nullptr;
+      });
+    if (uvPool.live)
+      uvPool.sweep(GC_LIVE, GC_MARK | GC_PIN, GC_MARK, [](Upval& u) {
+        u.val = JS_UNDEF;
+      });
+    if (biPool.live)
+      biPool.sweep(GC_LIVE, GC_MARK | GC_PIN, GC_MARK, [](JSBigInt& b) {
+        std::free(b.limbs);
+        b.limbs = nullptr;
+        b.len = b.neg = 0;
+      });
     size_t liveAll = objPool.live + arrPool.live + taPool.live + strPool.live + clPool.live + uvPool.live + biPool.live;
     gcThreshold = std::clamp<size_t>(liveAll * 3, 98304, 2097152);
   }
@@ -4127,6 +4177,10 @@ struct JSRuntime {
   template <bool IsGen>
   JSVal execBytecode(JSClosure* cl, JSVal thisVal, const JSVal* args, u32 argc, JSObject* genObj, JSGenObj* gp,
                      ErrFrame* genEf, size_t locBase, size_t stBase, size_t savedTop);
+  [[gnu::noinline]] bool tryOsrJump(JSProto* proto, JSClosure* cl, JSVal thisVal, size_t locBase, size_t savedTop,
+                                    u32 tgt, JSVal& out);
+  [[gnu::noinline, gnu::cold]] void execColdOp(bool isGen, JSGenObj* gp, size_t locBase, JSClosure* cl, JSVal thisVal,
+                                               const JSVal* args, u32 argc, BcInst in);
   bool jitCompileBatch(JSProto* root, u32 osrPc = UINT32_MAX);
 
   // Promises, Generators, Event Loop, Eval, Modules
@@ -7100,7 +7154,7 @@ static JSVal natDateToTimeString(JSRuntime* rt, JSVal th, const JSVal*, u32) {
 }
 
 // --- Core Intl Builtins (NumberFormat, DateTimeFormat, Collator, PluralRules) ---
-static std::string parseIntlLocale(JSRuntime* rt, JSVal locVal) {
+[[gnu::noinline, gnu::cold]] static std::string parseIntlLocale(JSRuntime* rt, JSVal locVal) {
   if (locVal == JS_UNDEF)
     return "en-US";
   if (isTag(locVal, TAG_ARR)) {
@@ -7113,7 +7167,7 @@ static std::string parseIntlLocale(JSRuntime* rt, JSVal locVal) {
   std::string s = rt->toString(locVal);
   return s.empty() ? "en-US" : s;
 }
-static std::string intlLangPrefix(std::string_view loc) {
+[[gnu::noinline, gnu::cold]] static std::string intlLangPrefix(std::string_view loc) {
   size_t sep = loc.find_first_of("-_");
   std::string out(sep == std::string_view::npos ? loc : loc.substr(0, sep));
   for (char& c : out)
@@ -7121,91 +7175,89 @@ static std::string intlLangPrefix(std::string_view loc) {
       c = (char)(c + 32);
   return out;
 }
-static std::string intlCurrencySymbol(std::string_view code, std::string_view disp) {
-  if (disp == "code")
-    return std::string(code) + " ";
-  if (disp == "name")
-    return std::string(code) + " ";
-  if (code == "USD")
-    return "$";
-  if (code == "EUR")
-    return "\xe2\x82\xac";
-  if (code == "GBP")
-    return "\xc2\xa3";
-  if (code == "JPY" || code == "CNY")
-    return "\xc2\xa5";
-  if (code == "INR")
-    return "\xe2\x82\xb9";
-  if (code == "KRW")
-    return "\xe2\x82\xa9";
-  if (code == "CAD")
-    return "CA$";
-  if (code == "AUD")
-    return "A$";
-  if (code == "BRL")
-    return "R$";
-  return std::string(code) + " ";
+[[gnu::noinline, gnu::cold]] static bool intlInList(std::string_view s, const char* list) {
+  for (const char* p = list; *p;) {
+    const char* e = std::strchr(p, '|');
+    size_t len = e ? (size_t)(e - p) : std::strlen(p);
+    if (s.size() == len && std::memcmp(s.data(), p, len) == 0)
+      return true;
+    p = e ? e + 1 : p + len;
+  }
+  return false;
 }
-static std::string intlFormatNumber(const JSIntlNumFmt& nf, double val) {
+[[gnu::noinline, gnu::cold]] static bool intlReadOptStr(JSRuntime* rt, JSVal opt, const char* k, std::string& dst) {
+  JSVal v = rt->getProp(opt, rt->internProp(k));
+  if (v == JS_UNDEF)
+    return false;
+  dst = rt->toString(v);
+  return true;
+}
+[[gnu::noinline, gnu::cold]] static std::string intlCurrencySymbol(std::string_view code, std::string_view disp) {
+  if (disp != "code" && disp != "name") {
+    static constexpr struct {
+      const char* code;
+      const char* sym;
+    } kCur[] = {{"USD", "$"}, {"EUR", "\xe2\x82\xac"}, {"GBP", "\xc2\xa3"}, {"JPY", "\xc2\xa5"}, {"CNY", "\xc2\xa5"}, {"INR", "\xe2\x82\xb9"}, {"KRW", "\xe2\x82\xa9"}, {"CAD", "CA$"}, {"AUD", "A$"}, {"BRL", "R$"}};
+    for (const auto& c : kCur)
+      if (code == c.code)
+        return c.sym;
+  }
+  std::string out(code);
+  out.push_back(' ');
+  return out;
+}
+[[gnu::noinline, gnu::cold]] static std::string intlFormatNumber(const JSIntlNumFmt& nf, double val) {
   if (std::isnan(val))
     return "NaN";
   bool neg = std::signbit(val);
   double av = std::fabs(val);
   if (av == 0.0 && neg && nf.signDisplay != "auto")
     neg = false;
-  std::string signStr;
-  if (nf.signDisplay == "never")
-    signStr = "";
-  else if (neg)
-    signStr = "-";
-  else if (nf.signDisplay == "always")
-    signStr = "+";
-  else if (nf.signDisplay == "exceptZero" && av > 0.0)
-    signStr = "+";
+  const char* signStr = "";
+  if (nf.signDisplay != "never") {
+    if (neg)
+      signStr = "-";
+    else if (nf.signDisplay == "always" || (nf.signDisplay == "exceptZero" && av > 0.0))
+      signStr = "+";
+  }
   if (std::isinf(av))
-    return signStr + "\xe2\x88\x9e";
+    return std::string(signStr) + "\xe2\x88\x9e";
   std::string lang = intlLangPrefix(nf.locale);
-  bool euroSep = (lang == "de" || lang == "es" || lang == "it" || lang == "pt" || lang == "nl" || lang == "da");
-  bool spaceSep = (lang == "fr" || lang == "ru" || lang == "fi" || lang == "sv" || lang == "pl");
+  bool euroSep = intlInList(lang, "de|es|it|pt|nl|da");
+  bool spaceSep = intlInList(lang, "fr|ru|fi|sv|pl");
   char grpSep = euroSep ? '.' : (spaceSep ? ' ' : ',');
   char decSep = (euroSep || spaceSep) ? ',' : '.';
   double scaled = (nf.style == "percent") ? av * 100.0 : av;
-  std::string compactSuffix;
+  const char* compactSuffix = "";
   if (nf.notation == "compact") {
     bool lng = (nf.compactDisplay == "long");
-    if (scaled >= 1e12) {
-      scaled /= 1e12;
-      compactSuffix = lng ? " trillion" : "T";
-    } else if (scaled >= 1e9) {
-      scaled /= 1e9;
-      compactSuffix = lng ? " billion" : "B";
-    } else if (scaled >= 1e6) {
-      scaled /= 1e6;
-      compactSuffix = lng ? " million" : "M";
-    } else if (scaled >= 1e3) {
-      scaled /= 1e3;
-      compactSuffix = lng ? " thousand" : "K";
+    static constexpr struct {
+      double div;
+      const char* sh;
+      const char* lo;
+    } kComp[] = {{1e12, "T", " trillion"}, {1e9, "B", " billion"}, {1e6, "M", " million"}, {1e3, "K", " thousand"}};
+    for (const auto& c : kComp) {
+      if (scaled >= c.div) {
+        scaled /= c.div;
+        compactSuffix = lng ? c.lo : c.sh;
+        break;
+      }
     }
   } else if (nf.notation == "scientific") {
     char buf[64];
-    int maxF = nf.maxFrac >= 0 ? nf.maxFrac : 3;
-    snprintf(buf, sizeof buf, "%.*E", maxF, scaled);
-    std::string s = buf;
+    snprintf(buf, sizeof buf, "%.*E", nf.maxFrac >= 0 ? nf.maxFrac : 3, scaled);
+    std::string s(signStr);
+    s += buf;
     if (decSep != '.')
       for (char& c : s)
         if (c == '.')
           c = decSep;
-    return signStr + s;
+    return s;
   }
-  int minF = nf.minFrac >= 0 ? nf.minFrac : (nf.style == "currency" ? ((nf.currency == "JPY" || nf.currency == "KRW") ? 0 : 2) : 0);
-  int maxF = nf.maxFrac >= 0 ? nf.maxFrac
-                             : (nf.style == "currency" ? std::max(minF, (nf.currency == "JPY" || nf.currency == "KRW") ? 0 : 2)
-                                                       : (nf.style == "percent" ? std::max(minF, 0)
-                                                                                : (nf.notation == "compact" ? std::max(minF, 1) : std::max(minF, 3))));
-  if (maxF < minF)
-    maxF = minF;
-  if (maxF > 20)
-    maxF = 20;
+  int curDef = (nf.currency == "JPY" || nf.currency == "KRW") ? 0 : 2;
+  int minF = nf.minFrac >= 0 ? nf.minFrac : (nf.style == "currency" ? curDef : 0);
+  int defMax = nf.style == "currency" ? curDef : (nf.style == "percent" ? 0 : (nf.notation == "compact" ? 1 : 3));
+  int maxF = std::clamp(nf.maxFrac >= 0 ? nf.maxFrac : std::max(minF, defMax), minF, 20);
   char buf[128];
   snprintf(buf, sizeof buf, "%.*f", maxF, scaled);
   std::string numStr = buf;
@@ -7214,10 +7266,11 @@ static std::string intlFormatNumber(const JSIntlNumFmt& nf, double val) {
   std::string fracPart = dotPos == std::string::npos ? "" : numStr.substr(dotPos + 1);
   while ((int)fracPart.size() > minF && !fracPart.empty() && fracPart.back() == '0')
     fracPart.pop_back();
-  while ((int)intPart.size() < nf.minInt)
-    intPart.insert(intPart.begin(), '0');
+  if ((int)intPart.size() < nf.minInt)
+    intPart.insert(0, (size_t)(nf.minInt - (int)intPart.size()), '0');
   if (nf.useGrouping && nf.notation != "compact" && intPart.size() > 3) {
     std::string grouped;
+    grouped.reserve(intPart.size() + intPart.size() / 3);
     size_t rem = intPart.size() % 3;
     for (size_t i = 0; i < intPart.size(); i++) {
       if (i > 0 && (i % 3) == rem)
@@ -7226,17 +7279,29 @@ static std::string intlFormatNumber(const JSIntlNumFmt& nf, double val) {
     }
     intPart = std::move(grouped);
   }
-  std::string body = fracPart.empty() ? intPart : (intPart + decSep + fracPart);
+  std::string body = std::move(intPart);
+  if (!fracPart.empty()) {
+    body.push_back(decSep);
+    body += fracPart;
+  }
   body += compactSuffix;
+  std::string out(signStr);
   if (nf.style == "currency") {
     std::string sym = intlCurrencySymbol(nf.currency, nf.currencyDisplay);
-    if (euroSep || spaceSep)
-      return signStr + body + " " + sym;
-    return signStr + sym + body;
+    if (euroSep || spaceSep) {
+      out += body;
+      out.push_back(' ');
+      out += sym;
+    } else {
+      out += sym;
+      out += body;
+    }
+    return out;
   }
+  out += body;
   if (nf.style == "percent")
-    return signStr + body + "%";
-  return signStr + body;
+    out.push_back('%');
+  return out;
 }
 static JSVal natIntlNumFmtCall(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
   JSVal self = rt->curNativeCl->upvals[0]->val;
@@ -7253,7 +7318,7 @@ static JSVal natIntlNumGetFormat(JSRuntime* rt, JSVal th, const JSVal*, u32) {
   fn->upvals[0] = rt->newUpval(th);
   return fromPtr(TAG_FUNC, fn);
 }
-static JSVal natIntlNumResolved(JSRuntime* rt, JSVal th, const JSVal*, u32) {
+[[gnu::noinline, gnu::cold]] static JSVal natIntlNumResolved(JSRuntime* rt, JSVal th, const JSVal*, u32) {
   auto* nf = asNativeVal<JSIntlNumFmt, NK_INTL_NUM>(th);
   if (!nf)
     rt->throwTypeError("Incompatible receiver");
@@ -7266,66 +7331,63 @@ static JSVal natIntlNumResolved(JSRuntime* rt, JSVal th, const JSVal*, u32) {
   rt->setObjProp(o, rt->internProp("useGrouping"), nf->useGrouping ? JS_TRUE : JS_FALSE);
   return fromPtr(TAG_OBJ, o);
 }
-static JSVal natIntlNumFmtCtor(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+[[gnu::noinline, gnu::cold]] static JSVal natIntlNumFmtCtor(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
   JSIntlNumFmt nf;
   if (n > 0)
     nf.locale = parseIntlLocale(rt, a[0]);
   if (n > 1 && isObjectLike(a[1])) {
     JSVal opt = a[1];
-    auto getStr = [&](const char* k, std::string& dst) {
-      JSVal v = rt->getProp(opt, rt->internProp(k));
-      if (v != JS_UNDEF)
-        dst = rt->toString(v);
-    };
-    getStr("style", nf.style);
-    getStr("currency", nf.currency);
-    getStr("currencyDisplay", nf.currencyDisplay);
-    getStr("notation", nf.notation);
-    getStr("compactDisplay", nf.compactDisplay);
-    getStr("signDisplay", nf.signDisplay);
+    static constexpr struct {
+      const char* k;
+      std::string JSIntlNumFmt::* dst;
+    } kOpts[] = {{"style", &JSIntlNumFmt::style}, {"currency", &JSIntlNumFmt::currency}, {"currencyDisplay", &JSIntlNumFmt::currencyDisplay}, {"notation", &JSIntlNumFmt::notation}, {"compactDisplay", &JSIntlNumFmt::compactDisplay}, {"signDisplay", &JSIntlNumFmt::signDisplay}};
+    for (const auto& o : kOpts)
+      intlReadOptStr(rt, opt, o.k, nf.*o.dst);
     for (char& c : nf.currency)
       if (c >= 'a' && c <= 'z')
         c = (char)(c - 32);
     JSVal ug = rt->getProp(opt, rt->internProp("useGrouping"));
     if (ug != JS_UNDEF)
       nf.useGrouping = isTruthy(ug) && !(isTag(ug, TAG_STR) && strView(asPtr<JSString>(ug)) == "false");
-    JSVal mi = rt->getProp(opt, rt->internProp("minimumIntegerDigits"));
-    if (mi != JS_UNDEF)
-      nf.minInt = std::max(1, std::min(21, (int)rt->toNumberVal(mi)));
-    JSVal mnf = rt->getProp(opt, rt->internProp("minimumFractionDigits"));
-    if (mnf != JS_UNDEF)
-      nf.minFrac = std::max(0, std::min(20, (int)rt->toNumberVal(mnf)));
-    JSVal mxf = rt->getProp(opt, rt->internProp("maximumFractionDigits"));
-    if (mxf != JS_UNDEF)
-      nf.maxFrac = std::max(0, std::min(20, (int)rt->toNumberVal(mxf)));
+    static constexpr struct {
+      const char* k;
+      int JSIntlNumFmt::* dst;
+      int lo, hi;
+    } kIntOpts[] = {{"minimumIntegerDigits", &JSIntlNumFmt::minInt, 1, 21},
+                    {"minimumFractionDigits", &JSIntlNumFmt::minFrac, 0, 20},
+                    {"maximumFractionDigits", &JSIntlNumFmt::maxFrac, 0, 20}};
+    for (const auto& io : kIntOpts) {
+      JSVal v = rt->getProp(opt, rt->internProp(io.k));
+      if (v != JS_UNDEF)
+        nf.*io.dst = std::clamp((int)rt->toNumberVal(v), io.lo, io.hi);
+    }
   }
   JSObject* o = rt->newObject(0, rt->intlNumProto);
   attachNative<JSIntlNumFmt, NK_INTL_NUM>(o, std::move(nf));
   return fromPtr(TAG_OBJ, o);
 }
 
-static JSIntlDateTimeFmt parseIntlDtOpts(JSRuntime* rt, JSVal locVal, JSVal optVal) {
+[[gnu::noinline, gnu::cold]] static JSIntlDateTimeFmt parseIntlDtOpts(JSRuntime* rt, JSVal locVal, JSVal optVal) {
   JSIntlDateTimeFmt dt;
   dt.locale = parseIntlLocale(rt, locVal);
   if (isObjectLike(optVal)) {
-    auto getStr = [&](const char* k, std::string& dst, bool field = false) {
-      JSVal v = rt->getProp(optVal, rt->internProp(k));
-      if (v != JS_UNDEF) {
-        dst = rt->toString(v);
-        if (field)
-          dt.hasExplicitFields = true;
-      }
-    };
-    getStr("dateStyle", dt.dateStyle);
-    getStr("timeStyle", dt.timeStyle);
-    getStr("year", dt.year, true);
-    getStr("month", dt.month, true);
-    getStr("day", dt.day, true);
-    getStr("weekday", dt.weekday, true);
-    getStr("hour", dt.hour, true);
-    getStr("minute", dt.minute, true);
-    getStr("second", dt.second, true);
-    getStr("timeZone", dt.timeZone);
+    static constexpr struct {
+      const char* k;
+      std::string JSIntlDateTimeFmt::* dst;
+      bool field;
+    } kOpts[] = {{"dateStyle", &JSIntlDateTimeFmt::dateStyle, false},
+                 {"timeStyle", &JSIntlDateTimeFmt::timeStyle, false},
+                 {"year", &JSIntlDateTimeFmt::year, true},
+                 {"month", &JSIntlDateTimeFmt::month, true},
+                 {"day", &JSIntlDateTimeFmt::day, true},
+                 {"weekday", &JSIntlDateTimeFmt::weekday, true},
+                 {"hour", &JSIntlDateTimeFmt::hour, true},
+                 {"minute", &JSIntlDateTimeFmt::minute, true},
+                 {"second", &JSIntlDateTimeFmt::second, true},
+                 {"timeZone", &JSIntlDateTimeFmt::timeZone, false}};
+    for (const auto& o : kOpts)
+      if (intlReadOptStr(rt, optVal, o.k, dt.*o.dst) && o.field)
+        dt.hasExplicitFields = true;
     JSVal h12 = rt->getProp(optVal, rt->internProp("hour12"));
     if (h12 != JS_UNDEF) {
       dt.hasHour12 = true;
@@ -7345,39 +7407,29 @@ static JSIntlDateTimeFmt parseIntlDtOpts(JSRuntime* rt, JSVal locVal, JSVal optV
   }
   return dt;
 }
-static std::string intlFormatDateTime(const JSIntlDateTimeFmt& dt, double ms) {
+[[gnu::noinline, gnu::cold]] static std::string intlFormatDateTime(const JSIntlDateTimeFmt& dt, double ms) {
   if (!std::isfinite(ms))
     return "Invalid Date";
-  bool useUtc = (dt.timeZone == "UTC" || dt.timeZone == "GMT" || dt.timeZone == "Etc/UTC" || dt.timeZone == "utc");
+  bool useUtc = intlInList(dt.timeZone, "UTC|GMT|Etc/UTC|utc");
   DateParts p = useUtc ? utcPartsFromMs(ms) : localPartsFromMs(ms);
-  static const char* kWkLong[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-  static const char* kWkShort[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-  static const char* kWkNar[] = {"S", "M", "T", "W", "T", "F", "S"};
-  static const char* kMonLong[] = {"January", "February", "March", "April", "May", "June",
-                                   "July", "August", "September", "October", "November", "December"};
-  static const char* kMonShort[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-  static const char* kMonNar[] = {"J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"};
-  std::string year = dt.year, month = dt.month, day = dt.day, weekday = dt.weekday;
-  std::string hour = dt.hour, minute = dt.minute, second = dt.second;
+  static const char* const kWkLong[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+  static const char* const kWkShort[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  static const char* const kWkNar[] = {"S", "M", "T", "W", "T", "F", "S"};
+  static const char* const kMonLong[] = {"January", "February", "March", "April", "May", "June",
+                                         "July", "August", "September", "October", "November", "December"};
+  static const char* const kMonShort[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  static const char* const kMonNar[] = {"J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"};
+  std::string_view year = dt.year, month = dt.month, day = dt.day, weekday = dt.weekday;
+  std::string_view hour = dt.hour, minute = dt.minute, second = dt.second;
   if (!dt.dateStyle.empty()) {
-    if (dt.dateStyle == "full") {
-      weekday = "long";
-      month = "long";
-      day = "numeric";
-      year = "numeric";
-    } else if (dt.dateStyle == "long") {
-      month = "long";
-      day = "numeric";
-      year = "numeric";
-    } else if (dt.dateStyle == "medium") {
-      month = "short";
-      day = "numeric";
-      year = "numeric";
-    } else {
-      month = "numeric";
-      day = "numeric";
-      year = "2-digit";
-    }
+    if (dt.dateStyle == "full")
+      weekday = "long", month = "long", day = "numeric", year = "numeric";
+    else if (dt.dateStyle == "long")
+      month = "long", day = "numeric", year = "numeric";
+    else if (dt.dateStyle == "medium")
+      month = "short", day = "numeric", year = "numeric";
+    else
+      month = "numeric", day = "numeric", year = "2-digit";
   }
   if (!dt.timeStyle.empty()) {
     hour = "numeric";
@@ -7387,16 +7439,17 @@ static std::string intlFormatDateTime(const JSIntlDateTimeFmt& dt, double ms) {
   }
   std::string lang = intlLangPrefix(dt.locale);
   bool use12 = dt.hasHour12 ? dt.hour12 : (lang == "en");
-  char buf[128];
+  char buf[64];
   std::string dateOut, timeOut;
   bool textMonth = (month == "long" || month == "short" || month == "narrow");
   if (!weekday.empty() || !year.empty() || !month.empty() || !day.empty()) {
-    if (textMonth) {
-      if (!weekday.empty()) {
-        dateOut += (weekday == "short" ? kWkShort[p.wday] : weekday == "narrow" ? kWkNar[p.wday]
-                                                                                : kWkLong[p.wday]);
+    if (!weekday.empty()) {
+      dateOut += (weekday == "short" ? kWkShort[p.wday] : weekday == "narrow" ? kWkNar[p.wday]
+                                                                              : kWkLong[p.wday]);
+      if (textMonth || !year.empty() || !month.empty() || !day.empty())
         dateOut += ", ";
-      }
+    }
+    if (textMonth) {
       dateOut += (month == "short" ? kMonShort[p.month] : month == "narrow" ? kMonNar[p.month]
                                                                             : kMonLong[p.month]);
       if (!day.empty()) {
@@ -7409,50 +7462,27 @@ static std::string intlFormatDateTime(const JSIntlDateTimeFmt& dt, double ms) {
         dateOut += buf;
       }
     } else {
-      if (!weekday.empty()) {
-        dateOut += (weekday == "short" ? kWkShort[p.wday] : weekday == "narrow" ? kWkNar[p.wday]
-                                                                                : kWkLong[p.wday]);
-        if (!year.empty() || !month.empty() || !day.empty())
-          dateOut += ", ";
-      }
-      std::string sep = (lang == "de") ? "." : (lang == "ja" || lang == "zh" || lang == "sv") ? "-"
-                                                                                              : "/";
-      auto fmtPart = [&](const std::string& style, int64_t v, bool isYear) -> std::string {
-        if (style == "2-digit")
-          snprintf(buf, sizeof buf, "%02lld", (long long)(isYear ? (std::llabs(v) % 100) : v));
-        else if (isYear)
-          snprintf(buf, sizeof buf, "%04lld", (long long)v);
+      char sep = (lang == "de") ? '.' : intlInList(lang, "ja|zh|sv") ? '-'
+                                                                     : '/';
+      int order = intlInList(lang, "ja|zh|sv") ? 0 : intlInList(lang, "de|fr|es|it") ? 1
+                                                                                     : 2;
+      static constexpr int kOrd[3][3] = {{0, 1, 2}, {2, 1, 0}, {1, 2, 0}};
+      std::string_view sty[3] = {year, month, day};
+      int64_t val[3] = {p.year, p.month + 1, p.day};
+      bool first = true;
+      for (int idx : kOrd[order]) {
+        if (sty[idx].empty())
+          continue;
+        if (!first)
+          dateOut.push_back(sep);
+        first = false;
+        if (sty[idx] == "2-digit")
+          snprintf(buf, sizeof buf, "%02lld", (long long)(idx == 0 ? (std::llabs(val[idx]) % 100) : val[idx]));
+        else if (idx == 0)
+          snprintf(buf, sizeof buf, "%04lld", (long long)val[idx]);
         else
-          snprintf(buf, sizeof buf, "%lld", (long long)v);
-        return buf;
-      };
-      std::vector<std::string> parts;
-      if (lang == "ja" || lang == "zh" || lang == "sv") {
-        if (!year.empty())
-          parts.push_back(fmtPart(year, p.year, true));
-        if (!month.empty())
-          parts.push_back(fmtPart(month, p.month + 1, false));
-        if (!day.empty())
-          parts.push_back(fmtPart(day, p.day, false));
-      } else if (lang == "de" || lang == "fr" || lang == "es" || lang == "it") {
-        if (!day.empty())
-          parts.push_back(fmtPart(day, p.day, false));
-        if (!month.empty())
-          parts.push_back(fmtPart(month, p.month + 1, false));
-        if (!year.empty())
-          parts.push_back(fmtPart(year, p.year, true));
-      } else {
-        if (!month.empty())
-          parts.push_back(fmtPart(month, p.month + 1, false));
-        if (!day.empty())
-          parts.push_back(fmtPart(day, p.day, false));
-        if (!year.empty())
-          parts.push_back(fmtPart(year, p.year, true));
-      }
-      for (size_t i = 0; i < parts.size(); i++) {
-        if (i)
-          dateOut += sep;
-        dateOut += parts[i];
+          snprintf(buf, sizeof buf, "%lld", (long long)val[idx]);
+        dateOut += buf;
       }
     }
   }
@@ -7465,29 +7495,27 @@ static std::string intlFormatDateTime(const JSIntlDateTimeFmt& dt, double ms) {
       if (h == 0)
         h = 12;
     }
-    if (!hour.empty()) {
-      snprintf(buf, sizeof buf, hour == "2-digit" ? "%02d" : "%d", h);
-      timeOut += buf;
-    }
-    if (!minute.empty()) {
+    auto addTimePart = [&](std::string_view sty, int v, bool padForce) {
+      if (sty.empty())
+        return;
       if (!timeOut.empty())
         timeOut.push_back(':');
-      snprintf(buf, sizeof buf, (minute == "2-digit" || !hour.empty()) ? "%02d" : "%d", p.min);
+      snprintf(buf, sizeof buf, (sty == "2-digit" || padForce) ? "%02d" : "%d", v);
       timeOut += buf;
-    }
-    if (!second.empty()) {
-      if (!timeOut.empty())
-        timeOut.push_back(':');
-      snprintf(buf, sizeof buf, (second == "2-digit" || !minute.empty()) ? "%02d" : "%d", p.sec);
-      timeOut += buf;
-    }
+    };
+    addTimePart(hour, h, false);
+    addTimePart(minute, p.min, !hour.empty());
+    addTimePart(second, p.sec, !minute.empty());
     if (ampm)
       timeOut += ampm;
     if (useUtc && (dt.timeStyle == "long" || dt.timeStyle == "full"))
       timeOut += " UTC";
   }
-  if (!dateOut.empty() && !timeOut.empty())
-    return dateOut + ", " + timeOut;
+  if (!dateOut.empty() && !timeOut.empty()) {
+    dateOut += ", ";
+    dateOut += timeOut;
+    return dateOut;
+  }
   return !dateOut.empty() ? dateOut : timeOut;
 }
 static JSVal natIntlDtFmtCall(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
@@ -7513,7 +7541,7 @@ static JSVal natIntlDtGetFormat(JSRuntime* rt, JSVal th, const JSVal*, u32) {
   fn->upvals[0] = rt->newUpval(th);
   return fromPtr(TAG_FUNC, fn);
 }
-static JSVal natIntlDtResolved(JSRuntime* rt, JSVal th, const JSVal*, u32) {
+[[gnu::noinline, gnu::cold]] static JSVal natIntlDtResolved(JSRuntime* rt, JSVal th, const JSVal*, u32) {
   auto* dt = asNativeVal<JSIntlDateTimeFmt, NK_INTL_DT>(th);
   if (!dt)
     rt->throwTypeError("Incompatible receiver");
@@ -7527,7 +7555,7 @@ static JSVal natIntlDtResolved(JSRuntime* rt, JSVal th, const JSVal*, u32) {
     rt->setObjProp(o, rt->internProp("timeStyle"), fromPtr(TAG_STR, rt->newString(dt->timeStyle)));
   return fromPtr(TAG_OBJ, o);
 }
-static JSVal natIntlDtFmtCtor(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+[[gnu::noinline, gnu::cold]] static JSVal natIntlDtFmtCtor(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
   JSIntlDateTimeFmt dt = parseIntlDtOpts(rt, n > 0 ? a[0] : JS_UNDEF, n > 1 ? a[1] : JS_UNDEF);
   JSObject* o = rt->newObject(0, rt->intlDtProto);
   attachNative<JSIntlDateTimeFmt, NK_INTL_DT>(o, std::move(dt));
@@ -9750,8 +9778,8 @@ struct JsonStringifyOpts {
   std::vector<JSVal> stack;
 };
 
-static bool jsonStringifyFull(JSRuntime* rt, const JsonStringifyOpts& opts, std::vector<JSVal>& stk,
-                              JSVal holder, JSVal key, JSVal v, const std::string& indent, std::string& out) {
+[[gnu::noinline, gnu::cold]] static bool jsonStringifyFull(JSRuntime* rt, const JsonStringifyOpts& opts, std::vector<JSVal>& stk,
+                                                           JSVal holder, JSVal key, JSVal v, const std::string& indent, std::string& out) {
   JSVal roots[3] = {holder, key, v};
   GcFrame gf{rt->gcTop, roots, 3};
   rt->gcTop = &gf;
@@ -13440,41 +13468,10 @@ static JSVal natTextDecDecode(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
   return fromPtr(TAG_STR, rt->newString(out));
 }
 
-// URL & URLSearchParams
+// URL & URLSearchParams (backed by shared examples/vm/vm_url.h)
 static std::string formUrlDecode(std::string_view sv) {
   std::string out;
-  out.reserve(sv.size());
-  for (size_t i = 0; i < sv.size(); i++) {
-    if (sv[i] == '+')
-      out.push_back(' ');
-    else if (sv[i] == '%' && i + 2 < sv.size()) {
-      int hi = vmHexVal((uint8_t)sv[i + 1]), lo = vmHexVal((uint8_t)sv[i + 2]);
-      if (hi >= 0 && lo >= 0) {
-        out.push_back((char)((hi << 4) | lo));
-        i += 2;
-      } else
-        out.push_back('%');
-    } else
-      out.push_back(sv[i]);
-  }
-  return out;
-}
-static std::string formUrlEncode(std::string_view sv) {
-  static const char* hex = "0123456789ABCDEF";
-  std::string out;
-  out.reserve(sv.size());
-  for (unsigned char c : sv) {
-    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-        c == '*' || c == '-' || c == '.' || c == '_')
-      out.push_back((char)c);
-    else if (c == ' ')
-      out.push_back('+');
-    else {
-      out.push_back('%');
-      out.push_back(hex[c >> 4]);
-      out.push_back(hex[c & 15]);
-    }
-  }
+  vmUrlPercentDecode(sv, out, true, false);
   return out;
 }
 static void parseQueryIntoParams(JSUrlParams& up, std::string_view q) {
@@ -13500,9 +13497,9 @@ static std::string serializeParams(const JSUrlParams& up) {
   for (size_t i = 0; i < up.entries.size(); i++) {
     if (i)
       out.push_back('&');
-    out += formUrlEncode(up.entries[i].first);
+    out += vmUrlEncodeForm(up.entries[i].first, true);
     out.push_back('=');
-    out += formUrlEncode(up.entries[i].second);
+    out += vmUrlEncodeForm(up.entries[i].second, true);
   }
   return out;
 }
@@ -13520,7 +13517,7 @@ static JSUrlParams* requireUrlParams(JSRuntime* rt, JSVal th) {
     rt->throwTypeError("URLSearchParams method called on incompatible receiver");
   return up;
 }
-static JSVal natUrlParamsCtor(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+[[gnu::noinline, gnu::cold]] static JSVal natUrlParamsCtor(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
   JSObject* o = rt->newObject(0, rt->urlParamsProto);
   auto* up = attachNative<JSUrlParams, NK_URL_PARAMS>(o);
   JSVal ov = fromPtr(TAG_OBJ, o);
@@ -13650,43 +13647,28 @@ static JSVal natUrlParamsToString(JSRuntime* rt, JSVal th, const JSVal*, u32) {
 static JSVal natUrlParamsSize(JSRuntime* rt, JSVal th, const JSVal*, u32) {
   return fromNum((double)requireUrlParams(rt, th)->entries.size());
 }
-static JSVal natUrlParamsEntries(JSRuntime* rt, JSVal th, const JSVal*, u32) {
+[[gnu::noinline, gnu::cold]] static JSVal urlParamsIterImpl(JSRuntime* rt, JSVal th, int mode) {
   auto* up = requireUrlParams(rt, th);
   JSArray* out = rt->newArray((u32)up->entries.size());
   JSVal ov = fromPtr(TAG_ARR, out);
   GcFrame gf{rt->gcTop, &ov, 1};
   rt->gcTop = &gf;
   for (u32 i = 0; i < (u32)up->entries.size(); i++) {
-    JSArray* p = rt->newArray(2);
-    p->data[0] = fromPtr(TAG_STR, rt->newString(up->entries[i].first));
-    p->data[1] = fromPtr(TAG_STR, rt->newString(up->entries[i].second));
-    out->data[i] = fromPtr(TAG_ARR, p);
+    if (mode == 0) {
+      JSArray* p = rt->newArray(2);
+      p->data[0] = fromPtr(TAG_STR, rt->newString(up->entries[i].first));
+      p->data[1] = fromPtr(TAG_STR, rt->newString(up->entries[i].second));
+      out->data[i] = fromPtr(TAG_ARR, p);
+    } else {
+      out->data[i] = fromPtr(TAG_STR, rt->newString(mode == 1 ? up->entries[i].first : up->entries[i].second));
+    }
   }
   rt->gcTop = gf.prev;
   return rt->makeArrayIter(ov);
 }
-static JSVal natUrlParamsKeys(JSRuntime* rt, JSVal th, const JSVal*, u32) {
-  auto* up = requireUrlParams(rt, th);
-  JSArray* out = rt->newArray((u32)up->entries.size());
-  JSVal ov = fromPtr(TAG_ARR, out);
-  GcFrame gf{rt->gcTop, &ov, 1};
-  rt->gcTop = &gf;
-  for (u32 i = 0; i < (u32)up->entries.size(); i++)
-    out->data[i] = fromPtr(TAG_STR, rt->newString(up->entries[i].first));
-  rt->gcTop = gf.prev;
-  return rt->makeArrayIter(ov);
-}
-static JSVal natUrlParamsValues(JSRuntime* rt, JSVal th, const JSVal*, u32) {
-  auto* up = requireUrlParams(rt, th);
-  JSArray* out = rt->newArray((u32)up->entries.size());
-  JSVal ov = fromPtr(TAG_ARR, out);
-  GcFrame gf{rt->gcTop, &ov, 1};
-  rt->gcTop = &gf;
-  for (u32 i = 0; i < (u32)up->entries.size(); i++)
-    out->data[i] = fromPtr(TAG_STR, rt->newString(up->entries[i].second));
-  rt->gcTop = gf.prev;
-  return rt->makeArrayIter(ov);
-}
+static JSVal natUrlParamsEntries(JSRuntime* rt, JSVal th, const JSVal*, u32) { return urlParamsIterImpl(rt, th, 0); }
+static JSVal natUrlParamsKeys(JSRuntime* rt, JSVal th, const JSVal*, u32) { return urlParamsIterImpl(rt, th, 1); }
+static JSVal natUrlParamsValues(JSRuntime* rt, JSVal th, const JSVal*, u32) { return urlParamsIterImpl(rt, th, 2); }
 static JSVal natUrlParamsForEach(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
   auto* up = requireUrlParams(rt, th);
   if (n < 1 || !isTag(a[0], TAG_FUNC))
@@ -13703,70 +13685,92 @@ static JSVal natUrlParamsForEach(JSRuntime* rt, JSVal th, const JSVal* a, u32 n)
   return JS_UNDEF;
 }
 
-static std::string normalizeUrlPath(std::string_view p) {
-  bool leadSlash = !p.empty() && p[0] == '/';
-  bool trailSlash = p.size() > 1 && p.back() == '/';
-  std::vector<std::string_view> segs;
-  size_t i = 0;
-  while (i < p.size()) {
-    size_t sl = p.find('/', i);
-    std::string_view seg = (sl == std::string_view::npos) ? p.substr(i) : p.substr(i, sl - i);
-    bool atEnd = (sl == std::string_view::npos);
-    i = atEnd ? p.size() : sl + 1;
-    if (seg.empty())
-      continue;
-    if (seg == ".") {
-      if (atEnd)
-        trailSlash = true;
-      continue;
-    }
-    if (seg == "..") {
-      if (!segs.empty())
-        segs.pop_back();
-      if (atEnd)
-        trailSlash = true;
-      continue;
-    }
-    segs.push_back(seg);
-  }
-  std::string out;
-  if (leadSlash || segs.empty())
-    out.push_back('/');
-  for (size_t k = 0; k < segs.size(); k++) {
-    if (k)
-      out.push_back('/');
-    out.append(segs[k]);
-  }
-  if (trailSlash && !segs.empty() && out.back() != '/')
-    out.push_back('/');
+[[gnu::noinline, gnu::cold]] static std::string normalizeUrlPath(std::string_view p) {
+  std::string out = vmRemoveDotSegments(p);
+  if (out.empty())
+    return "/";
+  if (!p.empty() && p[0] == '/' && out[0] != '/')
+    out.insert(out.begin(), '/');
   return out;
 }
 static bool isDefaultUrlPort(std::string_view proto, std::string_view port) {
-  return (proto == "http:" && port == "80") || (proto == "https:" && port == "443") ||
-         (proto == "ws:" && port == "80") || (proto == "wss:" && port == "443") ||
-         (proto == "ftp:" && port == "21");
+  int dp = vmDefaultPortForScheme(proto);
+  if (dp < 0 || port.empty())
+    return false;
+  char buf[16];
+  snprintf(buf, sizeof buf, "%d", dp);
+  return port == buf;
 }
 static bool isSpecialScheme(std::string_view proto) {
-  return proto == "http:" || proto == "https:" || proto == "ws:" || proto == "wss:" || proto == "ftp:" || proto == "file:";
+  return vmDefaultPortForScheme(proto) >= 0 || proto == "file:";
 }
-static bool parseUrlParts(std::string_view raw, const JSUrl* base, JSUrl& out) {
+[[gnu::noinline, gnu::cold]] static bool parseUrlAuthority(std::string_view raw, bool strictPort, JSUrl& out) {
+  out.username.clear();
+  out.password.clear();
+  out.hostname.clear();
+  out.port.clear();
+  size_t sl = raw.find('/');
+  std::string_view auth = (sl == std::string_view::npos) ? raw : raw.substr(0, sl);
+  std::string_view path = (sl == std::string_view::npos) ? "/" : raw.substr(sl);
+  if (size_t at = auth.rfind('@'); at != std::string_view::npos) {
+    std::string_view ui = auth.substr(0, at);
+    auth = auth.substr(at + 1);
+    if (size_t cp = ui.find(':'); cp != std::string_view::npos) {
+      out.username.assign(ui.substr(0, cp));
+      out.password.assign(ui.substr(cp + 1));
+    } else {
+      out.username.assign(ui);
+    }
+  }
+  if (!auth.empty() && auth[0] == '[') {
+    size_t rb = auth.find(']');
+    if (rb == std::string_view::npos)
+      return false;
+    out.hostname.assign(auth.substr(0, rb + 1));
+    if (rb + 1 < auth.size()) {
+      if (auth[rb + 1] != ':')
+        return false;
+      out.port.assign(auth.substr(rb + 2));
+    }
+  } else if (size_t pp = auth.rfind(':'); pp != std::string_view::npos) {
+    out.hostname.assign(auth.substr(0, pp));
+    out.port.assign(auth.substr(pp + 1));
+  } else {
+    out.hostname.assign(auth);
+  }
+  for (char& c : out.hostname)
+    if (c >= 'A' && c <= 'Z')
+      c = (char)(c + 32);
+  if (!out.port.empty()) {
+    if (strictPort) {
+      for (char c : out.port)
+        if (c < '0' || c > '9')
+          return false;
+      if (std::strtoll(out.port.c_str(), nullptr, 10) > 65535)
+        return false;
+    }
+    if (isDefaultUrlPort(out.protocol, out.port))
+      out.port.clear();
+  }
+  if (out.protocol != "file:" && out.hostname.empty())
+    return false;
+  out.pathname = normalizeUrlPath(path);
+  return true;
+}
+[[gnu::noinline, gnu::cold]] static bool parseUrlParts(std::string_view raw, const JSUrl* base, JSUrl& out) {
   while (!raw.empty() && (unsigned char)raw.front() <= ' ')
     raw.remove_prefix(1);
   while (!raw.empty() && (unsigned char)raw.back() <= ' ')
     raw.remove_suffix(1);
-  // Extract #hash
-  std::string hash;
+  std::string hash, search;
   if (size_t hp = raw.find('#'); hp != std::string_view::npos) {
-    hash = std::string(raw.substr(hp));
+    hash.assign(raw.substr(hp));
     raw = raw.substr(0, hp);
   }
-  // Extract ?search
-  std::string search;
   if (size_t qp = raw.find('?'); qp != std::string_view::npos) {
-    search = std::string(raw.substr(qp));
+    search.assign(raw.substr(qp));
     raw = raw.substr(0, qp);
   }
-  // Check for scheme
   size_t colon = raw.find(':');
   bool hasScheme = false;
   if (colon != std::string_view::npos && colon > 0) {
@@ -13785,58 +13789,28 @@ static bool parseUrlParts(std::string_view raw, const JSUrl* base, JSUrl& out) {
     out.password = base->password;
     out.hostname = base->hostname;
     out.port = base->port;
-    out.hash = hash;
+    out.hash = std::move(hash);
     if (raw.size() >= 2 && raw[0] == '/' && raw[1] == '/') {
-      // Scheme-relative URL
-      raw.remove_prefix(2);
-      out.username.clear();
-      out.password.clear();
-      out.hostname.clear();
-      out.port.clear();
-      size_t sl = raw.find('/');
-      std::string_view auth = (sl == std::string_view::npos) ? raw : raw.substr(0, sl);
-      std::string_view path = (sl == std::string_view::npos) ? "/" : raw.substr(sl);
-      if (size_t at = auth.rfind('@'); at != std::string_view::npos) {
-        std::string_view ui = auth.substr(0, at);
-        auth = auth.substr(at + 1);
-        if (size_t cp = ui.find(':'); cp != std::string_view::npos) {
-          out.username = std::string(ui.substr(0, cp));
-          out.password = std::string(ui.substr(cp + 1));
-        } else
-          out.username = std::string(ui);
-      }
-      if (size_t pp = auth.rfind(':'); pp != std::string_view::npos && auth.find(']') == std::string_view::npos) {
-        out.hostname = std::string(auth.substr(0, pp));
-        out.port = std::string(auth.substr(pp + 1));
-      } else {
-        out.hostname = std::string(auth);
-      }
-      for (char& c : out.hostname)
-        if (c >= 'A' && c <= 'Z')
-          c = (char)(c + 32);
-      if (isDefaultUrlPort(out.protocol, out.port))
-        out.port.clear();
-      out.pathname = normalizeUrlPath(path);
-      out.search = search;
-      return !out.hostname.empty();
+      out.search = std::move(search);
+      return parseUrlAuthority(raw.substr(2), false, out);
     }
     if (raw.empty()) {
       out.pathname = base->pathname;
-      out.search = search.empty() ? (hash.empty() ? base->search : base->search) : search;
+      out.search = search.empty() ? base->search : std::move(search);
       return true;
     }
-    out.search = search;
+    out.search = std::move(search);
     if (raw[0] == '/') {
       out.pathname = normalizeUrlPath(raw);
     } else {
-      std::string bp = base->pathname;
-      size_t lastSl = bp.rfind('/');
-      std::string dir = (lastSl == std::string::npos) ? "/" : bp.substr(0, lastSl + 1);
-      out.pathname = normalizeUrlPath(dir + std::string(raw));
+      size_t lastSl = base->pathname.rfind('/');
+      std::string joined = (lastSl == std::string::npos) ? "/" : base->pathname.substr(0, lastSl + 1);
+      joined.append(raw);
+      out.pathname = normalizeUrlPath(joined);
     }
     return true;
   }
-  out.protocol = std::string(raw.substr(0, colon + 1));
+  out.protocol.assign(raw.substr(0, colon + 1));
   for (char& c : out.protocol)
     if (c >= 'A' && c <= 'Z')
       c = (char)(c + 32);
@@ -13844,60 +13818,15 @@ static bool parseUrlParts(std::string_view raw, const JSUrl* base, JSUrl& out) {
   out.password.clear();
   out.hostname.clear();
   out.port.clear();
-  out.search = search;
-  out.hash = hash;
+  out.search = std::move(search);
+  out.hash = std::move(hash);
   std::string_view rest = raw.substr(colon + 1);
-  if (rest.size() >= 2 && rest[0] == '/' && rest[1] == '/') {
-    rest.remove_prefix(2);
-    size_t sl = rest.find('/');
-    std::string_view auth = (sl == std::string_view::npos) ? rest : rest.substr(0, sl);
-    std::string_view path = (sl == std::string_view::npos) ? "/" : rest.substr(sl);
-    if (size_t at = auth.rfind('@'); at != std::string_view::npos) {
-      std::string_view ui = auth.substr(0, at);
-      auth = auth.substr(at + 1);
-      if (size_t cp = ui.find(':'); cp != std::string_view::npos) {
-        out.username = std::string(ui.substr(0, cp));
-        out.password = std::string(ui.substr(cp + 1));
-      } else
-        out.username = std::string(ui);
-    }
-    if (!auth.empty() && auth[0] == '[') {
-      size_t rb = auth.find(']');
-      if (rb == std::string_view::npos)
-        return false;
-      out.hostname = std::string(auth.substr(0, rb + 1));
-      if (rb + 1 < auth.size()) {
-        if (auth[rb + 1] != ':')
-          return false;
-        out.port = std::string(auth.substr(rb + 2));
-      }
-    } else if (size_t pp = auth.rfind(':'); pp != std::string_view::npos) {
-      out.hostname = std::string(auth.substr(0, pp));
-      out.port = std::string(auth.substr(pp + 1));
-    } else {
-      out.hostname = std::string(auth);
-    }
-    for (char& c : out.hostname)
-      if (c >= 'A' && c <= 'Z')
-        c = (char)(c + 32);
-    if (!out.port.empty()) {
-      for (char c : out.port)
-        if (c < '0' || c > '9')
-          return false;
-      if (std::strtoll(out.port.c_str(), nullptr, 10) > 65535)
-        return false;
-      if (isDefaultUrlPort(out.protocol, out.port))
-        out.port.clear();
-    }
-    if (out.protocol != "file:" && out.hostname.empty())
-      return false;
-    out.pathname = normalizeUrlPath(path);
-  } else {
-    out.pathname = std::string(rest);
-  }
+  if (rest.size() >= 2 && rest[0] == '/' && rest[1] == '/')
+    return parseUrlAuthority(rest.substr(2), true, out);
+  out.pathname.assign(rest);
   return true;
 }
-static std::string formatUrlHref(const JSUrl& u) {
+[[gnu::noinline, gnu::cold]] static std::string formatUrlHref(const JSUrl& u) {
   std::string s = u.protocol;
   if (!u.hostname.empty() || isSpecialScheme(u.protocol)) {
     s += "//";
@@ -13928,7 +13857,7 @@ static JSUrl* requireUrl(JSRuntime* rt, JSVal th) {
     rt->throwTypeError("URL method called on incompatible receiver");
   return u;
 }
-static JSVal natUrlCtor(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+[[gnu::noinline, gnu::cold]] static JSVal natUrlCtor(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
   if (n == 0)
     rt->throwTypeError("URL constructor requires at least 1 argument");
   std::string input = rt->toString(a[0]);
@@ -16661,7 +16590,7 @@ struct BuiltinAccSpec {
   }
 }
 
-void JSRuntime::initBuiltins() {
+[[gnu::noinline, gnu::cold]] void JSRuntime::initBuiltins() {
   gcEnabled = false;
   auto newBuiltinObj = [&](JSObject* parent, bool isProto = true) { return newBuiltinObjH(this, parent, isProto); };
   auto setBuiltinProp = [&](JSObject* o, u32 pid, JSVal val) { setBuiltinPropH(this, o, pid, val); };
@@ -20387,7 +20316,7 @@ struct Parser {
     return fn;
   }
 
-  Ast* parseClass(bool needName) {
+  [[gnu::noinline, gnu::cold]] Ast* parseClass(bool needName) {
     Ast* cl = mk(AstKind::Class);
     if (lex.kind == T_ID) {
       cl->str = lex.text;
@@ -20630,7 +20559,7 @@ struct Parser {
     err("unexpected export declaration");
   }
 
-  Ast* parseStmt() {
+  [[gnu::noinline, gnu::cold]] Ast* parseStmt() {
     if (lex.kind == '{')
       return parseBlock();
     if (match(';'))
@@ -21270,7 +21199,7 @@ struct Parser {
     return e;
   }
 
-  Ast* parsePrimary() {
+  [[gnu::noinline, gnu::cold]] Ast* parsePrimary() {
     int k = lex.kind;
     if (k == T_NUM) {
       Ast* n = mk(AstKind::Num);
@@ -22046,9 +21975,9 @@ struct Compiler {
     }
   }
 
-  JSProto* compileFuncBody(const Ast* fnAst, bool isCtor = false,
-                           const std::vector<FieldInit>* baseFields = nullptr,
-                           const std::vector<FieldInit>* derivedFields = nullptr) {
+  [[gnu::noinline, gnu::cold]] JSProto* compileFuncBody(const Ast* fnAst, bool isCtor = false,
+                                                        const std::vector<FieldInit>* baseFields = nullptr,
+                                                        const std::vector<FieldInit>* derivedFields = nullptr) {
     std::string nm = fnAst->str.empty() ? "<anon>" : fnAst->str;
     JSProto* p = newProto(nm);
     p->source = fnAst->source;
@@ -22221,7 +22150,7 @@ struct Compiler {
     emit(BcOp::Closure, idx);
   }
 
-  void compileClass(const Ast* cl, bool asExpr) {
+  [[gnu::noinline, gnu::cold]] void compileClass(const Ast* cl, bool asExpr) {
     // Set up lexical private-member scope for this class
     ClassScope cscope;
     std::string cPrefix = cl->str.empty() ? "<class>" : cl->str;
@@ -22627,7 +22556,7 @@ struct Compiler {
   }
 
   // Pops top-of-stack value and binds it into a destructuring pattern or assignment target.
-  void compilePatBind(const Ast* pat, bool isDecl, int declOp) {
+  [[gnu::noinline, gnu::cold]] void compilePatBind(const Ast* pat, bool isDecl, int declOp) {
     if (!pat) {
       emit(BcOp::Pop);
       return;
@@ -22828,7 +22757,7 @@ struct Compiler {
     }
   }
 
-  void compileStmt(const Ast* s) {
+  [[gnu::noinline, gnu::cold]] void compileStmt(const Ast* s) {
     if (!s)
       return;
     switch (s->kind) {
@@ -23757,7 +23686,7 @@ struct Compiler {
     compileExpr(e);
   }
 
-  void compileSpreadArray(const std::vector<Ast*>& items) {
+  [[gnu::noinline, gnu::cold]] void compileSpreadArray(const std::vector<Ast*>& items) {
     emit(BcOp::NewArr, 0);
     for (const Ast* it : items) {
       if (it && it->kind == AstKind::Spread) {
@@ -23830,7 +23759,7 @@ struct Compiler {
     }
   }
 
-  void compileExpr(const Ast* e) {
+  [[gnu::noinline, gnu::cold]] void compileExpr(const Ast* e) {
     if (!e) {
       emitVal(JS_UNDEF);
       return;
@@ -24724,6 +24653,209 @@ static JSVal natAsyncRejected(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
   return JS_UNDEF;
 }
 
+[[gnu::noinline]] bool JSRuntime::tryOsrJump(JSProto* proto, JSClosure* cl, JSVal thisVal, size_t locBase,
+                                             size_t savedTop, u32 tgt, JSVal& out) {
+  auto it = proto->osrEntries.find(tgt);
+  if (it == proto->osrEntries.end() && !proto->osrTried.count(tgt)) {
+    if (proto->osrThresh == 0) {
+      if (proto->id == 0) {
+        proto->osrThresh = 2048u;
+      } else {
+        u32 callHeavy = 0;
+        for (const BcInst& bi : proto->code)
+          if (bi.op == BcOp::NewObj || bi.op == BcOp::NewArr || bi.op == BcOp::Concat || bi.op == BcOp::IterStart ||
+              bi.op == BcOp::CallMethod || bi.op == BcOp::CallVal || bi.op == BcOp::Construct)
+            callHeavy++;
+        u32 extra = proto->code.size() > 160 ? (u32)(proto->code.size() - 160) * (callHeavy >= 8 ? 32u : 2u) : 0u;
+        proto->osrThresh = 256u + extra;
+      }
+    }
+    u32 thresh = proto->osrThresh;
+    // In multi-loop functions, delay OSR on early call/alloc setup loops so the hot
+    // compute loop compiles with warm ICs and without dead setup code or setup callees.
+    if (proto->id > 0 && proto->loops.size() >= 4) {
+      for (const ForLoopHint& lp : proto->loops) {
+        if (lp.headerPc == tgt && lp.endPc < (u32)proto->code.size() * 2 / 3) {
+          for (u32 pc = lp.bodyPc; pc < lp.endPc; pc++) {
+            BcOp op = proto->code[pc].op;
+            if (op == BcOp::CallVal || op == BcOp::CallMethod || op == BcOp::NewTyped || op == BcOp::Construct) {
+              thresh = std::max(thresh, 16384u);
+              break;
+            }
+          }
+          break;
+        }
+      }
+    }
+    if (++proto->backedgeHits[tgt] >= thresh) {
+      proto->osrTried.insert(tgt);
+      jitCompileBatch(proto, tgt);
+      it = proto->osrEntries.find(tgt);
+    }
+  }
+  if (it == proto->osrEntries.end())
+    return false;
+  std::vector<JSVal> locCopy(vstack.begin() + (ptrdiff_t)locBase,
+                             vstack.begin() + (ptrdiff_t)(locBase + proto->nlocals));
+  GcFrame gf{gcTop, locCopy.data(), locCopy.size()};
+  gcTop = &gf;
+  out = it->second(this, cl, thisVal, locCopy.data());
+  gcTop = gf.prev;
+  vtop = savedTop;
+  return true;
+}
+
+[[gnu::noinline, gnu::cold]] void JSRuntime::execColdOp(bool isGen, JSGenObj* gp, size_t locBase, JSClosure* cl,
+                                                        JSVal thisVal, const JSVal* args, u32 argc, BcInst in) {
+  JSProto* proto = cl->proto;
+  auto push = [&](JSVal v) {
+    if (isGen) {
+      gp->stack.push_back(v);
+    } else {
+      if (vtop >= vstack.size())
+        vstack.resize(vstack.size() * 2, JS_UNDEF);
+      vstack[vtop++] = v;
+    }
+  };
+  auto pop = [&]() -> JSVal {
+    if (isGen) {
+      JSVal v = gp->stack.back();
+      gp->stack.pop_back();
+      return v;
+    }
+    return vstack[--vtop];
+  };
+  auto top = [&]() -> JSVal& { return isGen ? gp->stack.back() : vstack[vtop - 1]; };
+  auto peek = [&](size_t off) -> JSVal& { return isGen ? gp->stack[gp->stack.size() - off] : vstack[vtop - off]; };
+  auto localRef = [&](u32 idx) -> JSVal& { return isGen ? gp->locals[idx] : vstack[locBase + idx]; };
+  auto withArgs = [&](u32 n, auto&& fn) -> JSVal {
+    if (isGen) {
+      JSVal small[16];
+      std::vector<JSVal> big;
+      JSVal* ptr = nullptr;
+      if (n > 0) {
+        ptr = n <= countof(small) ? small : (big.resize(n), big.data());
+        memcpy(ptr, gp->stack.data() + (gp->stack.size() - n), n * sizeof(JSVal));
+      }
+      gp->stack.resize(gp->stack.size() - n);
+      return fn(ptr);
+    }
+    JSVal r = fn(n ? &vstack[vtop - n] : nullptr);
+    vtop -= n;
+    return r;
+  };
+  switch (in.op) {
+  case BcOp::NewTyped: top() = js_new_typed(this, in.imm, top()); break;
+  case BcOp::SetClassProto: {
+    JSVal base = pop(), ctor = pop();
+    push(js_set_class_proto(this, ctor, base));
+    break;
+  }
+  case BcOp::DelProp: top() = delProp(top(), in.imm, in.aux != 0); break;
+  case BcOp::DelElem: {
+    JSVal idx = pop();
+    top() = delElem(top(), idx, in.imm != 0);
+    break;
+  }
+  case BcOp::GetSuperProp: push(js_get_super_prop(this, cl, thisVal, in.imm)); break;
+  case BcOp::GetSuperElem: top() = js_get_super_elem(this, cl, thisVal, top()); break;
+  case BcOp::SetHomeObj: js_set_home_obj(this, peek(in.imm), top()); break;
+  case BcOp::MakeArguments: localRef(in.imm) = js_make_arguments(this, args, argc); break;
+  case BcOp::GetNewTarget: push(js_get_new_target(this, cl)); break;
+  case BcOp::CallSuper: {
+    u32 n = in.imm;
+    JSVal curNT = pop();
+    push(withArgs(n, [&](JSVal* p) { return js_call_super(this, cl, thisVal, n, p, curNT); }));
+    break;
+  }
+  case BcOp::CallSpread: {
+    if (in.imm == 3) {
+      JSVal curNT = pop(), argArr = pop(), tv = pop();
+      push(js_call_super_spread(this, cl, tv, argArr, curNT));
+    } else {
+      JSVal argArr = pop(), tv = pop(), callee = pop();
+      push(js_call_spread(this, in.imm, callee, tv, argArr));
+    }
+    break;
+  }
+  case BcOp::CollectRest: localRef(in.aux) = js_collect_rest(this, args, argc, in.imm); break;
+  case BcOp::Math: {
+    if (in.imm <= M_CLZ32) {
+      double x = toNumber(top());
+      if (in.imm == M_SQRT)
+        top() = fromNum(std::sqrt(x));
+      else if (in.imm == M_ABS)
+        top() = fromNum(std::fabs(x));
+      else if (in.imm == M_FLOOR)
+        top() = fromNum(std::floor(x));
+      else if (in.imm == M_CEIL)
+        top() = fromNum(std::ceil(x));
+      else if (in.imm == M_FROUND)
+        top() = fromNum((double)(float)x);
+      else {
+        uint32_t u = (uint32_t)toInt32(top());
+        top() = fromNum((double)(u == 0 ? 32 : __builtin_clz(u)));
+      }
+    } else {
+      JSVal bv = pop(), av = top();
+      if (in.imm == M_IMUL) {
+        top() = fromNum((double)(int32_t)((uint32_t)toInt32(av) * (uint32_t)toInt32(bv)));
+      } else {
+        double a = toNumber(av), b = toNumber(bv);
+        top() = fromNum((std::isnan(a) || std::isnan(b)) ? std::nan("") : (in.imm == M_MIN ? std::fmin(a, b) : std::fmax(a, b)));
+      }
+    }
+    break;
+  }
+  case BcOp::GetKeys: top() = js_get_keys(this, top()); break;
+  case BcOp::IterStart: top() = js_iter_start(this, top()); break;
+  case BcOp::IterLen: top() = js_iter_len(top()); break;
+  case BcOp::GetIter: top() = js_get_iter(this, top(), in.imm); break;
+  case BcOp::DirectEval: {
+    JSVal args2[2];
+    args2[1] = pop();
+    args2[0] = pop();
+    JSVal* lptr = isGen ? gp->locals.data() : &vstack[locBase];
+    push(js_direct_eval(this, cl, thisVal, lptr, in.imm, args2));
+    break;
+  }
+  case BcOp::IterTrack: js_iter_track(this, pop(), in.imm); break;
+  case BcOp::WithObj: top() = js_with_obj(this, top()); break;
+  case BcOp::WithHas: top() = js_with_has(this, top(), in.imm); break;
+  case BcOp::SliceRest: top() = js_slice_rest(this, top(), in.imm); break;
+  case BcOp::ObjRest: top() = js_obj_rest(this, top(), proto, in.imm); break;
+  case BcOp::CopyProps: {
+    JSVal src = pop();
+    top() = js_copy_props(this, top(), src);
+    break;
+  }
+  case BcOp::DefAccessor: {
+    JSVal fn = pop();
+    top() = js_def_accessor(this, top(), in.imm, fn, in.aux);
+    break;
+  }
+  case BcOp::DefAccessorDyn: {
+    JSVal fn = pop(), key = pop();
+    top() = js_def_accessor_dyn(this, top(), key, fn, in.imm);
+    break;
+  }
+  case BcOp::DynImport: top() = js_dyn_import(this, top()); break;
+  case BcOp::GetPriv: top() = js_get_priv(this, top(), in.imm); break;
+  case BcOp::SetPriv: {
+    JSVal v = pop();
+    top() = js_set_priv(this, top(), in.imm, v, in.aux);
+    break;
+  }
+  case BcOp::HasPriv: top() = js_has_priv(this, top(), in.imm); break;
+  case BcOp::NewRegex: push(js_new_regex(this, proto, in.imm)); break;
+  case BcOp::ToStr: top() = js_tostr(this, top()); break;
+  case BcOp::Concat:
+    push(withArgs(in.imm, [&](JSVal* p) { return js_concat(this, in.imm, p); }));
+    break;
+  default: break;
+  }
+}
+
 template <bool IsGen>
 JSVal JSRuntime::execBytecode(JSClosure* cl, JSVal thisVal, const JSVal* args, u32 argc, JSObject* genObj, JSGenObj* gp,
                               ErrFrame* genEf, size_t locBase, size_t stBase, size_t savedTop) {
@@ -24839,40 +24971,12 @@ JSVal JSRuntime::execBytecode(JSClosure* cl, JSVal thisVal, const JSVal* args, u
     case BcOp::Jmp: {
       u32 tgt = in.imm;
       if constexpr (!IsGen) {
-        if (tgt < pc)
+        if (tgt < pc) {
           proto->totalBackedges++;
-        if (tgt < pc && vtop == stBase && jitEnabled && !proto->hasTry) {
-          auto it = proto->osrEntries.find(tgt);
-          if (it == proto->osrEntries.end() && !proto->osrTried.count(tgt)) {
-            if (proto->osrThresh == 0) {
-              if (proto->id == 0) {
-                proto->osrThresh = 2048u;
-              } else {
-                u32 callHeavy = 0;
-                for (const BcInst& bi : proto->code)
-                  if (bi.op == BcOp::NewObj || bi.op == BcOp::NewArr || bi.op == BcOp::Concat ||
-                      bi.op == BcOp::IterStart || bi.op == BcOp::CallMethod || bi.op == BcOp::CallVal ||
-                      bi.op == BcOp::Construct)
-                    callHeavy++;
-                u32 extra = proto->code.size() > 160 ? (u32)(proto->code.size() - 160) * (callHeavy >= 8 ? 32u : 2u) : 0u;
-                proto->osrThresh = 256u + extra;
-              }
-            }
-            if (++proto->backedgeHits[tgt] >= proto->osrThresh) {
-              proto->osrTried.insert(tgt);
-              jitCompileBatch(proto, tgt);
-              it = proto->osrEntries.find(tgt);
-            }
-          }
-          if (it != proto->osrEntries.end()) {
-            std::vector<JSVal> locCopy(vstack.begin() + (ptrdiff_t)locBase,
-                                       vstack.begin() + (ptrdiff_t)(locBase + proto->nlocals));
-            GcFrame gf{gcTop, locCopy.data(), locCopy.size()};
-            gcTop = &gf;
-            JSVal rv = it->second(this, cl, thisVal, locCopy.data());
-            gcTop = gf.prev;
-            vtop = savedTop;
-            return rv;
+          if (vtop == stBase && jitEnabled && !proto->hasTry) {
+            JSVal osrRes;
+            if (tryOsrJump(proto, cl, thisVal, locBase, savedTop, tgt, osrRes))
+              return osrRes;
           }
         }
       }
@@ -24936,16 +25040,10 @@ JSVal JSRuntime::execBytecode(JSClosure* cl, JSVal thisVal, const JSVal* args, u
     case BcOp::NewArr:
       push(withArgs(in.imm, 0, [&](JSVal* p) { return js_new_arr(this, in.imm, p); }));
       break;
-    case BcOp::NewTyped: top() = js_new_typed(this, in.imm, top()); break;
     case BcOp::Closure: {
       JSProto* sub = proto->subProtos[in.imm];
       JSVal* lptr = IsGen ? gp->locals.data() : &vstack[locBase];
       push(js_closure(this, cl, sub, lptr));
-      break;
-    }
-    case BcOp::SetClassProto: {
-      JSVal base = pop(), ctor = pop();
-      push(js_set_class_proto(this, ctor, base));
       break;
     }
     case BcOp::GetProp:
@@ -24957,7 +25055,6 @@ JSVal JSRuntime::execBytecode(JSClosure* cl, JSVal thisVal, const JSVal* args, u
       top() = v;
       break;
     }
-    case BcOp::DelProp: top() = delProp(top(), in.imm, in.aux != 0); break;
     case BcOp::GetElem: {
       JSVal idx = pop();
       top() = getElem(top(), idx, &proto->elemICs[in.imm]);
@@ -24969,16 +25066,6 @@ JSVal JSRuntime::execBytecode(JSClosure* cl, JSVal thisVal, const JSVal* args, u
       top() = v;
       break;
     }
-    case BcOp::DelElem: {
-      JSVal idx = pop();
-      top() = delElem(top(), idx, in.imm != 0);
-      break;
-    }
-    case BcOp::GetSuperProp: push(js_get_super_prop(this, cl, thisVal, in.imm)); break;
-    case BcOp::GetSuperElem: top() = js_get_super_elem(this, cl, thisVal, top()); break;
-    case BcOp::SetHomeObj: js_set_home_obj(this, peek(in.imm), top()); break;
-    case BcOp::MakeArguments: localRef(in.imm) = js_make_arguments(this, args, argc); break;
-    case BcOp::GetNewTarget: push(js_get_new_target(this, cl)); break;
     case BcOp::CallVal: {
       u32 n = in.aux;
       JSVal callee = peek(n + 1);
@@ -25000,105 +25087,11 @@ JSVal JSRuntime::execBytecode(JSClosure* cl, JSVal thisVal, const JSVal* args, u
       push(withArgs(n, 1, [&](JSVal* p) { return construct(ctor, p, n); }));
       break;
     }
-    case BcOp::CallSuper: {
-      u32 n = in.imm;
-      JSVal curNT = pop();
-      push(withArgs(n, 0, [&](JSVal* p) { return js_call_super(this, cl, thisVal, n, p, curNT); }));
-      break;
-    }
-    case BcOp::CallSpread: {
-      if (in.imm == 3) {
-        JSVal curNT = pop(), argArr = pop(), tv = pop();
-        push(js_call_super_spread(this, cl, tv, argArr, curNT));
-      } else {
-        JSVal argArr = pop(), tv = pop(), callee = pop();
-        push(js_call_spread(this, in.imm, callee, tv, argArr));
-      }
-      break;
-    }
-    case BcOp::CollectRest:
-      localRef(in.aux) = js_collect_rest(this, args, argc, in.imm);
-      break;
     case BcOp::ArrPush: {
       JSVal v = pop();
       top() = js_arr_push(this, top(), v);
       break;
     }
-    case BcOp::Math: {
-      if (in.imm <= M_CLZ32) {
-        double x = toNumber(top());
-        if (in.imm == M_SQRT)
-          top() = fromNum(std::sqrt(x));
-        else if (in.imm == M_ABS)
-          top() = fromNum(std::fabs(x));
-        else if (in.imm == M_FLOOR)
-          top() = fromNum(std::floor(x));
-        else if (in.imm == M_CEIL)
-          top() = fromNum(std::ceil(x));
-        else if (in.imm == M_FROUND)
-          top() = fromNum((double)(float)x);
-        else {
-          uint32_t u = (uint32_t)toInt32(top());
-          top() = fromNum((double)(u == 0 ? 32 : __builtin_clz(u)));
-        }
-      } else {
-        JSVal bv = pop(), av = top();
-        if (in.imm == M_IMUL) {
-          top() = fromNum((double)(int32_t)((uint32_t)toInt32(av) * (uint32_t)toInt32(bv)));
-        } else {
-          double a = toNumber(av), b = toNumber(bv);
-          top() = fromNum((std::isnan(a) || std::isnan(b)) ? std::nan("") : (in.imm == M_MIN ? std::fmin(a, b) : std::fmax(a, b)));
-        }
-      }
-      break;
-    }
-    case BcOp::GetKeys: top() = js_get_keys(this, top()); break;
-    case BcOp::IterStart: top() = js_iter_start(this, top()); break;
-    case BcOp::IterLen: top() = js_iter_len(top()); break;
-    case BcOp::GetIter: top() = js_get_iter(this, top(), in.imm); break;
-    case BcOp::DirectEval: {
-      JSVal args2[2];
-      args2[1] = pop();
-      args2[0] = pop();
-      JSVal* lptr = IsGen ? gp->locals.data() : &vstack[locBase];
-      push(js_direct_eval(this, cl, thisVal, lptr, in.imm, args2));
-      break;
-    }
-    case BcOp::IterTrack: js_iter_track(this, pop(), in.imm); break;
-    case BcOp::WithObj: top() = js_with_obj(this, top()); break;
-    case BcOp::WithHas: top() = js_with_has(this, top(), in.imm); break;
-    case BcOp::SliceRest: top() = js_slice_rest(this, top(), in.imm); break;
-    case BcOp::ObjRest: top() = js_obj_rest(this, top(), proto, in.imm); break;
-    case BcOp::CopyProps: {
-      JSVal src = pop();
-      top() = js_copy_props(this, top(), src);
-      break;
-    }
-    case BcOp::DefAccessor: {
-      JSVal fn = pop();
-      top() = js_def_accessor(this, top(), in.imm, fn, in.aux);
-      break;
-    }
-    case BcOp::DefAccessorDyn: {
-      JSVal fn = pop(), key = pop();
-      top() = js_def_accessor_dyn(this, top(), key, fn, in.imm);
-      break;
-    }
-    case BcOp::DynImport:
-      top() = js_dyn_import(this, top());
-      break;
-    case BcOp::GetPriv: top() = js_get_priv(this, top(), in.imm); break;
-    case BcOp::SetPriv: {
-      JSVal v = pop();
-      top() = js_set_priv(this, top(), in.imm, v, in.aux);
-      break;
-    }
-    case BcOp::HasPriv: top() = js_has_priv(this, top(), in.imm); break;
-    case BcOp::NewRegex: push(js_new_regex(this, proto, in.imm)); break;
-    case BcOp::ToStr: top() = js_tostr(this, top()); break;
-    case BcOp::Concat:
-      push(withArgs(in.imm, 0, [&](JSVal* p) { return js_concat(this, in.imm, p); }));
-      break;
     case BcOp::Yield:
       if constexpr (IsGen) {
         JSVal yv = pop();
@@ -25160,6 +25153,9 @@ JSVal JSRuntime::execBytecode(JSClosure* cl, JSVal thisVal, const JSVal* args, u
         return rv;
       }
     }
+    default:
+      execColdOp(IsGen, gp, locBase, cl, thisVal, args, argc, in);
+      break;
     }
   }
   if constexpr (IsGen) {
@@ -25688,7 +25684,7 @@ struct JitLower {
   const std::unordered_map<JSProto*, u32>& numFuncs;
   const std::unordered_map<JSProto*, u32>& extJitSyms;
   const std::unordered_map<JSProto*, bool>& noShapeMut;
-  bool usedUnboxedLoop = false, usedFloatUnboxedLoop = false;
+  bool usedUnboxedLoop = false, usedFloatUnboxedLoop = false, usedObjArrayLoop = false;
 
   // Disjoint TBAA classes for JS VM heap/runtime structures (safe under strictAlias=1)
   enum JsTbaa : u8 {
@@ -25880,37 +25876,28 @@ struct JitLower {
     return h[id] = f->index;
   }
 
-  [[gnu::noinline]] static Inst* kW(IRFunc* f, Block* b, i64 v) { return f->emitConstEnd(b, v, IT_W); }
-  [[gnu::noinline]] static Inst* kF(IRFunc* f, Block* b, double d) { return f->emitConstEnd(b, (i64)vmF64Bits(d), IT_F64); }
-  [[gnu::noinline]] static Inst* un(IRFunc* f, Block* b, Op op, u8 ty, Inst* a) { return f->emitEnd(b, op, ty, IRFunc::zeroLoc, a); }
-  [[gnu::noinline]] static Inst* bin(IRFunc* f, Block* b, Op op, u8 ty, Inst* a, Inst* y) { return f->emitEnd(b, op, ty, IRFunc::zeroLoc, a, y); }
-  [[gnu::noinline]] static Inst* ld(IRFunc* f, Block* b, Inst* p, u8 ty = IT_W, u8 sz = 8, bool sgn = false, u8 tc = TC_ANY) {
-    Inst* l = un(f, b, Op::Load, ty, p);
-    l->size = sz;
-    l->sign = sgn;
-    l->tc = tc;
-    return l;
+  // Delegate IR emission to shared VmIRBuilder (vm_jit.h)
+  static inline Inst* kW(IRFunc* f, Block* b, i64 v) { return VmIRBuilder{f}.cW(b, v); }
+  static inline Inst* kF(IRFunc* f, Block* b, double d) { return VmIRBuilder{f}.cF(b, d); }
+  static inline Inst* un(IRFunc* f, Block* b, Op op, u8 ty, Inst* a) { return VmIRBuilder{f}.un(b, op, ty, a); }
+  static inline Inst* bin(IRFunc* f, Block* b, Op op, u8 ty, Inst* a, Inst* y) { return VmIRBuilder{f}.bin(b, op, ty, a, y); }
+  static inline Inst* ld(IRFunc* f, Block* b, Inst* p, u8 ty = IT_W, u8 sz = 8, bool sgn = false, u8 tc = TC_ANY) {
+    return VmIRBuilder{f}.ld(b, p, ty, tc, sz, sgn);
   }
-  [[gnu::noinline]] static void st(IRFunc* f, Block* b, Inst* p, Inst* v, u8 sz = 8, u8 tc = TC_ANY) {
-    Inst* s = bin(f, b, Op::Store, IT_VOID, p, v);
-    s->size = sz;
-    s->tc = tc;
+  static inline void st(IRFunc* f, Block* b, Inst* p, Inst* v, u8 sz = 8, u8 tc = TC_ANY) {
+    VmIRBuilder{f}.st(b, p, v, tc, sz);
   }
-  [[gnu::noinline]] static Inst* ldOff(IRFunc* f, Block* b, Inst* p, i64 off, u8 ty = IT_W, u8 sz = 8, bool sgn = false, u8 tc = TC_ANY) {
-    return ld(f, b, bin(f, b, Op::Add, IT_W, p, kW(f, b, off)), ty, sz, sgn, tc);
+  static inline Inst* ldOff(IRFunc* f, Block* b, Inst* p, i64 off, u8 ty = IT_W, u8 sz = 8, bool sgn = false, u8 tc = TC_ANY) {
+    return VmIRBuilder{f}.ldOff(b, p, off, ty, tc, sz, sgn);
   }
-  [[gnu::noinline]] static void stOff(IRFunc* f, Block* b, Inst* p, i64 off, Inst* v, u8 sz = 8, u8 tc = TC_ANY) {
-    st(f, b, bin(f, b, Op::Add, IT_W, p, kW(f, b, off)), v, sz, tc);
+  static inline void stOff(IRFunc* f, Block* b, Inst* p, i64 off, Inst* v, u8 sz = 8, u8 tc = TC_ANY) {
+    VmIRBuilder{f}.stOff(b, p, off, v, tc, sz);
   }
-  [[gnu::noinline]] static Inst* condBr(IRFunc* f, Block* from, Inst* c, Block* t, Block* e, u32 prob = 0) {
-    return vmEmitCondBrProb(f, from, c, t, e, prob);
+  static inline Inst* condBr(IRFunc* f, Block* from, Inst* c, Block* t, Block* e, u32 prob = 0) {
+    return VmIRBuilder{f}.condBr(from, c, t, e, prob);
   }
-  [[gnu::noinline]] static Inst* callH(IRFunc* f, Block* b, u32 idx, std::initializer_list<Inst*> args, u8 retTy = IT_W) {
-    Inst* c = f->emitEnd(b, Op::Call, retTy);
-    c->imm = idx;
-    for (Inst* a : args)
-      addArg(c, a);
-    return c;
+  static inline Inst* callH(IRFunc* f, Block* b, u32 idx, std::initializer_list<Inst*> args, u8 retTy = IT_W) {
+    return VmIRBuilder{f}.call(b, idx, retTy, args);
   }
   enum MathNat : u8 { MN_NONE = 0,
                       MN_SQRT,
@@ -29072,7 +29059,11 @@ struct JitLower {
       promSlots[sl] = mkEntrySlot(f);
 
     // O(n) pre-validation pass over arr[kStart..endEx-1]: proves EVERY element has TAG_OBJ,
-    // exact elemShape, and OBJ_SLOW_SET == 0 BEFORE any mutation!
+    // exact elemShape, and OBJ_SLOW_SET == 0 BEFORE any mutation! When j > i always and
+    // outer fields are promoted across writes, also prove pairwise distinctness in the
+    // preheader so the hot inner j-loop is a single branch-free block with no alias duplicate!
+    bool needPromAlias = !outerFieldSlots.empty() && (outerWritten || innerWritten);
+    bool precheckDistinct = needPromAlias && jInitFromI && jInitOff >= 1;
     Inst* chkStart = jInitFromI ? ivI : kW(f, cur, 0);
     Inst* chkSlot = mkEntrySlot(f);
     st(f, cur, chkSlot, chkStart, 8, TC_LOCAL_W);
@@ -29090,7 +29081,21 @@ struct JitLower {
       cok = bin(f, chkOk, Op::And, IT_W, cok, bin(f, chkOk, Op::Eq, IT_W, bin(f, chkOk, Op::And, IT_W, fl, kW(f, chkOk, OBJ_SLOW_SET)), kW(f, chkOk, 0)));
     }
     Block* chkStep = f->newBlock(nullptr);
-    condBr(f, chkOk, cok, chkStep, genHdr, 999);
+    if (precheckDistinct) {
+      Inst* dupSlot = mkEntrySlot(f);
+      Block *dInit = f->newBlock(nullptr), *dHdr = f->newBlock(nullptr), *dBody = f->newBlock(nullptr), *dNext = f->newBlock(nullptr);
+      condBr(f, chkOk, cok, dInit, genHdr, 999);
+      st(f, dInit, dupSlot, chkStart, 8, TC_LOCAL_W);
+      irEmitBr(f, dInit, dHdr, IRFunc::zeroLoc);
+      Inst* dm = ld(f, dHdr, dupSlot, IT_W, 8, false, TC_LOCAL_W);
+      condBr(f, dHdr, bin(f, dHdr, Op::LtS, IT_W, dm, ck), dBody, chkStep, 900);
+      Inst* mv = ld(f, dBody, bin(f, dBody, Op::Add, IT_W, arrData, bin(f, dBody, Op::Shl, IT_W, dm, kW(f, dBody, 3))), IT_W, 8, false, TC_ARR_DATA);
+      condBr(f, dBody, bin(f, dBody, Op::Ne, IT_W, mv, cv), dNext, genHdr, 999);
+      st(f, dNext, dupSlot, bin(f, dNext, Op::Add, IT_W, dm, kW(f, dNext, 1)), 8, TC_LOCAL_W);
+      irEmitBr(f, dNext, dHdr, IRFunc::zeroLoc);
+    } else {
+      condBr(f, chkOk, cok, chkStep, genHdr, 999);
+    }
     st(f, chkStep, chkSlot, bin(f, chkStep, Op::Add, IT_W, ck, kW(f, chkStep, 1)), 8, TC_LOCAL_W);
     irEmitBr(f, chkStep, chkHdr, IRFunc::zeroLoc);
 
@@ -29281,7 +29286,7 @@ struct JitLower {
       }
     };
 
-    if (!outerFieldSlots.empty() && (outerWritten || innerWritten)) {
+    if (needPromAlias && !precheckDistinct) {
       Block *fastJ = f->newBlock(nullptr), *aliasJ = f->newBlock(nullptr);
       condBr(f, jBody, bin(f, jBody, Op::Ne, IT_W, bjPtr, biPtr), fastJ, aliasJ, 999);
       emitInner(fastJ, true);
@@ -29974,6 +29979,7 @@ struct JitLower {
     std::vector<u8> hoistedTaKind(jf->nlocals, 0x7f);
     std::vector<Inst*> arrDataSlots(jf->nlocals, nullptr), arrLenSlots(jf->nlocals, nullptr);
     std::vector<bool> hoistedArr(jf->nlocals, false), hoistedArrWr(jf->nlocals, false);
+    std::vector<u32> locElemHint(jf->nlocals, IC_UNINIT);
     std::vector<u32> hoistedArrList;
     for (u32 i = 0; i < jf->nlocals; i++) {
       localPtrs[i] = mkSlot(8);
@@ -30100,10 +30106,12 @@ struct JitLower {
         fastLoopRanges.push_back({loopAt[pc]->headerPc, loopAt[pc]->endPc});
       } else if (tryEmitNestedObjArrayLoop(jf, f, *loopAt[pc], preB, bbAt[pc], bbAt[loopAt[pc]->endPc], localPtrs, numLoc, intLoc, &lastValObjArr)) {
         usedUnboxedLoop = true;
+        usedObjArrayLoop = true;
         coveredRanges.push_back({loopAt[pc]->bodyPc, loopAt[pc]->stepPc});
         fastLoopRanges.push_back({loopAt[pc]->headerPc, loopAt[pc]->endPc});
       } else if (tryEmitObjArrayLoop(jf, f, *loopAt[pc], preB, bbAt[pc], bbAt[loopAt[pc]->endPc], localPtrs, numLoc, intLoc, canReuseValObjArr(pc))) {
         usedUnboxedLoop = true;
+        usedObjArrayLoop = true;
         fastLoopRanges.push_back({loopAt[pc]->headerPc, loopAt[pc]->endPc});
       } else
         irEmitBr(f, preB, bbAt[pc], IRFunc::zeroLoc);
@@ -30198,6 +30206,8 @@ struct JitLower {
         if (!isInv)
           continue;
         u32 hk = hoistObs[i];
+        if (hk == TA_F64 || hk == TA_I32 || hk == TA_U8 || hk == TA_F32 || hk == TA_U32 || hk == EK_ARR)
+          locElemHint[i] = hk;
         if (hk == TA_F64 || hk == TA_I32 || hk == TA_U8 || hk == TA_F32 || hk == TA_U32) {
           hoistedTaKind[i] = (u8)hk;
           taDataSlots[i] = mkSlot(8);
@@ -30558,6 +30568,8 @@ struct JitLower {
           if (needsFastGc && !deferGcFrame) {
             stOff(f, bHoistSlow, gcFrameSlot, (i64)offsetof(GcFrame, count), kW(f, bHoistSlow, rr), 8, TC_GC_STATE);
             slowRv = callH(f, bHoistSlow, getH(H_CALLINTERP), {rtA, clA, thisA, argBuf, kW(f, bHoistSlow, jf->nparams)});
+          } else if (rr == 0) {
+            slowRv = callH(f, bHoistSlow, getH(H_CALLINTERP), {rtA, clA, thisA, argBuf, kW(f, bHoistSlow, jf->nparams)});
           } else {
             Inst* gcTopAddr = kW(f, bHoistSlow, (i64)(uintptr_t)&rt.gcTop);
             Inst* prev = ld(f, bHoistSlow, gcTopAddr, IT_W, 8, false, TC_GC_STATE);
@@ -30740,6 +30752,8 @@ struct JitLower {
           return callH(f, b, hIdx, args, retTy);
         }
         u32 r = fillRoots(b, keepVst, extraVals);
+        if (r == 0)
+          return callH(f, b, hIdx, args, retTy);
         Inst* gcTopAddr = kW(f, b, (i64)(uintptr_t)&rt.gcTop);
         Inst* prev = ld(f, b, gcTopAddr, IT_W, 8, false, TC_GC_STATE);
         stOff(f, b, gcFrameSlot, (i64)offsetof(GcFrame, prev), prev, 8, TC_GC_STATE);
@@ -30839,6 +30853,8 @@ struct JitLower {
             return;
           }
           u32 r = fillRoots(hit, keepVst);
+          if (r == 0)
+            return;
           gcTopAddr = kW(f, hit, (i64)(uintptr_t)&rt.gcTop);
           prevGc = ld(f, hit, gcTopAddr, IT_W, 8, false, TC_GC_STATE);
           stOff(f, hit, gcFrameSlot, (i64)offsetof(GcFrame, prev), prevGc, 8, TC_GC_STATE);
@@ -31950,7 +31966,7 @@ struct JitLower {
             locHas[in.imm] = 1;
             vst.push_back(it);
           } else {
-            int srcL = (taDataSlots[in.imm] || hoistedArr[in.imm]) ? (int)in.imm : -1;
+            int srcL = (taDataSlots[in.imm] || hoistedArr[in.imm] || locElemHint[in.imm] != IC_UNINIT) ? (int)in.imm : -1;
             int oSrc = (in.imm < jf->nparams && hoistedObjPtr[in.imm]) ? (int)in.imm : -1;
             VItem it{ld(f, cur, localPtrs[in.imm], IT_W, 8, false, TC_LOCAL_W), VK_ANY, taLoc[in.imm], nullptr, srcL, BM_NONE, oSrc};
             locCache[in.imm] = it;
@@ -31991,7 +32007,7 @@ struct JitLower {
               bbArrLen[in.imm] = nullptr;
               bbArrData[in.imm] = nullptr;
             }
-            int srcL = (taDataSlots[in.imm] || hoistedArr[in.imm]) ? (int)in.imm : -1;
+            int srcL = (taDataSlots[in.imm] || hoistedArr[in.imm] || locElemHint[in.imm] != IC_UNINIT) ? (int)in.imm : -1;
             if (srcL < 0 && (sv.kind == VK_NUM || sv.kind == VK_INT || sv.kind == VK_BOOL))
               locCache[in.imm] = {sv.val, sv.kind, taLoc[in.imm], nullptr, -1};
             else
@@ -32083,6 +32099,21 @@ struct JitLower {
               vst.back() = {f->emitEnd(cur, Op::Select, IT_W, IRFunc::zeroLoc, c, kW(f, cur, (i64)JS_TRUE), kW(f, cur, (i64)JS_FALSE)), VK_BOOL, 0x7f, c};
               break;
             }
+          }
+          // Integer add/sub for VK_INT_UNDEF directly stored to an intLoc (e.g., `let j = q1 - 1` in fannkuch!)
+          if ((va.kind == VK_INT || va.kind == VK_INT_UNDEF) && (vb.kind == VK_INT || vb.kind == VK_INT_UNDEF) &&
+              (sub == B_ADD || sub == B_SUB) && pc + 1 < n && !leader[pc + 1] &&
+              code[pc + 1].op == BcOp::StoreLocal && intLoc[code[pc + 1].imm] != IL_NONE) {
+            Inst* ca = isNumChk(cur, va);
+            Inst* cb = isNumChk(cur, vb);
+            Inst* ichk = (ca && cb) ? bin(f, cur, Op::And, IT_W, ca, cb) : (ca ? ca : cb);
+            vst.back() = {fastSlow(
+                              f, cur, ichk,
+                              [&](Block*& bl) { return bin(f, bl, sub == B_ADD ? Op::Add : Op::Sub, IT_W, va.val, vb.val); },
+                              [&](Block*& bl) { return kW(f, bl, 0); },
+                              999, IT_W),
+                          VK_INT};
+            break;
           }
           // Since low 32 bits of JS_UNDEF == 0 == ToInt32(undefined), VK_INT_UNDEF works directly in 32-bit bitwise/shift!
           if ((va.kind == VK_INT || va.kind == VK_INT_UNDEF) && (vb.kind == VK_INT || vb.kind == VK_INT_UNDEF) &&
@@ -32768,10 +32799,14 @@ struct JitLower {
           u8 hintTa = rawTa & 0x7f;
           u32 k = hintTa <= TA_U32                                    ? (u32)hintTa
                   : (taSrc >= 0 && hoistedTaKind[(u32)taSrc] != 0x7f) ? (u32)hoistedTaKind[(u32)taSrc]
-                                                                      : eic->kind;
+                  : (eic->kind == IC_UNINIT && taSrc >= 0 && locElemHint[(u32)taSrc] != IC_UNINIT)
+                      ? locElemHint[(u32)taSrc]
+                      : eic->kind;
           bool useHoistTa = !provenTa && taSrc >= 0 && hoistedTaKind[(u32)taSrc] == k;
           bool useHoistArr = !provenTa && !useHoistTa && taSrc >= 0 && hoistedArr[(u32)taSrc] &&
-                             k == EK_ARR && (!isSet || hoistedArrWr[(u32)taSrc]);
+                             (k == EK_ARR || k == IC_UNINIT) && (!isSet || hoistedArrWr[(u32)taSrc]);
+          if (useHoistArr && k == IC_UNINIT)
+            k = EK_ARR;
           Inst* obj = asBoxed(cur, vst.back());
           if (coldFb) {
             if (isSet) {
@@ -34746,7 +34781,7 @@ bool JSRuntime::jitCompileBatch(JSProto* root, u32 osrPc) {
       continue;
     bool genF = (i == 0 && isGenRoot);
     jl.lowerFunc(p, M.funcs[be.fastIdx], be.fixedArity, be.canAlloc, be.hasOsrParam ? osrPc : UINT32_MAX, be.hasOsrParam, nullptr, genF);
-    if (!genF && p->id > 0 && (i == 0 || !be.fixedArity || p->hasLoops)) {
+    if (!genF && p->id > 0 && (i == 0 || !be.fixedArity || p->hasLoops || (!p->jitEntry && !be.hasOsrParam && batch.size() <= 3 && !p->upvalDescs.empty()))) {
       std::string en = "js_e_" + std::to_string(i);
       std::string fnName = (be.fixedArity && !be.hasOsrParam && M.funcs[be.fastIdx]->exported) ? ("js_f_" + std::to_string(i)) : "";
       if (be.fixedArity)
@@ -34789,24 +34824,27 @@ bool JSRuntime::jitCompileBatch(JSProto* root, u32 osrPc) {
     if (nb > maxFuncBlocks)
       maxFuncBlocks = nb;
   }
-  // Three-tier JIT optimization: compact batches get full -O2; medium unboxed-loop batches
-  // (benchSor, benchSparse, fannkuch) get -O2 with bounded unroll=2 (keeping SIMD/LICM/GVN
-  // without 4x unroll compile bloat); large non-unboxed call graphs get -O2 -Os with
-  // loop/SLP vectorization disabled; huge/decision-tree batches use -O1.
+  // Three-tier JIT optimization: compact batches (including float-unboxed loops like benchSor
+  // that need loop scalar replacement) get -O2; medium unboxed-loop batches get -O2 -Os;
+  // large non-unboxed call graphs get -O2 -Os with unroll/vec/SLP disabled; huge batches use -O1.
   if (isDecisionTree) {
     opt.optLevel = 1;
     opt.optSize = 0;
-  } else if (totalBlocks <= (jl.usedFloatUnboxedLoop ? 115u : (jl.usedUnboxedLoop ? 80u : 120u))) {
+  } else if (totalBlocks <= (jl.usedFloatUnboxedLoop ? 124u : (jl.usedUnboxedLoop ? 80u : 120u))) {
     opt.optLevel = 2;
     opt.optSize = 0;
-    if (jl.usedUnboxedLoop && totalBlocks > 80u) {
+    if (jl.usedUnboxedLoop && maxFuncBlocks >= 65u) {
       opt.unroll = 0;
       opt.noSlp = true;
+      opt.noLoopVec = true;
+    } else if (jl.usedObjArrayLoop && !jl.usedFloatUnboxedLoop) {
       opt.noLoopVec = true;
     }
   } else if (totalBlocks <= (jl.usedUnboxedLoop ? 400u : 1000u) && maxFuncBlocks <= 260u) {
     opt.optLevel = 2;
     opt.optSize = 1;
+    if (!jl.usedUnboxedLoop && !jl.usedFloatUnboxedLoop)
+      opt.unroll = 0;
   } else {
     opt.optLevel = 1;
     opt.optSize = 0;
@@ -36099,7 +36137,7 @@ async function run_round4_async() {
 }
 )JS";
 
-static int runSelfTestBench(bool dumpIr, bool verifyIr) {
+[[gnu::noinline, gnu::cold]] static int runSelfTestBench(bool dumpIr, bool verifyIr) {
   JSRuntime rt;
   rt.verifyIr = verifyIr;
   rt.dumpIr = dumpIr;
