@@ -103,10 +103,9 @@ fn i64 script(*u8 buf, i64 size, *u8 path, **u8 argv, **u8 envp, isize depth, bo
         av.push(option.c());
     }
     av.push(path);
-    if argv != null && argv[0] != null {
+    if (argv != null && argv[0] != null)
         for (isize i = 1; argv[i] != null; i += 1)
             av.push(argv[i]);
-    }
     av.push(null);
     if (replace)
         return exec_depth(interp.c(), av.data(), envp, depth + 1);
@@ -270,8 +269,8 @@ fn u64 spawn_stdio(i64 input, i64 output, i64 error) {
     flags
 }
 
-fn i64 launch(*u8 path, **u8 argv, u32 input, i64 output = 1, i64 error = -1,
-        u32 flags = 0, isize depth = 0) {
+fn i64 launch(*u8 path, **u8 argv, u32 input, i64 output = 1, i64 error = -1, u32 flags = 0,
+        isize depth = 0) {
     if (path == null)
         return -22;
     [128]u8 full;
@@ -318,7 +317,8 @@ fn i64 launch(*u8 path, **u8 argv, u32 input, i64 output = 1, i64 error = -1,
         return -5;
     }
     if (elf_buf[0] == '#' && elf_buf[1] == '!')
-        return script(elf_buf, total, resolved, argv, null, depth, false, input, output, error, flags);
+        return script(elf_buf, total, resolved, argv, null, depth, false, input, output, error,
+            flags);
     if total < 52 {
         free(elf_buf);
         return -8;

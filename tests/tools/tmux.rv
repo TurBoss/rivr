@@ -971,7 +971,7 @@ fn history_key(*Pane p, u8 ch) {
         return;
     }
     if state == 2 {
-        if ch == '5' || ch == '6' {
+        if ch == '1' || ch == '4' || ch == '5' || ch == '6' || ch == '7' || ch == '8' {
             p.key_state = ch;
             return;
         }
@@ -985,10 +985,16 @@ fn history_key(*Pane p, u8 ch) {
             ch = 'G';
         else
             return;
-    } else if state == '5' || state == '6' {
+    } else if state == '1' || state == '4' || state == '5' || state == '6' || state == '7' ||
+            state == '8' {
         if (ch != '~')
             return;
-        ch = if (state == '5') 'b' else 'f';
+        if (state == '1' || state == '7')
+            ch = 'g';
+        else if (state == '4' || state == '8')
+            ch = 'G';
+        else
+            ch = if (state == '5') 'b' else 'f';
     }
     isize page = max(1, p.rows - 1);
     if (ch == 'k')
@@ -1050,8 +1056,9 @@ fn mux_handle_key(*Mux m, u8 ch) {
             if m.relay >= 0 {
                 write_all(m.control, "detach", 6);
                 m.connection = 1;
-            } else
+            } else {
                 m.running = false;
+            }
         }
         return;
     }
@@ -1175,7 +1182,7 @@ fn isize attach(*u8 name) {
                 i64 r = read(fds[i].fd as i64, &buf[0], sizeof(buf) as i64);
                 if (r == -EINTR || r == -EAGAIN)
                     continue;
-                if (r <= 0 || !write_all(if (i == 0) fd else stdout, &buf[0], r as isize)) {
+                if r <= 0 || !write_all(if (i == 0) fd else stdout, &buf[0], r as isize) {
                     active = false;
                     break;
                 }
@@ -1219,9 +1226,8 @@ fn bool update_client(*Mux m) {
 }
 
 fn print_help() {
-    if SESSION_RELAY {
+    if (SESSION_RELAY)
         printf("Sessions: new [-d] [-s name] | ls | attach [-t name] | kill-session [-t name]\n");
-    }
     printf("Usage: tmux [-V] [-h] [new|new-session] [-s session] [-n window] [-x cols] [-y rows] [cmd...]\n");
     printf("Scrollback: Ctrl-b [  arrows or j/k  PgUp/PgDn  g/G oldest/newest  q return\n");
     printf("Prefix: Ctrl-b  c new  n/p/0-9 window  \"/%% split  o pane  x/& close  d detach\n");
@@ -1276,9 +1282,10 @@ fn isize main(isize argc, **u8 argv) {
             return 0;
         }
         if arg.eq_c("-s") || ((resume || stop) && arg.eq_c("-t")) {
+            u8 opt = if (arg.eq_c("-t")) 't' else 's';
             i += 1;
             if i >= argc {
-                fprintf(stderr, "tmux: option requires an argument -- 's'\n");
+                fprintf(stderr, "tmux: option requires an argument -- '%c'\n", opt);
                 return 1;
             }
             m.session.clear();
@@ -1487,10 +1494,21 @@ fn isize main(isize argc, **u8 argv) {
                             break;
                         mux_handle_key(&m, buf[k]);
                     }
-                } else if (r == 0 || (r < 0 && r != -EINTR && r != -EAGAIN))
-                    stdin_eof = true;
+                } else if r == 0 || (r < 0 && r != -EINTR && r != -EAGAIN) {
+                    if m.relay >= 0 {
+                        if (!update_client(&m))
+                            break;
+                    } else {
+                        stdin_eof = true;
+                    }
+                }
             } else if (rev & (POLLHUP | POLLERR | POLLNVAL)) != 0 {
-                stdin_eof = true;
+                if m.relay >= 0 {
+                    if (!update_client(&m))
+                        break;
+                } else {
+                    stdin_eof = true;
+                }
             }
         }
         if (!m.running)

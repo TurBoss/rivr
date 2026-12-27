@@ -8,11 +8,13 @@ import std.fields;
 import sys;
 
 pub fn i64 get_affinity(i64 pid, *Vec<usize> words) {
+    if (pid < 0)
+        return -22;
     words.clear();
     words.push(0);
     while true {
         i64 r = syscall(NR_SCHED_GETAFFINITY, pid, words.len() * sizeof(usize), words.data());
-        if (r != -22)
+        if (r != -22 || words.len() >= 1024)
             return r;
         for (isize i = words.len(); i > 0; i -= 1)
             words.push(0);

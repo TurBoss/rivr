@@ -24,15 +24,21 @@ struct Opts {
 Opts o;
 
 const []Opt OPTS = [
-    { 'e', "exact", null, Kind.Flag, { .flag = &o.exact }, "require exact match for very long names" },
-    { 'I', "ignore-case", null, Kind.Flag, { .flag = &o.icase }, "case insensitive process name match" },
-    { 'i', "interactive", null, Kind.Flag, { .flag = &o.ask }, "ask for confirmation before killing" },
+    { 'e', "exact", null, Kind.Flag, { .flag = &o.exact },
+    "require exact match for very long names" },
+    { 'I', "ignore-case", null, Kind.Flag, { .flag = &o.icase },
+    "case insensitive process name match" },
+    { 'i', "interactive", null, Kind.Flag, { .flag = &o.ask },
+    "ask for confirmation before killing" },
     { 'l', "list", null, Kind.Flag, { .flag = &o.list }, "list all known signal names" },
     { 'q', "quiet", null, Kind.Flag, { .flag = &o.quiet }, "don't print complaints" },
-    { 'r', "regexp", null, Kind.Flag, { .flag = &o.regex }, "interpret NAME as an extended regular expression" },
-    { 's', "signal", "SIGNAL", Kind.Str, { .str = &o.sig }, "send this signal instead of SIGTERM, also as -SIGNAL" },
+    { 'r', "regexp", null, Kind.Flag, { .flag = &o.regex },
+    "interpret NAME as an extended regular expression" },
+    { 's', "signal", "SIGNAL", Kind.Str, { .str = &o.sig },
+    "send this signal instead of SIGTERM, also as -SIGNAL" },
     { 'u', "user", "USER", Kind.Str, { .str = &o.user }, "kill only processes running as USER" },
-    { 'v', "verbose", null, Kind.Flag, { .flag = &o.verbose }, "report if the signal was successfully sent" },
+    { 'v', "verbose", null, Kind.Flag, { .flag = &o.verbose },
+    "report if the signal was successfully sent" },
     { 'w', "wait", null, Kind.Flag, { .flag = &o.wait }, "wait for processes to die" },
 ];
 
@@ -119,8 +125,8 @@ fn isize main(isize argc, **u8 argv) {
         args.push(argv[i]);
     }
 
-    Args a("killall", "[OPTION]... [-SIGNAL] NAME...", "Send a signal to all processes with one of the names.",
-        &OPTS[0], countof(OPTS));
+    Args a("killall", "[OPTION]... [-SIGNAL] NAME...",
+        "Send a signal to all processes with one of the names.", &OPTS[0], countof(OPTS));
     a.parse(args.len(), args.data());
     if o.list {
         list_signals();

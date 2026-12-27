@@ -242,7 +242,8 @@ struct Tree {
             size |= load_le32(&raw[108]) as u64 << 32;
         if (node.kind == 2 && (size == 0 || size % bs as u64 != 0))
             return 4;
-        if (node.kind > 2 && (node.kind != 7 || size < 60))
+        if (node.kind > 2 && (node.kind != 7 || size < 60 ||
+                (size == 60 && load_le32(&raw[28]) == 0)))
             return 0;
         u64 limit = size / bs as u64;
         if (size % bs as u64 != 0)

@@ -381,8 +381,8 @@ fn bool do_read(i64 in_fd, bool extract, bool make_dirs, bool verbose, bool unco
             fprintf(stderr, "cpio: refusing to extract through symlink: %s\n", path.c());
             return false;
         }
-        Metadata attrs = { e.mode as u32, e.uid as u32, e.gid as u32, e.mtime as i64, 0,
-            owner, opt_mtime };
+        Metadata attrs = { e.mode as u32, e.uid as u32, e.gid as u32, e.mtime as i64, 0, owner,
+            opt_mtime };
         if ftype == S_IFDIR {
             if (make_dirs)
                 mkdir_p(path.c(), MODE_DIR);
@@ -485,7 +485,8 @@ const []Opt OPTS = [
     { 'd', "make-directories", null, Kind.Flag, { .flag = &opt_dirs },
     "create leading directories" },
     { 'v', "verbose", null, Kind.Flag, { .flag = &opt_verbose }, "list files processed" },
-    { 'm', "preserve-modification-time", null, Kind.Flag, { .flag = &opt_mtime }, "restore modification times" },
+    { 'm', "preserve-modification-time", null, Kind.Flag, { .flag = &opt_mtime },
+    "restore modification times" },
     { 'u', "unconditional", null, Kind.Flag, { .flag = &opt_uncond }, "overwrite existing files" },
     { 'H', "format", "FORMAT", Kind.Str, { .str = &opt_format }, "archive format (newc, odc)" },
     { 'F', "file", "FILE", Kind.Str, { .str = &opt_file }, "archive file name" },

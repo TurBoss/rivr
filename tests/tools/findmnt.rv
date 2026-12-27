@@ -9,7 +9,6 @@ import std.string;
 import std.fs;
 import std.bufio;
 import std.errno;
-import lib.storage;
 
 bool no_head;
 *u8 target, source, types, output;
@@ -47,6 +46,19 @@ fn row(*String out, **Str cols) {
     }
     if (out.len() == 0)
         usage_error("missing output column");
+}
+
+// /proc/mounts separates fields with single spaces, so an empty source starts with ' '.
+fn Str mount_field(*Str rest) {
+    isize n = rest.find_byte(' ', 0);
+    if n < 0 {
+        Str s = *rest;
+        *rest = rest.from(rest.n);
+        return s;
+    }
+    Str s = rest.slice(0, n);
+    *rest = rest.from(n + 1);
+    s
 }
 
 // Compare the kernel's octal-escaped mount paths with ordinary pathnames.
@@ -92,7 +104,10 @@ fn isize main(isize argc, **u8 argv) {
     isize longest = -1;
     bool match = false;
     while rd.line('\n', &line) {
-        Str device = field(&line), dir = field(&line), kind = field(&line), opts = field(&line);
+        if (line.n > 0 && line.at(line.n - 1) == '\n')
+            line = line.slice(0, line.n - 1);
+        Str device = mount_field(&line), dir = mount_field(&line), kind = mount_field(&line),
+            opts = mount_field(&line);
         [countof(NAMES)]*Str cols = [&dir, &device, &kind, &opts];
         if (opts.n == 0)
             continue;

@@ -235,8 +235,9 @@ fn i64 volume_command(*u8 src, *u8 tgt, *u8 fstype, bool rw) {
         }
         cmd.append(src);
         cmd.push(' ');
-    } else
+    } else {
         cmd.append("umount ");
+    }
     cmd.append(&path);
     if (rw)
         cmd.append(" rw");

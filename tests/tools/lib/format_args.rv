@@ -89,9 +89,9 @@ fn isize decode_escape(*Sink out, *u8 s, isize i, bool b_mode, *bool stop) {
 fn expand_b(*Sink out, *u8 arg, *bool stop) {
     isize i = 0;
     while arg[i] != 0 && !*stop {
-        if (arg[i] == '\\')
+        if arg[i] == '\\' {
             i = decode_escape(out, arg, i + 1, true, stop);
-        else {
+        } else {
             out.byte(arg[i]);
             i += 1;
         }

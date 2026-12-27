@@ -176,10 +176,10 @@ check sort-check-diagnostic 1 yes ''
 
 # uniq, Output Files specifies "%d %s" with no field width.
 run "$bin/uniq" -c "$dir/in"
-check uniq-count 0 no "1 b${nl}2 a$nl"
+check uniq-count 0 no "1 b${nl}2 a$nl" 0 no "      1 b${nl}      2 a$nl"
 
 run "$bin/uniq" -cd "$dir/in"
-check uniq-count-repeated 0 no "2 a$nl"
+check uniq-count-repeated 0 no "2 a$nl" 0 no "      2 a$nl"
 
 run "$bin/head" -n 1 "$dir/in"
 check head-lines 0 no "b$nl"

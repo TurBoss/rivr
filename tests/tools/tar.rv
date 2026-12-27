@@ -366,8 +366,8 @@ fn bool read_archive(i64 in_fd, bool extract, bool verbose, i64 strip_components
             continue;
         }
 
-        Metadata attrs = { mode as u32, uid as u32, gid as u32, parse_oct(&h[136], 12) as i64,
-            0, owner, true };
+        Metadata attrs = { mode as u32, uid as u32, gid as u32, parse_oct(&h[136], 12) as i64, 0,
+            owner, true };
         if tflag == '5' {
             Stat dst_st;
             if lstat(path.c(), &dst_st) == 0 && dst_st.is_link() {

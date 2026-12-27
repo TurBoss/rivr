@@ -84,8 +84,9 @@ pub struct Devices {
                 Stat st;
                 String path("/dev/");
                 path.append(name);
-                add(path.view(), if (stat(part.c(), &st) == 0) "part" else if (name.starts_with(
-                    Str("loop"))) "loop" else "disk", blocks * 1024);
+                add(path.view(), if (stat(part.c(), &st) ==
+                    0) "part" else if (name.starts_with(Str("loop"))) "loop" else "disk",
+                    blocks * 1024);
             }
             return;
         }
@@ -168,11 +169,11 @@ pub struct Volume {
         }
         if got >= sizeof(buf) as i64 {
             *u8 sb = &buf[1024];
-            if load_le16(&sb[56]) == 0xef53 && load_le32(&sb[24]) <= 6 &&
-                    load_le32(&sb[4]) != 0 && load_le32(&sb[32]) != 0 {
+            if load_le16(&sb[56]) == 0xef53 && load_le32(&sb[24]) <= 6 && load_le32(&sb[4]) != 0 &&
+                    load_le32(&sb[32]) != 0 {
                 u32 incompat = load_le32(&sb[96]);
-                kind = if ((incompat & 0x2c0) != 0) "ext4" else if ((load_le32(&sb[92]) & 4) != 0)
-                    "ext3" else "ext2";
+                kind = if ((incompat & 0x2c0) != 0) "ext4" else if ((load_le32(&sb[92]) & 4) !=
+                    0) "ext3" else "ext2";
                 uuid(&id, &sb[104]);
                 name(&sb[120], 16);
                 return true;

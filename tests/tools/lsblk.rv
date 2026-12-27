@@ -35,8 +35,9 @@ fn isize main(isize argc, **u8 argv) {
         if a.operands != 0 {
             if (strcmp(a.operand(0), d.path) != 0 && !base_name(d.path).eq_c(a.operand(0)))
                 continue;
-        } else if (no_parts && strcmp(d.kind, "part") == 0)
+        } else if no_parts && strcmp(d.kind, "part") == 0 {
             continue;
+        }
         found = true;
         *u8 name = if (paths) d.path else base_name(d.path).p;
         if fs {
@@ -45,9 +46,9 @@ fn isize main(isize argc, **u8 argv) {
                 printf("%s %s %s %s\n", name, v.kind, v.label.c(), v.id.c());
             else
                 printf("%s\n", name);
-        } else if (bytes)
+        } else if bytes {
             printf("%s %u %s\n", name, d.bytes, d.kind);
-        else {
+        } else {
             [32]u8 size;
             format_size(d.bytes, &size[0], sizeof(size));
             printf("%s %s %s\n", name, &size[0], d.kind);
