@@ -1405,6 +1405,7 @@ static int runCoreFeatureTests(bool verifyIr, bool dumpIr = false) {
       return fprintf(stderr, "FAIL JIT safeParse try/catch/finally!\n"), 1;
 
     // 2c. Verify java/io/* FileWriter + BufferedReader temp file round-trip & ByteArrayOutputStream!
+    rt.resolveClass("java/io/FileWriter");
     mkdir("tmp", 0755);
     std::string ioPath = "tmp/jvm_io_test.txt";
     {
@@ -1446,6 +1447,8 @@ static int runCoreFeatureTests(bool verifyIr, bool dumpIr = false) {
     }
 
     // 2d. Verify PriorityQueue, TreeMap, LinkedList, ArrayDeque, Collections.sort, Optional, StringTokenizer!
+    rt.resolveClass("java/util/PriorityQueue");
+    rt.resolveClass("java/math/BigInteger");
     {
       JHeader* pq = jvmNewObjRaw(rt.clsPriorityQueue);
       jvmPqInit(pq, 11, nullptr);
@@ -2009,6 +2012,7 @@ static int runCoreFeatureTests(bool verifyIr, bool dumpIr = false) {
                        bc->fields.empty() ? 0u : bc->fields[0].offset),
                1;
     // Verify addBuiltinField natural alignment matches C++ J*Fields structs.
+    rt.resolveClass("java/util/regex/Pattern");
     if (rt.clsItr->fields[2].offset != sizeof(JHeader) + offsetof(JItrFields, len) ||
         rt.clsHashMap->fields[4].offset != sizeof(JHeader) + offsetof(JHashMapFields, used) ||
         rt.clsPattern->fields[2].offset != sizeof(JHeader) + offsetof(JPatternFields, prog) ||
@@ -8031,6 +8035,195 @@ static int runJvmGapOptTests(bool verifyIr, bool dumpIr) {
     gHeap.freeAll();
   }
 
+  // 6. Lazy builtin loading + inline SB.append(String/int)/toString, String.indexOf/substring,
+  //    HashMap.getOrDefault/probe-0 put, HashSet.add/contains/size/isEmpty, coalesced const-idx BCE,
+  //    and direct Math/StrictMath (sin/cos/pow/rint/fma) inside try.
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    // 6a. Verify lazy builtin classes are NOT loaded eagerly at startup, then load transparently on demand.
+    if (rt.loadedGroups != 0 || rt.clsInstant != nullptr || rt.clsBigDecimal != nullptr ||
+        rt.clsMessageDigest != nullptr || rt.clsHttpClient != nullptr || rt.clsLogger != nullptr ||
+        rt.classes.size() >= 90)
+      return fprintf(stderr, "FAIL LazyBuiltinTest: eager load count=%zu groups=0x%x\n", rt.classes.size(), rt.loadedGroups), 1;
+    JClass* cInst = rt.resolveClass("java/time/Instant");
+    JClass* cBd = rt.resolveClass("java/math/BigDecimal");
+    JClass* cMd = rt.resolveClass("java/security/MessageDigest");
+    JClass* cHttp = rt.resolveClass("java/net/http/HttpClient");
+    JClass* cLog = rt.resolveClass("java/util/logging/Logger");
+    if (!cInst || !cBd || !cMd || !cHttp || !cLog ||
+        !rt.clsDayOfWeek || !rt.clsRoundingMode || !rt.clsLevel)
+      return fprintf(stderr, "FAIL LazyBuiltinTest: on-demand class resolve failed\n"), 1;
+    auto hasStatObj = [&](JClass* c, const char* nm) {
+      JField* f = rt.findField(c, nm);
+      return f && c->statics[f->offset] != 0;
+    };
+    if (!hasStatObj(cInst, "EPOCH") || !hasStatObj(rt.clsDayOfWeek, "MONDAY") ||
+        !hasStatObj(cBd, "ZERO") || !hasStatObj(rt.clsRoundingMode, "HALF_UP") ||
+        !hasStatObj(rt.clsLevel, "INFO"))
+      return fprintf(stderr, "FAIL LazyBuiltinTest: lazy static field init failed\n"), 1;
+
+    // 6b. Bytecode test for inline SB/String/HashMap/HashSet, coalesced const-idx BCE, and Math/StrictMath.
+    ClassWriter cw("GapRound2Test", "java/lang/Object");
+    uint16_t cSb = cw.addClass("java/lang/StringBuilder"), cHm = cw.addClass("java/util/HashMap");
+    uint16_t cHs = cw.addClass("java/util/HashSet"), cExc = cw.addClass("java/lang/Exception");
+    uint16_t mSbInit = cw.addMember(CP_Methodref, "java/lang/StringBuilder", "<init>", "()V");
+    uint16_t mSbSetLen = cw.addMember(CP_Methodref, "java/lang/StringBuilder", "setLength", "(I)V");
+    uint16_t mSbAppS = cw.addMember(CP_Methodref, "java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
+    uint16_t mSbAppI = cw.addMember(CP_Methodref, "java/lang/StringBuilder", "append", "(I)Ljava/lang/StringBuilder;");
+    uint16_t mSbToStr = cw.addMember(CP_Methodref, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;");
+    uint16_t mStrIdx = cw.addMember(CP_Methodref, "java/lang/String", "indexOf", "(I)I");
+    uint16_t mStrSub = cw.addMember(CP_Methodref, "java/lang/String", "substring", "(II)Ljava/lang/String;");
+    uint16_t mStrLen = cw.addMember(CP_Methodref, "java/lang/String", "length", "()I");
+    uint16_t mHmInit = cw.addMember(CP_Methodref, "java/util/HashMap", "<init>", "()V");
+    uint16_t mHmGetDef = cw.addMember(CP_Methodref, "java/util/HashMap", "getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mHmPut = cw.addMember(CP_Methodref, "java/util/HashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mHmSize = cw.addMember(CP_Methodref, "java/util/HashMap", "size", "()I");
+    uint16_t mHsInit = cw.addMember(CP_Methodref, "java/util/HashSet", "<init>", "()V");
+    uint16_t mHsAdd = cw.addMember(CP_Methodref, "java/util/HashSet", "add", "(Ljava/lang/Object;)Z");
+    uint16_t mHsCont = cw.addMember(CP_Methodref, "java/util/HashSet", "contains", "(Ljava/lang/Object;)Z");
+    uint16_t mHsSize = cw.addMember(CP_Methodref, "java/util/HashSet", "size", "()I");
+    uint16_t mHsEmp = cw.addMember(CP_Methodref, "java/util/HashSet", "isEmpty", "()Z");
+    uint16_t mIntVal = cw.addMember(CP_Methodref, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+    uint16_t mIntUnbox = cw.addMember(CP_Methodref, "java/lang/Integer", "intValue", "()I");
+    uint16_t mSin = cw.addMember(CP_Methodref, "java/lang/Math", "sin", "(D)D");
+    uint16_t mCos = cw.addMember(CP_Methodref, "java/lang/Math", "cos", "(D)D");
+    uint16_t mPow = cw.addMember(CP_Methodref, "java/lang/Math", "pow", "(DD)D");
+    uint16_t mRint = cw.addMember(CP_Methodref, "java/lang/StrictMath", "rint", "(D)D");
+    uint16_t mFma = cw.addMember(CP_Methodref, "java/lang/Math", "fma", "(DDD)D");
+    uint16_t sPrefix = cw.addString("k_");
+    uint16_t dTwo = cw.addDouble(2.0), dHalf = cw.addDouble(2.5), dThree = cw.addDouble(3.0), dFour = cw.addDouble(4.0);
+
+    {  // testCollInline(): loop 40 times over 8 fresh keys ("k_0".."k_7") -> SB, indexOf, substring, Map, Set.
+      // loc0=sb, loc1=map, loc2=set, loc3=sum, loc4=i, loc5=key
+      ByteBuf c;
+      c.op2(0xbb, cSb);
+      c.put({0x59});
+      c.op2(0xb7, mSbInit);
+      c.put({0x4b});
+      c.op2(0xbb, cHm);
+      c.put({0x59});
+      c.op2(0xb7, mHmInit);
+      c.put({0x4c});
+      c.op2(0xbb, cHs);
+      c.put({0x59});
+      c.op2(0xb7, mHsInit);
+      c.put({0x4d});
+      c.put({0x2c});
+      c.op2(0xb6, mHsEmp);
+      c.put({0x3e});           // loc3 = set.isEmpty() ? 1 : 0 (= 1)
+      c.put({0x03, 0x36, 4});  // i = 0
+      size_t lp = c.b.size();
+      c.put({0x15, 4, 0x10, 40});
+      size_t brEnd = c.br(0xa2);
+      // sb.setLength(0); sb.append("k_").append(i & 7); key = sb.toString();
+      c.put({0x2a, 0x03});
+      c.op2(0xb6, mSbSetLen);
+      c.put({0x2a});
+      c.op2(0x13, sPrefix);
+      c.op2(0xb6, mSbAppS);
+      c.put({0x15, 4, 0x10, 7, 0x7e});
+      c.op2(0xb6, mSbAppI);
+      c.op2(0xb6, mSbToStr);
+      c.put({0x3a, 5});
+      // sum += key.indexOf('_') (=1) + key.substring(0, 2).length() (=2)
+      c.put({0x1d, 0x19, 5, 0x10, '_'});
+      c.op2(0xb6, mStrIdx);
+      c.put({0x60, 0x19, 5, 0x03, 0x05});
+      c.op2(0xb6, mStrSub);
+      c.op2(0xb6, mStrLen);
+      c.put({0x60, 0x3e});
+      // prev = map.getOrDefault(key, 0); map.put(key, prev + 1); sum += prev
+      c.put({0x2b, 0x19, 5, 0x03});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHmGetDef);
+      c.op2(0xb6, mIntUnbox);
+      c.put({0x59, 0x1d, 0x60, 0x3e});  // sum += prev
+      c.put({0x04, 0x60});              // prev + 1
+      c.op2(0xb8, mIntVal);
+      c.put({0x3a, 6, 0x2b, 0x19, 5, 0x19, 6});
+      c.op2(0xb6, mHmPut);
+      c.put({0x57});
+      // set.add(i & 7) + set.contains(i & 7)
+      c.put({0x1d, 0x2c, 0x15, 4, 0x10, 7, 0x7e});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHsAdd);
+      c.put({0x60, 0x2c, 0x15, 4, 0x10, 7, 0x7e});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHsCont);
+      c.put({0x60, 0x3e});
+      c.put({0x84, 4, 1});
+      c.patchBr(c.br(0xa7), lp);
+      c.patchBr(brEnd, c.b.size());
+      // return sum + map.size() + set.size() + set.isEmpty()
+      // Expected: 1 + 40*(1+2) + 8*(0+1+2+3+4) + (8 + 40) + 8 + 8 + 0 = 1 + 120 + 80 + 48 + 16 = 265
+      c.put({0x1d, 0x2b});
+      c.op2(0xb6, mHmSize);
+      c.put({0x60, 0x2c});
+      c.op2(0xb6, mHsSize);
+      c.put({0x60, 0x2c});
+      c.op2(0xb6, mHsEmp);
+      c.put({0x60, 0xac});
+      cw.addMethod(0x0009, "testCollInline", "()I", 8, 7, std::move(c.b));
+    }
+    {  // testVecMath([D)I: coalesced const-idx v[0], v[1], v[2] + const-len new int[3] + Math/StrictMath in try.
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      uint16_t t0 = (uint16_t)c.b.size();
+      // double s = Math.sin(v[0]) + Math.cos(v[1]) + Math.pow(v[2], 2.0) + StrictMath.rint(2.5) + Math.fma(2.0, 3.0, 4.0)
+      c.put({0x2a, 0x03, 0x31});
+      c.op2(0xb8, mSin);
+      c.put({0x2a, 0x04, 0x31});
+      c.op2(0xb8, mCos);
+      c.put({0x63, 0x2a, 0x05, 0x31});
+      c.op2(0x14, dTwo);
+      c.op2(0xb8, mPow);
+      c.put({0x63});
+      c.op2(0x14, dHalf);
+      c.op2(0xb8, mRint);
+      c.put({0x63});
+      c.op2(0x14, dTwo);
+      c.op2(0x14, dThree);
+      c.op2(0x14, dFour);
+      c.op2(0xb8, mFma);
+      c.put({0x63, 0x8e});  // d2i
+      // int[] a = new int[3]; a[0]=10; a[1]=20; a[2]=30; return (int)s + a[0] + a[1] + a[2]
+      c.put({0x06, 0xbc, 10, 0x4c, 0x2b, 0x03, 0x10, 10, 0x4f, 0x2b, 0x04, 0x10, 20, 0x4f, 0x2b, 0x05, 0x10, 30, 0x4f});
+      c.put({0x2b, 0x03, 0x2e, 0x60, 0x2b, 0x04, 0x2e, 0x60, 0x2b, 0x05, 0x2e, 0x60, 0xac});
+      uint16_t e0 = (uint16_t)c.b.size();
+      uint16_t h0 = (uint16_t)c.b.size();
+      c.put({0x57, 0x02, 0xac});
+      ex.push_back({t0, e0, h0, cExc});
+      cw.addMethod(0x0009, "testVecMath", "([D)I", 8, 2, std::move(c.b), std::move(ex));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL GapRound2Test load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    JClass* tc = rt.findClass("GapRound2Test");
+    if (!runInterpAndJit(rt, tc, "testCollInline", "()I", 265))
+      return 1;
+    void* vecArr = jvmNewArray(7, 3);
+    double* vp = (double*)((JHeader*)vecArr + 1);
+    vp[0] = 0.0;
+    vp[1] = 0.0;
+    vp[2] = 3.0;
+    // sin(0)=0 + cos(0)=1 + pow(3,2)=9 + rint(2.5)=2 + fma(2,3,4)=10 = 22; + 60 = 82
+    JMethod* mVm = rt.findMethod(tc, "testVecMath", "([D)I");
+    if (!mVm || !mVm->jitFn)
+      return fprintf(stderr, "FAIL GapRound2Test.testVecMath not JITted\n"), 1;
+    bool sv = rt.jitEnabled;
+    rt.jitEnabled = false;
+    int32_t iv = interpret(rt, *tc, *mVm, {JVal::ofRef(vecArr)}).i();
+    rt.jitEnabled = sv;
+    int32_t jv = (int32_t)((intptr_t (*)(void*))mVm->jitFn)(vecArr);
+    if (iv != 82 || jv != 82)
+      return fprintf(stderr, "FAIL GapRound2Test.testVecMath: interp=%d jit=%d expected=82\n", iv, jv), 1;
+    gHeap.freeAll();
+  }
+
   return 0;
 }
 
@@ -8197,7 +8390,7 @@ static int runSelfTest(bool bench, bool verifyIr, bool dumpIr) {
     printf("CORE 3 TESTS PASSED (Dynamic Lazy JIT, Object.clone/Cloneable, JVM exception checks, MethodHandles/VarHandle atomics, ClassLoader/Reflection/Array/Modifier, ObjectSerialization cycles, NIO Selector/Pipe, HttpClient/HttpURLConnection, Comparator combinators, Regex flags/quote/named groups/append, Logger/StringBuffer/StrictMath/Date/Calendar/SimpleDateFormat/Charset)\n");
     if (runJvmGapOptTests(verifyIr, dumpIr) != 0)
       return 1;
-    printf("GAP OPT TESTS PASSED (cached String.hashCode, inline String/StringBuilder/HashMap, strided/bit-shift BCE, dom non-null, dyn small newarray, FP/8-arg callJitFn, try-block direct/inline)\n");
+    printf("GAP OPT TESTS PASSED (cached String.hashCode, inline String/StringBuilder/HashMap/HashSet, lazy builtins, coalesced BCE, direct Math/StrictMath, strided/bit-shift BCE, dom non-null, dyn small newarray, FP/8-arg callJitFn, try-block direct/inline)\n");
   }
   return 0;
 }
