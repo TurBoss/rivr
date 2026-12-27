@@ -8487,6 +8487,425 @@ static int runJvmGapOptTests(bool verifyIr, bool dumpIr) {
     gHeap.freeAll();
   }
 
+  // Test 7: Lua Round 3 JIT ports (shortSubstrCache + GC invalidation, inline String.equals / HashMap<String,V> probe-0 + collisions,
+  //         2-way counted-loop unswitching, 4-byte LE/BE byte[] fusion + OOB, non-escaping small-object scalarization, ref-free GC mark skip).
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+
+    // 7a. Interface OpIface + 2 concrete implementations (OpAdd3, OpMul2) for counted-loop unswitching.
+    {
+      ClassWriter cw("OpIface", "java/lang/Object", 0x0601);
+      cw.addMethod(0x0401, "apply", "(I)I", 0, 0, {});
+      auto b = cw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL OpIface load\n"), 1;
+    }
+    auto makeOpImpl = [&](const char* name, uint8_t arithOp, uint8_t kOp) {
+      ClassWriter cw(name, "java/lang/Object", 0x0021);
+      cw.ifaces.push_back(cw.addClass("OpIface"));
+      uint16_t mObjInit = cw.addMember(CP_Methodref, "java/lang/Object", "<init>", "()V");
+      ByteBuf ci;
+      ci.put({0x2a});
+      ci.op2(0xb7, mObjInit);
+      ci.put({0xb1});
+      cw.addMethod(0x0001, "<init>", "()V", 2, 1, std::move(ci.b));
+      ByteBuf ca;
+      ca.put({0x1b, kOp, arithOp, 0xac});  // return x <op> k;
+      cw.addMethod(0x0001, "apply", "(I)I", 2, 2, std::move(ca.b));
+      return cw.finish();
+    };
+    auto bOp1 = makeOpImpl("OpAdd3", 0x60, 0x06);  // x + 3
+    auto bOp2 = makeOpImpl("OpMul2", 0x68, 0x05);  // x * 2
+    if (!rt.loadBytes(bOp1.data(), bOp1.size()) || !rt.loadBytes(bOp2.data(), bOp2.size()))
+      return fprintf(stderr, "FAIL OpImpl load\n"), 1;
+
+    // 7b. Ref-free small value class Val2(int x, int y) for scalarization & ref-free GC mark skip.
+    {
+      ClassWriter cw("Val2", "java/lang/Object", 0x0021);
+      cw.addField(0x0001, "x", "I");
+      cw.addField(0x0001, "y", "I");
+      uint16_t mObjInit = cw.addMember(CP_Methodref, "java/lang/Object", "<init>", "()V");
+      uint16_t fX = cw.addMember(CP_Fieldref, "Val2", "x", "I");
+      uint16_t fY = cw.addMember(CP_Fieldref, "Val2", "y", "I");
+      ByteBuf ci;
+      ci.put({0x2a});
+      ci.op2(0xb7, mObjInit);
+      ci.put({0x2a, 0x1b});
+      ci.op2(0xb5, fX);
+      ci.put({0x2a, 0x1c});
+      ci.op2(0xb5, fY);
+      ci.put({0xb1});
+      cw.addMethod(0x0001, "<init>", "(II)V", 3, 3, std::move(ci.b));
+      auto b = cw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL Val2 load\n"), 1;
+    }
+
+    // 7c. Ref-bearing binary tree node Node2(Node2 a, Node2 b, int v) for GC tail-chaining.
+    {
+      ClassWriter cw("Node2", "java/lang/Object", 0x0021);
+      cw.addField(0x0001, "a", "LNode2;");
+      cw.addField(0x0001, "b", "LNode2;");
+      cw.addField(0x0001, "v", "I");
+      uint16_t mObjInit = cw.addMember(CP_Methodref, "java/lang/Object", "<init>", "()V");
+      uint16_t fA = cw.addMember(CP_Fieldref, "Node2", "a", "LNode2;");
+      uint16_t fB = cw.addMember(CP_Fieldref, "Node2", "b", "LNode2;");
+      uint16_t fV = cw.addMember(CP_Fieldref, "Node2", "v", "I");
+      ByteBuf ci;
+      ci.put({0x2a});
+      ci.op2(0xb7, mObjInit);
+      ci.put({0x2a, 0x2b});
+      ci.op2(0xb5, fA);
+      ci.put({0x2a, 0x2c});
+      ci.op2(0xb5, fB);
+      ci.put({0x2a, 0x1d});
+      ci.op2(0xb5, fV);
+      ci.put({0xb1});
+      cw.addMethod(0x0001, "<init>", "(LNode2;LNode2;I)V", 3, 4, std::move(ci.b));
+      auto b = cw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL Node2 load\n"), 1;
+    }
+
+    // 7d. Driver class LuaR3PortTest exercising all 5 ported optimizations.
+    ClassWriter cw("LuaR3PortTest");
+    uint16_t cHm = cw.addClass("java/util/HashMap");
+    uint16_t cHs = cw.addClass("java/util/HashSet");
+    uint16_t cStr = cw.addClass("java/lang/String");
+    uint16_t cVal2 = cw.addClass("Val2");
+    uint16_t cNode2 = cw.addClass("Node2");
+    uint16_t cOp1 = cw.addClass("OpAdd3");
+    uint16_t cOp2 = cw.addClass("OpMul2");
+    uint16_t cOob = cw.addClass("java/lang/ArrayIndexOutOfBoundsException");
+    uint16_t mHmInit = cw.addMember(CP_Methodref, "java/util/HashMap", "<init>", "(I)V");
+    uint16_t mHmPut = cw.addMember(CP_Methodref, "java/util/HashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mHmGet = cw.addMember(CP_Methodref, "java/util/HashMap", "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mHmGetDef = cw.addMember(CP_Methodref, "java/util/HashMap", "getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mHsInit = cw.addMember(CP_Methodref, "java/util/HashSet", "<init>", "()V");
+    uint16_t mHsAdd = cw.addMember(CP_Methodref, "java/util/HashSet", "add", "(Ljava/lang/Object;)Z");
+    uint16_t mHsCont = cw.addMember(CP_Methodref, "java/util/HashSet", "contains", "(Ljava/lang/Object;)Z");
+    uint16_t mStrSub2 = cw.addMember(CP_Methodref, "java/lang/String", "substring", "(II)Ljava/lang/String;");
+    uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t mStrHash = cw.addMember(CP_Methodref, "java/lang/String", "hashCode", "()I");
+    uint16_t mStrInitS = cw.addMember(CP_Methodref, "java/lang/String", "<init>", "(Ljava/lang/String;)V");
+    uint16_t mIntVal = cw.addMember(CP_Methodref, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+    uint16_t mIntUnbox = cw.addMember(CP_Methodref, "java/lang/Integer", "intValue", "()I");
+    uint16_t mSysGc = cw.addMember(CP_Methodref, "java/lang/System", "gc", "()V");
+    uint16_t mOpApply = cw.addMember(CP_InterfaceMethodref, "OpIface", "apply", "(I)I");
+    uint16_t mOp1Init = cw.addMember(CP_Methodref, "OpAdd3", "<init>", "()V");
+    uint16_t mOp2Init = cw.addMember(CP_Methodref, "OpMul2", "<init>", "()V");
+    uint16_t mVal2Init = cw.addMember(CP_Methodref, "Val2", "<init>", "(II)V");
+    uint16_t fVal2X = cw.addMember(CP_Fieldref, "Val2", "x", "I");
+    uint16_t fVal2Y = cw.addMember(CP_Fieldref, "Val2", "y", "I");
+    uint16_t mNode2Init = cw.addMember(CP_Methodref, "Node2", "<init>", "(LNode2;LNode2;I)V");
+    uint16_t fNode2A = cw.addMember(CP_Fieldref, "Node2", "a", "LNode2;");
+    uint16_t fNode2B = cw.addMember(CP_Fieldref, "Node2", "b", "LNode2;");
+    uint16_t fNode2V = cw.addMember(CP_Fieldref, "Node2", "v", "I");
+    uint16_t mRunLoop = cw.addMember(CP_Methodref, "LuaR3PortTest", "runOpLoop", "(LOpIface;I)I");
+
+    uint16_t sDna = cw.addString("ACGTACGTACGTACGTGGTATTTTAATTTATAGTACGTAC");
+    uint16_t sAcg = cw.addString("ACG");
+    uint16_t sCol1 = cw.addString("Aa");
+    uint16_t sCol2 = cw.addString("BB");
+    uint16_t sMed = cw.addString("ACGTACGTACGT");         // 12 bytes
+    uint16_t sLong = cw.addString("GGTATTTTAATTTATAGT");  // 18 bytes
+
+    {  // static int runOpLoop(OpIface op, int n): counted loop with invariant polymorphic interface receiver!
+      ByteBuf c;
+      // loc0=op, loc1=n, loc2=sum, loc3=i
+      c.put({0x03, 0x3d, 0x03, 0x3e});
+      size_t lp = c.b.size();
+      c.put({0x1d, 0x1b});
+      size_t brEnd = c.br(0xa2);
+      c.put({0x1c, 0x2a, 0x1d});
+      c.op2(0xb9, mOpApply);
+      c.put({0x02, 0x00, 0x60, 0x3d, 0x84, 3, 1});
+      c.patchBr(c.br(0xa7), lp);
+      c.patchBr(brEnd, c.b.size());
+      c.put({0x1c, 0xac});
+      cw.addMethod(0x0009, "runOpLoop", "(LOpIface;I)I", 4, 4, std::move(c.b));
+    }
+    {  // static int testUnswitch(): runOpLoop(new OpAdd3(), 50) + runOpLoop(new OpMul2(), 50)
+      // OpAdd3: sum_{0..49}(i+3) = 1225 + 150 = 1375; OpMul2: sum_{0..49}(2i) = 2450; total = 3825
+      ByteBuf c;
+      c.op2(0xbb, cOp1);
+      c.put({0x59});
+      c.op2(0xb7, mOp1Init);
+      c.put({0x10, 50});
+      c.op2(0xb8, mRunLoop);
+      c.op2(0xbb, cOp2);
+      c.put({0x59});
+      c.op2(0xb7, mOp2Init);
+      c.put({0x10, 50});
+      c.op2(0xb8, mRunLoop);
+      c.put({0x60, 0xac});
+      cw.addMethod(0x0009, "testUnswitch", "()I", 4, 2, std::move(c.b));
+    }
+    {  // static int testSubstrAndMap(): shortSubstrCache (1..7, 8..16, 17..23, >23) across GC + new String != + HashMap<String,Int> probe-0 + Aa/BB hash collision!
+      // loc0=dna, loc1=map, loc2=set, loc3=i, loc4=acc, loc5=sub
+      ByteBuf c;
+      c.op2(0x13, sDna);
+      c.put({0x4b});
+      c.op2(0xbb, cHm);
+      c.put({0x59, 0x10, 32});
+      c.op2(0xb7, mHmInit);
+      c.put({0x4c});
+      c.op2(0xbb, cHs);
+      c.put({0x59});
+      c.op2(0xb7, mHsInit);
+      c.put({0x4d});
+      c.put({0x03, 0x36, 4});  // acc = 0
+      // Loop 2 rounds (round 0 before GC, round 1 after System.gc())!
+      c.put({0x03, 0x36, 3});
+      size_t lp = c.b.size();
+      c.put({0x15, 3, 0x05});
+      size_t brEnd = c.br(0xa2);
+      // sub = dna.substring(0, 3) ("ACG"); if (sub.equals("ACG")) acc += 10;
+      c.put({0x2a, 0x03, 0x06});
+      c.op2(0xb6, mStrSub2);
+      c.put({0x3a, 5, 0x19, 5});
+      c.op2(0x13, sAcg);
+      c.op2(0xb6, mStrEq);
+      size_t b1 = c.br(0x99);
+      c.put({0x84, 4, 10});
+      c.patchBr(b1, c.b.size());
+      // sub2 = dna.substring(4, 7) ("ACG"): cached identical & equal, put/get in map + set
+      c.put({0x2a, 0x07, 0x10, 7});
+      c.op2(0xb6, mStrSub2);
+      c.put({0x3a, 5});
+      // int prev = map.getOrDefault(sub, 0); map.put(sub, prev + 1);
+      c.put({0x2b, 0x19, 5, 0x03});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHmGetDef);
+      c.op2(0xb6, mIntUnbox);
+      c.put({0x04, 0x60});
+      c.op2(0xb8, mIntVal);
+      c.put({0x2b, 0x5f, 0x19, 5, 0x5f});
+      c.op2(0xb6, mHmPut);
+      c.put({0x57});
+      // Medium 12-byte substring dna.substring(0, 12) + 18-byte dna.substring(16, 34) in map & equals!
+      c.put({0x2a, 0x03, 0x10, 12});
+      c.op2(0xb6, mStrSub2);
+      c.put({0x3a, 5, 0x19, 5});
+      c.op2(0x13, sMed);
+      c.op2(0xb6, mStrEq);
+      size_t b2 = c.br(0x99);
+      c.put({0x84, 4, 20});
+      c.patchBr(b2, c.b.size());
+      c.put({0x2c, 0x19, 5});
+      c.op2(0xb6, mHsAdd);
+      c.put({0x57});
+      c.put({0x2a, 0x10, 16, 0x10, 34});
+      c.op2(0xb6, mStrSub2);
+      c.put({0x3a, 5, 0x19, 5});
+      c.op2(0x13, sLong);
+      c.op2(0xb6, mStrEq);
+      size_t b3 = c.br(0x99);
+      c.put({0x84, 4, 30});
+      c.patchBr(b3, c.b.size());
+      c.put({0x2b, 0x19, 5, 0x10, 7});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHmPut);
+      c.put({0x57});
+      // Force GC between rounds to verify shortSubCache sweep invalidation!
+      c.op2(0xb8, mSysGc);
+      c.put({0x84, 3, 1});
+      c.patchBr(c.br(0xa7), lp);
+      c.patchBr(brEnd, c.b.size());
+      // HashMap String hash collision test: "Aa" and "BB" both have hashCode() == 2112!
+      c.put({0x2b});
+      c.op2(0x13, sCol1);
+      c.put({0x10, 11});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHmPut);
+      c.put({0x57, 0x2b});
+      c.op2(0x13, sCol2);
+      c.put({0x10, 22});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHmPut);
+      c.put({0x57});
+      // Verify map.get("Aa") == 11, map.get("BB") == 22, map.get("ACG") == 2, set.contains(sMed) == true, new String("ACG") != "ACG"
+      c.put({0x15, 4, 0x2b});
+      c.op2(0x13, sCol1);
+      c.op2(0xb6, mHmGet);
+      c.op2(0xb6, mIntUnbox);
+      c.put({0x60, 0x2b});
+      c.op2(0x13, sCol2);
+      c.op2(0xb6, mHmGet);
+      c.op2(0xb6, mIntUnbox);
+      c.put({0x60, 0x2b});
+      c.op2(0x13, sAcg);
+      c.op2(0xb6, mHmGet);
+      c.op2(0xb6, mIntUnbox);
+      c.put({0x60, 0x2b});
+      c.op2(0x13, sLong);
+      c.op2(0xb6, mHmGet);
+      c.op2(0xb6, mIntUnbox);
+      c.put({0x60, 0x2c});
+      c.op2(0x13, sMed);
+      c.op2(0xb6, mHsCont);
+      c.put({0x60});
+      // new String("ACG") != "ACG" && new String("ACG").equals("ACG") -> +100
+      c.op2(0xbb, cStr);
+      c.put({0x59});
+      c.op2(0x13, sAcg);
+      c.op2(0xb7, mStrInitS);
+      c.put({0x3a, 5, 0x19, 5});
+      c.op2(0x13, sAcg);
+      size_t bSame = c.br(0xa5);  // if_acmpeq -> skip +100
+      c.put({0x19, 5});
+      c.op2(0x13, sAcg);
+      c.op2(0xb6, mStrEq);
+      size_t bNeq = c.br(0x99);
+      c.put({0x10, 100, 0x60});
+      c.patchBr(bSame, c.b.size());
+      c.patchBr(bNeq, c.b.size());
+      // Verify hashCode of cached short substring matches sAcg.hashCode() -> +50
+      c.put({0x2a, 0x03, 0x06});
+      c.op2(0xb6, mStrSub2);
+      c.op2(0xb6, mStrHash);
+      c.op2(0x13, sAcg);
+      c.op2(0xb6, mStrHash);
+      size_t bHne = c.br(0xa0);
+      c.put({0x10, 50, 0x60});
+      c.patchBr(bHne, c.b.size());
+      c.put({0xac});
+      // Expected: acc = 2*(10+20+30)=120 + 11 + 22 + 2 + 7 + 1 + 100 + 50 = 313
+      cw.addMethod(0x0009, "testSubstrAndMap", "()I", 6, 6, std::move(c.b));
+    }
+    {  // static int testByte4Fusion(): tests 4-byte LE, 4-byte BE, omitted-mask MSB, and coalesced OOB throw!
+      // loc0=byte[] b, loc1=i, loc2=acc, loc3=oobHit
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      // byte[] b = { 0x01, (byte)0x80, (byte)0xfe, (byte)0x7f, (byte)0xaa, 0x55, 0x00, (byte)0xff }
+      c.put({0x10, 8, 0xbc, 8, 0x4b});
+      static constexpr int8_t kInitB[8] = {0x01, (int8_t)0x80, (int8_t)0xfe, 0x7f, (int8_t)0xaa, 0x55, 0x00, (int8_t)0xff};
+      for (int k = 0; k < 8; k++)
+        c.put({0x2a, (uint8_t)(0x10), (uint8_t)k, 0x10, (uint8_t)kInitB[k], 0x54});
+      // Loop i = 0, 4: accumulate LE + BE + no-mask-MSB LE
+      c.put({0x03, 0x3d, 0x03, 0x3c});  // acc=0, i=0
+      size_t lp = c.b.size();
+      c.put({0x1b, 0x10, 8});
+      size_t brEnd = c.br(0xa2);
+      // 1) LE: (b[i] & 0xff) | ((b[i+1] & 0xff) << 8) | ((b[i+2] & 0xff) << 16) | ((b[i+3] & 0xff) << 24)
+      c.put({0x2a, 0x1b, 0x33, 0x11, 0, 255, 0x7e});
+      c.put({0x2a, 0x1b, 0x04, 0x60, 0x33, 0x11, 0, 255, 0x7e, 0x10, 8, 0x78, 0x80});
+      c.put({0x2a, 0x1b, 0x05, 0x60, 0x33, 0x11, 0, 255, 0x7e, 0x10, 16, 0x78, 0x80});
+      c.put({0x2a, 0x1b, 0x06, 0x60, 0x33, 0x11, 0, 255, 0x7e, 0x10, 24, 0x78, 0x80});
+      // 2) BE: ((b[i] & 0xff) << 24) | ((b[i+1] & 0xff) << 16) | ((b[i+2] & 0xff) << 8) | (b[i+3] & 0xff)
+      c.put({0x2a, 0x1b, 0x33, 0x11, 0, 255, 0x7e, 0x10, 24, 0x78});
+      c.put({0x2a, 0x1b, 0x04, 0x60, 0x33, 0x11, 0, 255, 0x7e, 0x10, 16, 0x78, 0x80});
+      c.put({0x2a, 0x1b, 0x05, 0x60, 0x33, 0x11, 0, 255, 0x7e, 0x10, 8, 0x78, 0x80});
+      c.put({0x2a, 0x1b, 0x06, 0x60, 0x33, 0x11, 0, 255, 0x7e, 0x80});
+      c.put({0x82});  // xor LE ^ BE
+      // 3) Unmasked MSB LE: (b[i+3] << 24) | ((b[i+2] & 0xff) << 16) | ((b[i+1] & 0xff) << 8) | (b[i] & 0xff)
+      c.put({0x2a, 0x1b, 0x06, 0x60, 0x33, 0x10, 24, 0x78});
+      c.put({0x2a, 0x1b, 0x05, 0x60, 0x33, 0x11, 0, 255, 0x7e, 0x10, 16, 0x78, 0x80});
+      c.put({0x2a, 0x1b, 0x04, 0x60, 0x33, 0x11, 0, 255, 0x7e, 0x10, 8, 0x78, 0x80});
+      c.put({0x2a, 0x1b, 0x33, 0x11, 0, 255, 0x7e, 0x80});
+      c.put({0x60, 0x1c, 0x60, 0x3d});  // acc += (LE ^ BE) + LE2
+      c.put({0x84, 1, 4});
+      c.patchBr(c.br(0xa7), lp);
+      c.patchBr(brEnd, c.b.size());
+      // Coalesced OOB check at i = 6 (b.length == 8, i+3 == 9 >= 8 -> must throw ArrayIndexOutOfBoundsException!)
+      c.put({0x03, 0x3e, 0x10, 6, 0x3c});
+      uint16_t t0 = (uint16_t)c.b.size();
+      c.put({0x2a, 0x1b, 0x33, 0x11, 0, 255, 0x7e});
+      c.put({0x2a, 0x1b, 0x04, 0x60, 0x33, 0x11, 0, 255, 0x7e, 0x10, 8, 0x78, 0x80});
+      c.put({0x2a, 0x1b, 0x05, 0x60, 0x33, 0x11, 0, 255, 0x7e, 0x10, 16, 0x78, 0x80});
+      c.put({0x2a, 0x1b, 0x06, 0x60, 0x33, 0x11, 0, 255, 0x7e, 0x10, 24, 0x78, 0x80});
+      c.put({0x57});
+      uint16_t e0 = (uint16_t)c.b.size();
+      size_t brOk = c.br(0xa7);
+      uint16_t h0 = (uint16_t)c.b.size();
+      c.put({0x57, 0x10, 77, 0x3e});
+      c.patchBr(brOk, c.b.size());
+      ex.push_back({t0, e0, h0, cOob});
+      c.put({0x1c, 0x1d, 0x60, 0xac});
+      cw.addMethod(0x0009, "testByte4Fusion", "()I", 6, 4, std::move(c.b), std::move(ex));
+    }
+    {  // static int testScalarAndRefFreeGc(): non-escaping Val2 scalarization loop + Node2/Val2/int[] GC stress!
+      // loc0=sum, loc1=i, loc2=v (scalarized!), loc3=root, loc4=arr
+      ByteBuf c;
+      c.put({0x03, 0x3b, 0x03, 0x3c});
+      size_t lp = c.b.size();
+      c.put({0x1b, 0x10, 100});
+      size_t brEnd = c.br(0xa2);
+      c.op2(0xbb, cVal2);
+      c.put({0x59, 0x1b, 0x1b, 0x06, 0x68});
+      c.op2(0xb7, mVal2Init);
+      c.put({0x4d, 0x1a, 0x2c});
+      c.op2(0xb4, fVal2X);
+      c.put({0x2c});
+      c.op2(0xb4, fVal2Y);
+      c.put({0x60, 0x60, 0x3b, 0x84, 1, 1});
+      c.patchBr(c.br(0xa7), lp);
+      c.patchBr(brEnd, c.b.size());
+      // Build a small Node2 tree + int[16] + live Val2, run System.gc(), read fields back!
+      c.put({0x10, 16, 0xbc, 10, 0x3a, 4, 0x19, 4, 0x05, 0x10, 42, 0x4f});  // arr[2] = 42
+      c.op2(0xbb, cNode2);
+      c.put({0x59});
+      c.op2(0xbb, cNode2);
+      c.put({0x59, 0x01, 0x01, 0x10, 7});
+      c.op2(0xb7, mNode2Init);
+      c.op2(0xbb, cNode2);
+      c.put({0x59, 0x01, 0x01, 0x10, 9});
+      c.op2(0xb7, mNode2Init);
+      c.put({0x10, 11});
+      c.op2(0xb7, mNode2Init);
+      c.put({0x4e});
+      c.op2(0xb8, mSysGc);
+      // sum = sum_{0..99}(4*i) = 19800 + root.v(11) + root.a.v(7) + root.b.v(9) + arr[2](42) = 19869
+      c.put({0x1a, 0x2d});
+      c.op2(0xb4, fNode2V);
+      c.put({0x60, 0x2d});
+      c.op2(0xb4, fNode2A);
+      c.op2(0xb4, fNode2V);
+      c.put({0x60, 0x2d});
+      c.op2(0xb4, fNode2B);
+      c.op2(0xb4, fNode2V);
+      c.put({0x60, 0x19, 4, 0x05, 0x2e, 0x60, 0xac});
+      cw.addMethod(0x0009, "testScalarAndRefFreeGc", "()I", 8, 5, std::move(c.b));
+    }
+
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL LuaR3PortTest load\n"), 1;
+    JClass* cV2 = rt.findClass("Val2");
+    JClass* cN2 = rt.findClass("Node2");
+    if (!cV2 || !cN2 || cV2->hasRefFields || !cN2->hasRefFields)
+      return fprintf(stderr, "FAIL hasRefFields check: Val2=%d Node2=%d\n", cV2 ? cV2->hasRefFields : -1, cN2 ? cN2->hasRefFields : -1), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (jit.unswitchLoopCount < 1 || jit.byte4FuseCount < 3 || jit.scalarObjCount < 1)
+      return fprintf(stderr, "FAIL LuaR3PortTest opt counts: unswitch=%u byte4=%u scalar=%u\n",
+                     jit.unswitchLoopCount, jit.byte4FuseCount, jit.scalarObjCount),
+             1;
+    JClass* tc = rt.findClass("LuaR3PortTest");
+    if (!runInterpAndJit(rt, tc, "testUnswitch", "()I", 3825))
+      return 1;
+    if (!runInterpAndJit(rt, tc, "testSubstrAndMap", "()I", 313))
+      return 1;
+    {
+      // Verify Byte4Fusion exact match between interpreter and JIT!
+      JMethod* m = rt.findMethod(tc, "testByte4Fusion", "()I");
+      if (!m || !m->jitFn)
+        return fprintf(stderr, "FAIL testByte4Fusion not JITted\n"), 1;
+      bool savedJit = rt.jitEnabled;
+      rt.jitEnabled = false;
+      int32_t iv = interpret(rt, *tc, *m, {}).i();
+      rt.jitEnabled = savedJit;
+      int32_t jv = (int32_t)((intptr_t (*)())m->jitFn)();
+      if (iv != jv)
+        return fprintf(stderr, "FAIL testByte4Fusion: interp=%d jit=%d\n", iv, jv), 1;
+    }
+    if (!runInterpAndJit(rt, tc, "testScalarAndRefFreeGc", "()I", 19869))
+      return 1;
+    gHeap.freeAll();
+  }
+
   return 0;
 }
 

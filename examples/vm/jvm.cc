@@ -289,7 +289,8 @@ struct JMethod {
   std::vector<JLineNum> lineNumbers;
   std::vector<JAnnotation> annotations;
   bool isStatic = false, isAbstract = false, isPrivate = false, isSynchronized = false, jitFailed = false;
-  bool jitNoThrow = false, jitOnlyRtThrow = false;
+  bool jitNoThrow = false, jitOnlyRtThrow = false, jitReturnsNonNull = false;
+  JClass* jitExactRetCls = nullptr;
   uint32_t vtableIdx = ~0u;
   uint32_t irFuncIdx = ~0u;
   void* jitFn = nullptr;
@@ -330,7 +331,7 @@ struct JClass {
   std::vector<JAnnotation> annotations;
   uint32_t instSize = sizeof(JHeader);
   bool isBuiltin = false, isArray = false, isInterface = false, isAbstract = false, isPrimitive = false, isProxy = false;
-  bool layoutDone = false, clinitDone = false, hasClinit = false, gapUsed = false;
+  bool layoutDone = false, clinitDone = false, hasClinit = false, gapUsed = false, hasRefFields = false;
   uint8_t clinitState = 0;  // 0=uninit, 1=init-in-progress, 2=done, 3=erroneous
   pthread_t clinitOwner{};
   JClass* elemCls = nullptr;
@@ -380,6 +381,7 @@ struct JLambdaInfo {
   JClass* implCls = nullptr;
   JMethod* implMethod = nullptr;
   bool directJitOk = false;
+  std::vector<int64_t> capConstLen;
 };
 
 struct JRecordGetter {
@@ -530,12 +532,24 @@ struct GcHeap {
   std::vector<NativeHandle> nativeHandles;
   std::vector<JHeader*> weakRefs;
   std::unordered_map<std::string, JHeader*> internedStrings;
+  struct ShortSubEnt {
+    uint64_t tag;
+    JHeader* str;
+  };
+  static_assert(sizeof(ShortSubEnt) == 16 && offsetof(ShortSubEnt, tag) == 0 && offsetof(ShortSubEnt, str) == 8, "ShortSubEnt layout");
+  static constexpr uint32_t kShortSubCacheBits = 13;
+  static constexpr size_t kShortSubCacheSize = 1u << kShortSubCacheBits;
+  static constexpr size_t kShortSubMaxLen = 23;
+  ShortSubEnt shortSubCache[kShortSubCacheSize] = {};
+  JHeader* emptyStr = nullptr;
   static constexpr size_t kMinGcThreshold = 8 * 1024 * 1024;
   size_t bytesSinceGc = 0;
   size_t gcThreshold = kMinGcThreshold;
   size_t totalAllocBytes = 0;
   size_t gcRuns = 0;
   bool gcEnabled = true;
+
+  void clearShortSubCache() { memset(shortSubCache, 0, sizeof(shortSubCache)); }
 
   void setAllocRange(SlabHeader* sh, uint32_t from, uint32_t to) {
     if (from >= to)
@@ -699,25 +713,38 @@ struct GcHeap {
     return mem;
   }
 
+  static inline bool needsGcTrace(const JHeader* h) {
+    uint32_t k = h->kind & 0xffu;
+    if (k == HK_OBJ)
+      return h->cls && h->cls->hasRefFields;
+    return k == HK_REF_ARRAY || k == HK_STRBUF || k == HK_STRING_BOX || k == HK_LAMBDA;
+  }
+
   void markAddr(uintptr_t addr, std::vector<JHeader*>& wl) {
     if (addr < 4096)
       return;
-    // Check small slabs first via O(log N) binary search.
+    // Check small slabs first via O(log N) binary search with fast bounds reject.
     if (!slabs.empty()) {
-      auto it = std::upper_bound(slabs.begin(), slabs.end(), (SlabHeader*)addr);
-      if (it != slabs.begin()) {
-        SlabHeader* sh = *(it - 1);
-        uintptr_t base = (uintptr_t)sh;
-        if (addr >= base + kSlabDataOff && addr < base + kSlabSize && sh->slotSize) {
-          uint32_t idx = (uint32_t)((addr - (base + kSlabDataOff)) / sh->slotSize);
-          if (idx < sh->bump) {
-            uint64_t bit = 1ULL << (idx & 63);
-            if ((sh->allocBits[idx >> 6] & bit) && !(sh->markBits[idx >> 6] & bit)) {
-              sh->markBits[idx >> 6] |= bit;
-              wl.push_back((JHeader*)(base + kSlabDataOff + (size_t)idx * sh->slotSize));
+      uintptr_t minS = (uintptr_t)slabs.front() + kSlabDataOff;
+      uintptr_t maxS = (uintptr_t)slabs.back() + kSlabSize;
+      if (addr >= minS && addr < maxS) {
+        auto it = std::upper_bound(slabs.begin(), slabs.end(), (SlabHeader*)addr);
+        if (it != slabs.begin()) {
+          SlabHeader* sh = *(it - 1);
+          uintptr_t base = (uintptr_t)sh;
+          if (addr >= base + kSlabDataOff && addr < base + kSlabSize && sh->slotSize) {
+            uint32_t idx = (uint32_t)((addr - (base + kSlabDataOff)) / sh->slotSize);
+            if (idx < sh->bump) {
+              uint64_t bit = 1ULL << (idx & 63);
+              if ((sh->allocBits[idx >> 6] & bit) && !(sh->markBits[idx >> 6] & bit)) {
+                sh->markBits[idx >> 6] |= bit;
+                JHeader* h = (JHeader*)(base + kSlabDataOff + (size_t)idx * sh->slotSize);
+                if (needsGcTrace(h))
+                  wl.push_back(h);
+              }
             }
+            return;
           }
-          return;
         }
       }
     }
@@ -726,7 +753,8 @@ struct GcHeap {
       if (addr >= base && addr < base + lo.bytes) {
         if (!(lo.ptr->kind & kMarkFlag)) {
           lo.ptr->kind |= kMarkFlag;
-          wl.push_back(lo.ptr);
+          if (needsGcTrace(lo.ptr))
+            wl.push_back(lo.ptr);
         }
         return;
       }
@@ -747,24 +775,28 @@ struct GcHeap {
     return (sh->markBits[idx >> 6] & (1ULL << (idx & 63))) != 0;
   }
 
-  void markExact(JHeader* h, std::vector<JHeader*>& wl) {
+  inline bool markBit(JHeader* h) {
     if (!h)
-      return;
+      return false;
     if (!(h->kind & kLargeFlag)) {
       SlabHeader* sh = (SlabHeader*)((uintptr_t)h & ~kSlabMask);
       uint32_t off = (uint32_t)((uintptr_t)h - ((uintptr_t)sh + kSlabDataOff));
       uint32_t idx = (uint32_t)(((uint64_t)off * sh->invSlotMul) >> 32);
       uint64_t bit = 1ULL << (idx & 63);
-      if (!(sh->markBits[idx >> 6] & bit)) {
-        sh->markBits[idx >> 6] |= bit;
-        wl.push_back(h);
-      }
-      return;
+      if (sh->markBits[idx >> 6] & bit)
+        return false;
+      sh->markBits[idx >> 6] |= bit;
+      return true;
     }
-    if (!(h->kind & kMarkFlag)) {
-      h->kind |= kMarkFlag;
+    if (h->kind & kMarkFlag)
+      return false;
+    h->kind |= kMarkFlag;
+    return true;
+  }
+
+  void markExact(JHeader* h, std::vector<JHeader*>& wl) {
+    if (markBit(h) && needsGcTrace(h))
       wl.push_back(h);
-    }
   }
 
   __attribute__((noinline)) void collect();
@@ -795,6 +827,8 @@ struct GcHeap {
       fb.end = nullptr;
     }
     internedStrings.clear();
+    clearShortSubCache();
+    emptyStr = nullptr;
     bytesSinceGc = 0;
     gcThreshold = kMinGcThreshold;
     totalAllocBytes = 0;
@@ -874,6 +908,7 @@ static void jvmEnterMultiThreaded() {
   pthread_mutex_lock(&gHeapMutex);
   if (!gMultiThreaded.load(std::memory_order_relaxed)) {
     gHeap.syncFastBumps();
+    gHeap.clearShortSubCache();
     for (auto& fb : gHeap.fastBump) {
       fb.ptr = nullptr;
       fb.end = nullptr;
@@ -1715,6 +1750,7 @@ struct JvmRuntime {
     c->instSize = super ? super->instSize : (uint32_t)sizeof(JHeader);
     if (super) {
       c->refFieldOffsets = super->refFieldOffsets;
+      c->hasRefFields = !c->refFieldOffsets.empty();
       c->vtable = super->vtable;
       c->vtableMethods = super->vtableMethods;
     }
@@ -1745,8 +1781,10 @@ struct JvmRuntime {
       uint32_t off = (c->instSize + f.size - 1u) & ~(uint32_t)(f.size - 1u);
       f.offset = off;
       c->instSize = off + f.size;
-      if (f.ty == JT_REF)
+      if (f.ty == JT_REF) {
         c->refFieldOffsets.push_back(f.offset);
+        c->hasRefFields = true;
+      }
     }
     c->fields.push_back(std::move(f));
   }
@@ -3134,8 +3172,10 @@ struct JvmRuntime {
 
     uint32_t off = c->superCls ? c->superCls->instSize : (uint32_t)sizeof(JHeader);
     c->gapUsed = c->superCls && c->superCls != clsObject ? c->superCls->gapUsed : false;
-    if (c->superCls)
+    if (c->superCls) {
       c->refFieldOffsets = c->superCls->refFieldOffsets;
+      c->hasRefFields = !c->refFieldOffsets.empty();
+    }
 
     for (JField& f : c->fields) {
       if (f.isStatic) {
@@ -3165,8 +3205,10 @@ struct JvmRuntime {
         off = (off + f.size - 1u) & ~(uint32_t)(f.size - 1u);
         f.offset = off;
         off += f.size;
-        if (f.ty == JT_REF)
+        if (f.ty == JT_REF) {
           c->refFieldOffsets.push_back(f.offset);
+          c->hasRefFields = true;
+        }
       }
     }
     c->instSize = (off + 7u) & ~7u;
@@ -3674,6 +3716,7 @@ __attribute__((noinline)) void GcHeap::collect() {
   markExact(gNullSentinel, wl);
   markExact(gSystemClassLoader, wl);
   markExact(gCurThread, wl);
+  markExact(emptyStr, wl);
   for (JHeader* th : gThreadRoots)
     markExact(th, wl);
   for (JHeader* h : gIntCache)
@@ -3694,40 +3737,77 @@ __attribute__((noinline)) void GcHeap::collect() {
     }
   }
 
-  // 3. Exact heap tracing.
+  // 3. Exact heap tracing (tail-chained to avoid pushing the last child on wl).
   while (!wl.empty()) {
     JHeader* h = wl.back();
     wl.pop_back();
-    uint32_t k = heapKind(h);
-    if (k == HK_OBJ) {
-      if (JClass* c = h->cls) {
-        uint8_t* base = (uint8_t*)h;
-        for (uint32_t off : c->refFieldOffsets) {
-          JHeader* child = nullptr;
-          memcpy(&child, base + off, sizeof(child));
-          markExact(child, wl);
+    while (h) {
+      JHeader* next = nullptr;
+      uint32_t k = heapKind(h);
+      if (__builtin_expect(k == HK_OBJ, 1)) {
+        if (JClass* c = h->cls) {
+          const uint32_t* offs = c->refFieldOffsets.data();
+          size_t n = c->refFieldOffsets.size();
+          const uint8_t* base = (const uint8_t*)h;
+          if (n == 2) {
+            JHeader *c0, *c1;
+            memcpy(&c0, base + offs[0], sizeof(c0));
+            memcpy(&c1, base + offs[1], sizeof(c1));
+            if (c1)
+              __builtin_prefetch(c1, 0, 1);
+            if (c0 && markBit(c0) && (c0->cls == c || needsGcTrace(c0)))
+              next = c0;
+            if (c1 && markBit(c1) && (c1->cls == c || needsGcTrace(c1))) {
+              if (next)
+                wl.push_back(next);
+              next = c1;
+            }
+          } else if (n == 1) {
+            JHeader* c0;
+            memcpy(&c0, base + offs[0], sizeof(c0));
+            if (c0 && markBit(c0) && (c0->cls == c || needsGcTrace(c0)))
+              next = c0;
+          } else {
+            for (size_t i = 0; i < n; i++) {
+              JHeader* child;
+              memcpy(&child, base + offs[i], sizeof(child));
+              if (child && markBit(child) && needsGcTrace(child)) {
+                if (next)
+                  wl.push_back(next);
+                next = child;
+              }
+            }
+          }
+        }
+      } else if (k == HK_REF_ARRAY) {
+        JHeader** elems = (JHeader**)(h + 1);
+        for (int32_t i = 0; i < h->len; i++) {
+          JHeader* child = elems[i];
+          if (child && markBit(child) && needsGcTrace(child)) {
+            if (next)
+              wl.push_back(next);
+            next = child;
+          }
+        }
+      } else if (k == HK_STRBUF) {
+        JStrBufBody* sb = (JStrBufBody*)(h + 1);
+        markExact(sb->buf, wl);
+      } else if (k == HK_STRING_BOX) {
+        JStringBoxBody* sb = (JStringBoxBody*)(h + 1);
+        markExact(sb->inner, wl);
+      } else if (k == HK_LAMBDA) {
+        JLambdaBody* lb = (JLambdaBody*)(h + 1);
+        if (lb->info) {
+          uint64_t* caps = (uint64_t*)(lb + 1);
+          for (size_t i = 0; i < lb->info->capTypes.size(); i++)
+            if (lb->info->capTypes[i] == JT_REF)
+              markAddr((uintptr_t)caps[i], wl);
         }
       }
-    } else if (k == HK_REF_ARRAY) {
-      JHeader** elems = (JHeader**)(h + 1);
-      for (int32_t i = 0; i < h->len; i++)
-        markExact(elems[i], wl);
-    } else if (k == HK_STRBUF) {
-      JStrBufBody* sb = (JStrBufBody*)(h + 1);
-      markExact(sb->buf, wl);
-    } else if (k == HK_STRING_BOX) {
-      JStringBoxBody* sb = (JStringBoxBody*)(h + 1);
-      markExact(sb->inner, wl);
-    } else if (k == HK_LAMBDA) {
-      JLambdaBody* lb = (JLambdaBody*)(h + 1);
-      if (lb->info) {
-        uint64_t* caps = (uint64_t*)(lb + 1);
-        for (size_t i = 0; i < lb->info->capTypes.size(); i++)
-          if (lb->info->capTypes[i] == JT_REF)
-            markAddr((uintptr_t)caps[i], wl);
-      }
+      h = next;
     }
   }
+  clearShortSubCache();
 
   // Clear unreachable WeakReference / SoftReference referents after marking completes.
   size_t wrW = 0;
@@ -3814,6 +3894,8 @@ __attribute__((noinline)) void GcHeap::collect() {
       else
         installBumpSlab(sh->sizeClass, sh);
     }
+    if (liveSlots == sh->bump)
+      continue;
     uint8_t* dataBase = (uint8_t*)sh + kSlabDataOff;
     for (uint32_t w = 0; w < nWords; w++) {
       uint64_t freeMask = ~sh->allocBits[w];
@@ -3903,6 +3985,53 @@ static void* jvmMultiNewArray(void* arrClsPtr, const int32_t* dims, int32_t ndim
   return jvmNewMultiArrayRec((JClass*)arrClsPtr, dims, ndims);
 }
 
+static inline bool strBytesEq(const char* a, const char* b, size_t len) {
+  if (len <= 8) {
+    if (len >= 4) {
+      uint32_t a0, b0, a1, b1;
+      memcpy(&a0, a, 4);
+      memcpy(&b0, b, 4);
+      memcpy(&a1, a + len - 4, 4);
+      memcpy(&b1, b + len - 4, 4);
+      return a0 == b0 && a1 == b1;
+    }
+    if (len == 0)
+      return true;
+    return a[0] == b[0] && a[len >> 1] == b[len >> 1] && a[len - 1] == b[len - 1];
+  }
+  if (len <= 16) {
+    uint64_t a0, b0, a1, b1;
+    memcpy(&a0, a, 8);
+    memcpy(&b0, b, 8);
+    memcpy(&a1, a + len - 8, 8);
+    memcpy(&b1, b + len - 8, 8);
+    return a0 == b0 && a1 == b1;
+  }
+  if (len <= 24) {
+    uint64_t a0, b0, a1, b1, a2, b2;
+    memcpy(&a0, a, 8);
+    memcpy(&b0, b, 8);
+    memcpy(&a1, a + 8, 8);
+    memcpy(&b1, b + 8, 8);
+    memcpy(&a2, a + len - 8, 8);
+    memcpy(&b2, b + len - 8, 8);
+    return a0 == b0 && a1 == b1 && a2 == b2;
+  }
+  return memcmp(a, b, len) == 0;
+}
+
+static inline uint64_t wyMix64(uint64_t a, uint64_t b) {
+#if defined(__SIZEOF_INT128__)
+  __uint128_t r = (__uint128_t)a * (__uint128_t)b;
+  return (uint64_t)r ^ (uint64_t)(r >> 64);
+#else
+  uint64_t h = (a ^ b) * 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  return h ^ (h >> 33);
+#endif
+}
+
 static JHeader* jvmNewString(const char* s, size_t len) {
   JHeader* h = (JHeader*)gHeap.allocRaw(sizeof(JHeader) + sizeof(JStringBody) + len + 1, HK_STRING);
   h->len = (int32_t)len;
@@ -3912,6 +4041,78 @@ static JHeader* jvmNewString(const char* s, size_t len) {
     memcpy(dst, s, len);
   dst[len] = '\0';
   return h;
+}
+
+static JHeader* jvmNewStringWithHash(const char* s, size_t len) {
+  JHeader* h = jvmNewString(s, len);
+  uint32_t jh = 0;
+  const uint8_t* p = (const uint8_t*)s;
+  for (size_t i = 0; i < len; i++)
+    jh = jh * 31u + p[i];
+  *(int32_t*)(h + 1) = (int32_t)jh;
+  return h;
+}
+
+static void* jvmStrSubShort(const char* p, int32_t n) {
+  if (n <= 0) {
+    if (!gHeap.emptyStr)
+      gHeap.emptyStr = jvmNewString("", 0);
+    return gHeap.emptyStr;
+  }
+  size_t len = (size_t)n;
+  if (__builtin_expect(gMultiThreaded.load(std::memory_order_acquire) || len > GcHeap::kShortSubMaxLen, 0))
+    return jvmNewStringWithHash(p, len);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  if (len <= 7) {
+    uint64_t w = 0;
+    memcpy(&w, p, len);
+    uint64_t tag = w | ((uint64_t)len << 56);
+    size_t ci = (size_t)((tag * 0x9e3779b97f4a7c15ULL) >> (64 - GcHeap::kShortSubCacheBits));
+    GcHeap::ShortSubEnt& ent = gHeap.shortSubCache[ci];
+    if (ent.tag == tag && ent.str)
+      return ent.str;
+    char tmp[8];
+    memcpy(tmp, p, len);
+    JHeader* ns = jvmNewStringWithHash(tmp, len);
+    gHeap.shortSubCache[ci] = {tag, ns};
+    return ns;
+  }
+#endif
+  uint64_t h64 = 0;
+  if (len <= 8) {
+    uint64_t w = 0;
+    if (len >= 4) {
+      uint32_t w0 = 0, w1 = 0;
+      memcpy(&w0, p, 4);
+      memcpy(&w1, p + len - 4, 4);
+      w = (uint64_t)w0 | ((uint64_t)w1 << 32);
+    } else {
+      const uint8_t* b = (const uint8_t*)p;
+      w = (uint64_t)b[0] | ((uint64_t)b[len >> 1] << 8) | ((uint64_t)b[len - 1] << 16);
+    }
+    h64 = wyMix64(w ^ (0xbf58476d1ce4e5b9ULL + (uint64_t)len), 0x94d049bb133111ebULL);
+  } else if (len <= 16) {
+    uint64_t w0 = 0, w1 = 0;
+    memcpy(&w0, p, 8);
+    memcpy(&w1, p + len - 8, 8);
+    h64 = wyMix64(w0 ^ (0xbf58476d1ce4e5b9ULL + (uint64_t)len), w1 ^ 0x94d049bb133111ebULL);
+  } else {
+    uint64_t w0 = 0, w1 = 0, w2 = 0;
+    memcpy(&w0, p, 8);
+    memcpy(&w1, p + 8, 8);
+    memcpy(&w2, p + len - 8, 8);
+    h64 = wyMix64(wyMix64(w0 ^ (0xbf58476d1ce4e5b9ULL + (uint64_t)len), w1 ^ 0x94d049bb133111ebULL), w2 ^ 0x9e3779b97f4a7c15ULL);
+  }
+  uint64_t tag = (h64 & 0x00ffffffffffffffULL) | ((uint64_t)len << 56);
+  size_t ci = (size_t)(h64 >> (64 - GcHeap::kShortSubCacheBits));
+  GcHeap::ShortSubEnt& ent = gHeap.shortSubCache[ci];
+  if (ent.tag == tag && ent.str && strBytesEq(jstrData(ent.str), p, len))
+    return ent.str;
+  char tmp[GcHeap::kShortSubMaxLen];
+  memcpy(tmp, p, len);
+  JHeader* ns = jvmNewStringWithHash(tmp, len);
+  gHeap.shortSubCache[ci] = {tag, ns};
+  return ns;
 }
 
 static JHeader* jvmInternString(const std::string& s) {
@@ -4635,7 +4836,7 @@ static int32_t jvmStrHash(void* s) {
 
 static int32_t jvmStrEqBytes(void* a, void* b) {
   JHeader *ha = (JHeader*)a, *hb = (JHeader*)b;
-  return memcmp(jstrData(ha), jstrData(hb), (size_t)ha->len) == 0 ? 1 : 0;
+  return strBytesEq(jstrData(ha), jstrData(hb), (size_t)ha->len) ? 1 : 0;
 }
 
 static int32_t jvmObjectEquals(void* a, void* b) {
@@ -5022,7 +5223,12 @@ static void* jvmStrSub1(void* s, int32_t begin) {
   JHeader* h = (JHeader*)s;
   if (begin < 0 || begin > h->len)
     jvmThrowNew("java/lang/StringIndexOutOfBoundsException", std::to_string(begin));
-  return jvmNewString(jstrData(h) + begin, (size_t)(h->len - begin));
+  if (begin == 0)
+    return s;
+  int32_t n = h->len - begin;
+  if ((size_t)n <= GcHeap::kShortSubMaxLen)
+    return jvmStrSubShort(jstrData(h) + begin, n);
+  return jvmNewString(jstrData(h) + begin, (size_t)n);
 }
 static void* jvmStrSub2(void* s, int32_t begin, int32_t end) {
   if (!s)
@@ -5030,7 +5236,12 @@ static void* jvmStrSub2(void* s, int32_t begin, int32_t end) {
   JHeader* h = (JHeader*)s;
   if (begin < 0 || end > h->len || begin > end)
     jvmThrowNew("java/lang/StringIndexOutOfBoundsException", std::to_string(begin));
-  return jvmNewString(jstrData(h) + begin, (size_t)(end - begin));
+  if (begin == 0 && end == h->len)
+    return s;
+  int32_t n = end - begin;
+  if ((size_t)n <= GcHeap::kShortSubMaxLen)
+    return jvmStrSubShort(jstrData(h) + begin, n);
+  return jvmNewString(jstrData(h) + begin, (size_t)n);
 }
 static void* jvmStrValI(int32_t v) {
   std::string s = std::to_string(v);
@@ -6069,7 +6280,7 @@ static bool hmKeyEq(void* a, void* b, bool identity = false) {
     return false;
   JHeader *ha = (JHeader*)a, *hb = (JHeader*)b;
   if (gRt && ha->cls == gRt->clsString && hb->cls == gRt->clsString)
-    return ha->len == hb->len && memcmp(jstrData(ha), jstrData(hb), (size_t)ha->len) == 0;
+    return ha->len == hb->len && strBytesEq(jstrData(ha), jstrData(hb), (size_t)ha->len);
   if (gRt && ha->cls == gRt->clsInteger && hb->cls == gRt->clsInteger)
     return jvmUnboxInt(a) == jvmUnboxInt(b);
   return jvmObjectEquals(a, b) != 0;
@@ -6166,7 +6377,7 @@ static int32_t jvmHmKeyEqFast(void* a, void* b) {
   if (ha->cls != hb->cls)
     return 0;
   if (gRt && ha->cls == gRt->clsString)
-    return ha->len == hb->len && memcmp(jstrData(ha), jstrData(hb), (size_t)ha->len) == 0 ? 1 : 0;
+    return ha->len == hb->len && strBytesEq(jstrData(ha), jstrData(hb), (size_t)ha->len) ? 1 : 0;
   if (gRt && ha->cls == gRt->clsInteger)
     return jvmUnboxInt(a) == jvmUnboxInt(b) ? 1 : 0;
   return 0;
@@ -27264,6 +27475,7 @@ struct JvmJit {
   static constexpr u8 kTcBbLim = 21;
   static constexpr u8 kTcBbOff = 22;
   static constexpr u8 kTcBbBe = 23;
+  static constexpr u8 kTcSubCache = 24;
   static constexpr u8 kTcBump = 33;
   u32 nUserFuncs = 0;
   static constexpr u8 kTcArrLen = 34;
@@ -27278,6 +27490,59 @@ struct JvmJit {
   u32 simdF64Lanes = 0;
   u32 simdOuterCount = 0;
   u32 bceLoopCount = 0;
+  u32 unswitchLoopCount = 0;
+  u32 byte4FuseCount = 0;
+  u32 scalarObjCount = 0;
+  bool usesFieldReflect = false;
+  std::unordered_set<uint64_t> writtenStaticFields;
+  std::unordered_set<uint64_t> writtenInstFields;
+  std::unordered_map<const JMethod*, JLambdaInfo*> singleLambdaImpl;
+
+  static uint64_t fieldKey(const JClass* owner, uint32_t offset) {
+    return ((uint64_t)(uintptr_t)owner << 16) ^ (uint64_t)offset;
+  }
+  bool isRoStaticField(const JClass* owner, uint32_t offset) const {
+    return !usesFieldReflect && owner && !writtenStaticFields.count(fieldKey(owner, offset));
+  }
+  bool isRoInstField(const JClass* owner, uint32_t offset) const {
+    return !usesFieldReflect && owner && !writtenInstFields.count(fieldKey(owner, offset));
+  }
+  static bool isGiantLoopFreeMethod(const JMethod& m) {
+    if (m.code.size() <= 400)
+      return false;
+    const uint8_t* code = m.code.data();
+    size_t len = m.code.size();
+    uint32_t branches = 0;
+    for (size_t pc = 0; pc < len;) {
+      uint8_t op = code[pc];
+      size_t nxt = pc + instrLen(code, pc);
+      if ((op >= 0x99 && op <= 0xa7) || op == 0xc6 || op == 0xc7 || op == 0xc8) {
+        int32_t disp = (op == 0xc8) ? rdS4(code, pc + 1) : rdS2(code, pc + 1);
+        if (disp <= 0)
+          return false;
+        branches++;
+      } else if (op == 0xaa || op == 0xab) {
+        size_t p = (pc + 4) & ~(size_t)3;
+        if (rdS4(code, p) <= 0)
+          return false;
+        if (op == 0xaa) {
+          int32_t n = rdS4(code, p + 8) - rdS4(code, p + 4);
+          for (int32_t i = 0; i <= n; i++)
+            if (rdS4(code, p + 12 + (size_t)i * 4) <= 0)
+              return false;
+          branches += (uint32_t)(n + 1);
+        } else {
+          int32_t np = rdS4(code, p + 4);
+          for (int32_t i = 0; i < np; i++)
+            if (rdS4(code, p + 12 + (size_t)i * 8) <= 0)
+              return false;
+          branches += (uint32_t)np;
+        }
+      }
+      pc = nxt;
+    }
+    return branches >= 24 || len > 1200;
+  }
 
   u8 fieldTbaa(const JClass* owner, uint32_t offset, bool isStatic) {
     uint64_t key = ((uint64_t)(uintptr_t)owner << 16) ^ ((uint64_t)offset << 1) ^ (isStatic ? 1ULL : 0ULL);
@@ -27335,6 +27600,7 @@ struct JvmJit {
         {"jvm_switch_dispatch", (void*)&jvmSwitchDispatch, "ILLI"},
         {"jvm_new_strbox", (void*)&jvmNewStringBox, "L"},
         {"jvm_str_eq_bytes", (void*)&jvmStrEqBytes, "ILL"},
+        {"jvm_str_sub_short", (void*)&jvmStrSubShort, "LLI"},
         {"jvm_hm_keyeq", (void*)&jvmHmKeyEqFast, "ILL"},
         {"jvm_throwable_addsup", (void*)&jvmThrowableAddSuppressed, "VLL"},
         {"jvm_throwable_getsup", (void*)&jvmThrowableGetSuppressed, "LL"},
@@ -27886,7 +28152,16 @@ struct JvmJit {
             if (rty != JT_VOID) {
               bool isItrRet = mn == "iterator" && (cn == "java/util/ArrayList" || cn == "java/util/HashSet" ||
                                                    (cn == "java/util/List" && recv.exactCls == rt.clsArrayList));
-              nnStk.push_back({(uint8_t)(isItrRet ? 1 : 0), isItrRet ? rt.clsItr : nullptr});
+              uint8_t rnn = isItrRet ? 1 : 0;
+              JClass* rcls = isItrRet ? rt.clsItr : nullptr;
+              if (!rnn && (op == 0xb8 || op == 0xb7)) {
+                if (JClass* tc = rt.findClass(cn))
+                  if (JMethod* tm = rt.findMethod(tc, mn, md); tm && tm->jitReturnsNonNull) {
+                    rnn = 1;
+                    rcls = tm->jitExactRetCls;
+                  }
+              }
+              nnStk.push_back({rnn, rcls});
             }
           } else if (op == 0xba) {
             uint16_t cpIdx = rdU2(code, pc + 1);
@@ -27945,11 +28220,23 @@ struct JvmJit {
         locExactCls[li] = (astoreCnt[li] > 0 && !astoreClsBad[li]) ? astoreCls[li] : nullptr;
     }
     std::vector<uint8_t> locAlwaysNonNull(m.maxLocals + 2, 0);
+    std::vector<int64_t> locConstArrLen(m.maxLocals + 2, -1);
     if (!m.isStatic && astoreCnt[0] == 0)
       locAlwaysNonNull[0] = 1;
     for (size_t li = paramSlots; li < astoreCnt.size(); li++)
       if (astoreCnt[li] > 0 && astoreAllNonNull[li])
         locAlwaysNonNull[li] = 1;
+    if (auto lit = singleLambdaImpl.find(&m); lit != singleLambdaImpl.end() && lit->second) {
+      JLambdaInfo* li = lit->second;
+      size_t sl = 0;
+      for (size_t ci = 0; ci < li->capTypes.size(); ci++) {
+        if (ci < li->capConstLen.size() && li->capConstLen[ci] >= 0 && sl < astoreCnt.size() && astoreCnt[sl] == 0) {
+          locAlwaysNonNull[sl] = 1;
+          locConstArrLen[sl] = li->capConstLen[ci];
+        }
+        sl += isCat2(li->capTypes[ci]) ? 2 : 1;
+      }
+    }
 
     // 3c. Counted-Loop Range-Check & Null-Check Hoisting (BCE / Preheader Versioning) analysis.
     struct BoundExpr {
@@ -28219,7 +28506,11 @@ struct JvmJit {
         bool loopHasCall = false;
         std::vector<std::pair<JClass*, uint32_t>> writtenFields;
         auto isFieldInv = [&](JClass* owner, uint32_t foff) -> bool {
-          if (loopHasCall || !owner)
+          if (!owner)
+            return false;
+          if (isRoInstField(owner, foff))
+            return true;
+          if (loopHasCall)
             return false;
           for (const auto& wf : writtenFields)
             if (wf.first == owner && wf.second == foff)
@@ -29546,6 +29837,13 @@ struct JvmJit {
                   retNN = 1;
                   retCls = rt.clsString;
                 }
+              } else if (op == 0xb8 || op == 0xb7) {
+                if (JClass* tc = rt.findClass(cn))
+                  if (JMethod* tm = rt.findMethod(tc, mn, md); tm && tm->jitReturnsNonNull) {
+                    retNN = 1;
+                    if (tm->jitExactRetCls)
+                      retCls = tm->jitExactRetCls;
+                  }
               }
               sstk.push_back({retNN, -1, isCat2(rty), retCls});
             }
@@ -29663,6 +29961,549 @@ struct JvmJit {
         }
       }
     }
+
+    // 3e2. Counted-Loop Unswitching analysis for invariant polymorphic virtual/interface/lambda receivers.
+    struct UnswitchLoop {
+      size_t loopIdx = 0;
+      int32_t recvLoc = -1;
+      std::vector<JClass*> targetClasses;
+    };
+    std::vector<UnswitchLoop> unswitchLoops;
+    if (!allCountedLoops.empty() && !hasTry) {
+      for (size_t li = 0; li < allCountedLoops.size(); li++) {
+        const BceLoop& L = allCountedLoops[li];
+        if (L.body.size() > 10 || L.hdr >= nBlk)
+          continue;
+        bool hasInner = false;
+        for (size_t lj = 0; lj < allCountedLoops.size(); lj++)
+          if (lj != li && L.inLoop[allCountedLoops[lj].hdr] && allCountedLoops[lj].body.size() < L.body.size()) {
+            hasInner = true;
+            break;
+          }
+        if (hasInner)
+          continue;
+        std::vector<uint8_t> locWr(m.maxLocals + 2, 0);
+        for (size_t b : L.body) {
+          for (size_t pc = blkPc[b], endPc = b + 1 < nBlk ? blkPc[b + 1] : len; pc < endPc; pc += instrLen(code, pc)) {
+            uint8_t op = code[pc];
+            int32_t wl = -1;
+            if (op >= 0x36 && op <= 0x4e)
+              wl = op <= 0x3a ? code[pc + 1] : (int32_t)((op - 0x3b) & 3);
+            else if (op == 0x84)
+              wl = code[pc + 1];
+            else if (op == 0xc4 && (code[pc + 1] == 0x84 || (code[pc + 1] >= 0x36 && code[pc + 1] <= 0x3a)))
+              wl = rdU2(code, pc + 2);
+            if (wl >= 0 && (size_t)wl < locWr.size())
+              locWr[(size_t)wl] = 1;
+          }
+        }
+        bool foundU = false;
+        for (size_t b : L.body) {
+          if (foundU)
+            break;
+          struct UVal {
+            int32_t loc = -1;
+            bool cat2 = false;
+          };
+          std::vector<UVal> ustk(entryStk[b].size());
+          for (size_t si = 0; si < entryStk[b].size(); si++)
+            ustk[si].cat2 = isCat2(entryStk[b][si]);
+          auto upop = [&]() -> UVal {
+            if (ustk.empty())
+              return {};
+            UVal v = ustk.back();
+            ustk.pop_back();
+            return v;
+          };
+          for (size_t pc = blkPc[b], endPc = b + 1 < nBlk ? blkPc[b + 1] : len; pc < endPc && !foundU;) {
+            uint8_t op = code[pc];
+            size_t nxt = pc + instrLen(code, pc);
+            if (op == 0x19 || (op >= 0x2a && op <= 0x2d) || (op == 0xc4 && code[pc + 1] == 0x19)) {
+              int32_t sl = op == 0x19 ? code[pc + 1] : (op == 0xc4 ? rdU2(code, pc + 2) : (int32_t)(op - 0x2a));
+              ustk.push_back({sl, false});
+            } else if (op >= 0xb6 && op <= 0xb9) {
+              std::string cn, mn, md;
+              cls.memberRef(rdU2(code, pc + 1), cn, mn, md);
+              std::vector<JType> pty;
+              JType rty = JT_VOID;
+              parseMethodDesc(md, pty, rty);
+              for (size_t k = pty.size(); k--;)
+                upop();
+              UVal recv = (op != 0xb8) ? upop() : UVal{};
+              if ((op == 0xb6 || op == 0xb9) && recv.loc >= 0 && (size_t)recv.loc < locWr.size() && !locWr[(size_t)recv.loc]) {
+                JClass* knownC = ((size_t)recv.loc < blkEntryCls[L.hdr].size()) ? blkEntryCls[L.hdr][(size_t)recv.loc] : kClsBot;
+                if (!knownC || knownC == kClsBot) {
+                  JClass* tc = rt.findClass(cn);
+                  if (tc && (!tc->isBuiltin || tc->isInterface)) {
+                    std::vector<JvmRuntime::ChaTarget> tgts;
+                    rt.collectChaTargets(tc, mn, md, tgts);
+                    if (tgts.size() >= 2 && tgts.size() <= 3) {
+                      bool ok = true, allSame = true;
+                      JMethod* m0 = nullptr;
+                      JLambdaInfo* l0 = nullptr;
+                      std::vector<JClass*> tcls;
+                      for (const auto& t : tgts) {
+                        if (!t.cls || !t.method || t.method->irFuncIdx == ~0u || (t.lambda && !t.lambda->directJitOk)) {
+                          ok = false;
+                          break;
+                        }
+                        if (!m0) {
+                          m0 = t.method;
+                          l0 = t.lambda;
+                        } else if (t.method != m0 || t.lambda != l0) {
+                          allSame = false;
+                        }
+                        if (std::find(tcls.begin(), tcls.end(), t.cls) == tcls.end())
+                          tcls.push_back(t.cls);
+                      }
+                      if (ok && !allSame && tcls.size() >= 2) {
+                        unswitchLoops.push_back({li, recv.loc, std::move(tcls)});
+                        foundU = true;
+                      }
+                    }
+                  }
+                }
+              }
+              if (rty != JT_VOID)
+                ustk.push_back({-1, isCat2(rty)});
+            } else if (op == 0xba) {
+              uint16_t cpIdx = rdU2(code, pc + 1);
+              std::string nm, md;
+              cls.nameAndType((uint16_t)cls.cp[cpIdx].u2, nm, md);
+              std::vector<JType> pty;
+              JType rty = JT_VOID;
+              parseMethodDesc(md, pty, rty);
+              for (size_t k = pty.size(); k--;)
+                upop();
+              if (rty != JT_VOID)
+                ustk.push_back({-1, isCat2(rty)});
+            } else if (op >= 0x57 && op <= 0x5f) {
+              if (!ustk.empty() && ((op == 0x57 || op == 0x59) ||
+                                    ((op == 0x58 || op == 0x5c) && (ustk.back().cat2 || ustk.size() >= 2)) ||
+                                    ((op == 0x5a || op == 0x5f) && ustk.size() >= 2) ||
+                                    ((op == 0x5b || op == 0x5d) && ustk.size() >= 3) ||
+                                    (op == 0x5e && ustk.size() >= 4)))
+                applyStackOp(op, ustk, [](const UVal& s) { return s.cat2; });
+              else
+                ustk.clear();
+            } else if ((op >= 0x01 && op <= 0x14) || (op >= 0x15 && op <= 0x2d) || (op == 0xc4 && code[pc + 1] >= 0x15 && code[pc + 1] <= 0x19) || op == 0xbb || op == 0xb2) {
+              bool c2 = (op == 0x09 || op == 0x0a || op == 0x0e || op == 0x0f || op == 0x14 ||
+                         op == 0x16 || op == 0x18 || (op >= 0x1e && op <= 0x21) || (op >= 0x26 && op <= 0x29) ||
+                         (op == 0xc4 && (code[pc + 1] == 0x16 || code[pc + 1] == 0x18)));
+              if (op == 0xb2) {
+                std::string cn, fn, fd;
+                cls.memberRef(rdU2(code, pc + 1), cn, fn, fd);
+                size_t fp = 0;
+                c2 = isCat2(parseFieldType(fd, fp));
+              }
+              ustk.push_back({-1, c2});
+            } else if ((op >= 0x36 && op <= 0x4e) || (op == 0xc4 && code[pc + 1] >= 0x36 && code[pc + 1] <= 0x3a) || op == 0xb3 || op == 0xc2 || op == 0xc3) {
+              upop();
+            } else if ((op >= 0x2e && op <= 0x35) || (op >= 0x60 && op <= 0x73) || (op >= 0x78 && op <= 0x83) || (op >= 0x94 && op <= 0x98)) {
+              upop();
+              upop();
+              bool c2 = (op >= 0x2e && op <= 0x35)   ? isCat2(kArrElem[op - 0x2e].ty)
+                        : (op >= 0x60 && op <= 0x73) ? (((op - 0x60) & 3) == 1 || ((op - 0x60) & 3) == 3)
+                        : (op >= 0x78 && op <= 0x83) ? ((op & 1) != 0)
+                                                     : false;
+              ustk.push_back({-1, c2});
+            } else if (op >= 0x4f && op <= 0x56) {
+              upop();
+              upop();
+              upop();
+            } else if (op == 0xb4 || op == 0xbc || op == 0xbd || op == 0xbe || op == 0xc1 || (op >= 0x85 && op <= 0x93)) {
+              upop();
+              bool c2 = (op >= 0x85 && op <= 0x93) && isCat2(kConvTy[op - 0x85]);
+              if (op == 0xb4) {
+                std::string cn, fn, fd;
+                cls.memberRef(rdU2(code, pc + 1), cn, fn, fd);
+                size_t fp = 0;
+                c2 = isCat2(parseFieldType(fd, fp));
+              }
+              ustk.push_back({-1, c2});
+            } else if (op == 0xb5) {
+              upop();
+              upop();
+            } else if (op == 0xc5) {
+              for (uint8_t k = code[pc + 3]; k--;)
+                upop();
+              ustk.push_back({-1, false});
+            } else if (op == 0x00 || (op >= 0x74 && op <= 0x77) || op == 0x84 || op == 0xc0 || (op == 0xc4 && code[pc + 1] == 0x84)) {
+            } else {
+              break;
+            }
+            pc = nxt;
+          }
+        }
+      }
+    }
+
+    // 3f. Intra-procedural Non-Escaping Small-Object Scalarization (SROA) & RO-field safety scan.
+    struct ScalarCand {
+      size_t newPc = 0;
+      JClass* cls = nullptr;
+      bool escaped = false;
+      int32_t singleLoc = -1;
+      std::unordered_map<uint32_t, Inst*> fieldSlots;
+    };
+    std::vector<ScalarCand> scalarCands;
+    std::unordered_map<size_t, int32_t> pcToScalarId;
+    std::vector<std::vector<int32_t>> scalarBlkLoc(nBlk, std::vector<int32_t>(nLocSlots, 0));
+    auto isSimpleFieldInit = [&](const JMethod* im, JClass* tc) -> bool {
+      if (!im || im->isStatic || im->name != "<init>" || im->code.empty() || im->code.size() > 96 ||
+          !im->exHandlers.empty() || im->isSynchronized || im->owner != tc || tc->superCls != rt.clsObject)
+        return false;
+      const uint8_t* ic = im->code.data();
+      size_t ilen = im->code.size();
+      struct IVal {
+        bool isThis = false, cat2 = false;
+      };
+      std::vector<IVal> istk;
+      auto ipop = [&]() -> IVal {
+        if (istk.empty())
+          return {true, false};  // conservative failure
+        IVal v = istk.back();
+        istk.pop_back();
+        return v;
+      };
+      for (size_t pc = 0; pc < ilen;) {
+        uint8_t op = ic[pc];
+        size_t nxt = pc + instrLen(ic, pc);
+        if (op == 0x00) {
+        } else if (op == 0x01 || (op >= 0x02 && op <= 0x11)) {
+          bool c2 = (op == 0x09 || op == 0x0a || op == 0x0e || op == 0x0f);
+          istk.push_back({false, c2});
+        } else if (op >= 0x12 && op <= 0x14) {
+          uint16_t ci = op == 0x12 ? ic[pc + 1] : rdU2(ic, pc + 1);
+          if (ci >= tc->cp.size())
+            return false;
+          uint8_t tg = tc->cp[ci].tag;
+          if (tg != CP_Integer && tg != CP_Float && tg != CP_Long && tg != CP_Double && tg != CP_String)
+            return false;
+          istk.push_back({false, tg == CP_Long || tg == CP_Double});
+        } else if (op >= 0x15 && op <= 0x2d) {
+          bool w = op <= 0x19;
+          JType t = (JType)(JT_INT + (w ? op - 0x15 : (op - 0x1a) / 4));
+          size_t idx = w ? ic[pc + 1] : (size_t)((op - 0x1a) & 3);
+          istk.push_back({t == JT_REF && idx == 0, isCat2(t)});
+        } else if (op == 0xb7) {
+          std::string cn, mn, md;
+          tc->memberRef(rdU2(ic, pc + 1), cn, mn, md);
+          if (cn != "java/lang/Object" || mn != "<init>" || md != "()V")
+            return false;
+          if (!ipop().isThis)
+            return false;
+        } else if (op == 0xb5) {
+          std::string cn, fn, fd;
+          tc->memberRef(rdU2(ic, pc + 1), cn, fn, fd);
+          JClass* owner = nullptr;
+          JField* jf = rt.findField(rt.findClass(cn), fn, &owner);
+          IVal val = ipop(), recv = ipop();
+          if (!jf || owner != tc || val.isThis || !recv.isThis)
+            return false;
+        } else if (op == 0xb4) {
+          std::string cn, fn, fd;
+          tc->memberRef(rdU2(ic, pc + 1), cn, fn, fd);
+          JClass* owner = nullptr;
+          JField* jf = rt.findField(rt.findClass(cn), fn, &owner);
+          if (!jf || owner != tc || !ipop().isThis)
+            return false;
+          istk.push_back({false, isCat2(jf->ty)});
+        } else if ((op >= 0x60 && op <= 0x73 && op != 0x6c && op != 0x6d && op != 0x70 && op != 0x71) ||
+                   (op >= 0x78 && op <= 0x83)) {
+          IVal b = ipop(), a = ipop();
+          if (a.isThis || b.isThis)
+            return false;
+          bool c2 = (op <= 0x73) ? (((op - 0x60) & 3) == 1 || ((op - 0x60) & 3) == 3) : ((op & 1) != 0);
+          istk.push_back({false, c2});
+        } else if ((op >= 0x74 && op <= 0x77) || (op >= 0x85 && op <= 0x93)) {
+          IVal a = ipop();
+          if (a.isThis)
+            return false;
+          bool c2 = (op >= 0x85) ? isCat2(kConvTy[op - 0x85]) : (op == 0x75 || op == 0x77);
+          istk.push_back({false, c2});
+        } else if (op == 0xb1) {
+          return nxt == ilen && istk.empty();
+        } else {
+          return false;
+        }
+        pc = nxt;
+      }
+      return false;
+    };
+    if (!hasTry && nBlk <= 64 && !cfgSucc.empty()) {
+      for (size_t bi = 0; bi < nBlk; bi++) {
+        if (!visited[bi])
+          continue;
+        for (size_t pc = blkPc[bi], endPc = bi + 1 < nBlk ? blkPc[bi + 1] : len; pc < endPc; pc += instrLen(code, pc)) {
+          if (code[pc] != 0xbb)
+            continue;
+          JClass* tc = rt.findClass(cls.className(rdU2(code, pc + 1)));
+          if (!tc || tc->isBuiltin || tc->isInterface || tc->isAbstract || tc->isArray || tc->lambdaInfo ||
+              tc->superCls != rt.clsObject || rt.needsClinit(tc))
+            continue;
+          size_t nInstF = 0;
+          for (const JField& jf : tc->fields)
+            if (!jf.isStatic)
+              nInstF++;
+          if (nInstF == 0 || nInstF > 8)
+            continue;
+          int32_t sid = (int32_t)scalarCands.size() + 1;
+          scalarCands.push_back({pc, tc, false, -1, {}});
+          pcToScalarId[pc] = sid;
+        }
+      }
+      if (!scalarCands.empty()) {
+        auto markEsc = [&](int32_t sid) {
+          if (sid > 0 && (size_t)(sid - 1) < scalarCands.size())
+            scalarCands[(size_t)(sid - 1)].escaped = true;
+        };
+        std::vector<uint8_t> scInited(nBlk, 0);
+        scInited[0] = 1;
+        std::vector<size_t> sq = {0};
+        while (!sq.empty()) {
+          size_t bi = sq.back();
+          sq.pop_back();
+          std::vector<int32_t> curL = scalarBlkLoc[bi];
+          struct ScV {
+            int32_t sid = 0;
+            bool cat2 = false;
+          };
+          std::vector<ScV> sstk(entryStk[bi].size());
+          for (size_t si = 0; si < entryStk[bi].size(); si++)
+            sstk[si].cat2 = isCat2(entryStk[bi][si]);
+          auto spop = [&]() -> ScV {
+            if (sstk.empty())
+              return {};
+            ScV v = sstk.back();
+            sstk.pop_back();
+            return v;
+          };
+          for (size_t pc = blkPc[bi], endPc = bi + 1 < nBlk ? blkPc[bi + 1] : len; pc < endPc;) {
+            uint8_t op = code[pc];
+            size_t nxt = pc + instrLen(code, pc);
+            if (op == 0xbb) {
+              int32_t sid = pcToScalarId.count(pc) ? pcToScalarId[pc] : 0;
+              if (sid > 0) {
+                for (const ScV& sv : sstk)
+                  if (sv.sid == sid)
+                    markEsc(sid);
+              }
+              sstk.push_back({sid, false});
+            } else if (op == 0x19 || (op >= 0x2a && op <= 0x2d) || (op == 0xc4 && code[pc + 1] == 0x19)) {
+              size_t sl = op == 0x19 ? code[pc + 1] : (op == 0xc4 ? rdU2(code, pc + 2) : (size_t)(op - 0x2a));
+              sstk.push_back({sl < curL.size() ? curL[sl] : 0, false});
+            } else if (op == 0x3a || (op >= 0x4b && op <= 0x4e) || (op == 0xc4 && code[pc + 1] == 0x3a)) {
+              size_t dl = op == 0x3a ? code[pc + 1] : (op == 0xc4 ? rdU2(code, pc + 2) : (size_t)(op - 0x4b));
+              ScV v = spop();
+              if (v.sid > 0) {
+                ScalarCand& sc = scalarCands[(size_t)(v.sid - 1)];
+                if (sc.singleLoc < 0)
+                  sc.singleLoc = (int32_t)dl;
+                else if (sc.singleLoc != (int32_t)dl)
+                  sc.escaped = true;
+              }
+              if (dl < curL.size())
+                curL[dl] = v.sid;
+            } else if (op == 0xb4) {
+              ScV recv = spop();
+              std::string cn, fn, fd;
+              cls.memberRef(rdU2(code, pc + 1), cn, fn, fd);
+              size_t fp = 0;
+              JType fty = parseFieldType(fd, fp);
+              if (recv.sid > 0) {
+                JClass* owner = nullptr;
+                JField* jf = rt.findField(rt.findClass(cn), fn, &owner);
+                if (!jf || owner != scalarCands[(size_t)(recv.sid - 1)].cls)
+                  markEsc(recv.sid);
+              }
+              sstk.push_back({0, isCat2(fty)});
+            } else if (op == 0xb5) {
+              ScV val = spop(), recv = spop();
+              markEsc(val.sid);
+              if (recv.sid > 0) {
+                std::string cn, fn, fd;
+                cls.memberRef(rdU2(code, pc + 1), cn, fn, fd);
+                JClass* owner = nullptr;
+                JField* jf = rt.findField(rt.findClass(cn), fn, &owner);
+                if (!jf || owner != scalarCands[(size_t)(recv.sid - 1)].cls)
+                  markEsc(recv.sid);
+              }
+            } else if (op >= 0xb6 && op <= 0xb9) {
+              std::string cn, mn, md;
+              cls.memberRef(rdU2(code, pc + 1), cn, mn, md);
+              std::vector<JType> pty;
+              JType rty = JT_VOID;
+              parseMethodDesc(md, pty, rty);
+              for (size_t k = pty.size(); k--;)
+                markEsc(spop().sid);
+              ScV recv = (op != 0xb8) ? spop() : ScV{};
+              if (recv.sid > 0) {
+                bool okInit = false;
+                if (op == 0xb7 && mn == "<init>") {
+                  JClass* tc = scalarCands[(size_t)(recv.sid - 1)].cls;
+                  if (tc->name == cn)
+                    if (JMethod* im = rt.findMethod(tc, mn, md); isSimpleFieldInit(im, tc))
+                      okInit = true;
+                }
+                if (!okInit)
+                  markEsc(recv.sid);
+              }
+              if (rty != JT_VOID)
+                sstk.push_back({0, isCat2(rty)});
+            } else if (op == 0xba) {
+              uint16_t cpIdx = rdU2(code, pc + 1);
+              std::string nm, md;
+              cls.nameAndType((uint16_t)cls.cp[cpIdx].u2, nm, md);
+              std::vector<JType> pty;
+              JType rty = JT_VOID;
+              parseMethodDesc(md, pty, rty);
+              for (size_t k = pty.size(); k--;)
+                markEsc(spop().sid);
+              if (rty != JT_VOID)
+                sstk.push_back({0, isCat2(rty)});
+            } else if (op == 0xc6 || op == 0xc7) {
+              spop();
+              break;
+            } else if (op >= 0x57 && op <= 0x5f) {
+              if (!sstk.empty() && ((op == 0x57 || op == 0x59) ||
+                                    ((op == 0x58 || op == 0x5c) && (sstk.back().cat2 || sstk.size() >= 2)) ||
+                                    ((op == 0x5a || op == 0x5f) && sstk.size() >= 2) ||
+                                    ((op == 0x5b || op == 0x5d) && sstk.size() >= 3) ||
+                                    (op == 0x5e && sstk.size() >= 4)))
+                applyStackOp(op, sstk, [](const ScV& s) { return s.cat2; });
+              else {
+                for (const ScV& sv : sstk)
+                  markEsc(sv.sid);
+                sstk.clear();
+              }
+            } else if ((op >= 0x01 && op <= 0x14) || (op >= 0x15 && op <= 0x2d) || (op == 0xc4 && code[pc + 1] >= 0x15 && code[pc + 1] <= 0x19) || op == 0xb2) {
+              bool c2 = (op == 0x09 || op == 0x0a || op == 0x0e || op == 0x0f || op == 0x14 ||
+                         op == 0x16 || op == 0x18 || (op >= 0x1e && op <= 0x21) || (op >= 0x26 && op <= 0x29) ||
+                         (op == 0xc4 && (code[pc + 1] == 0x16 || code[pc + 1] == 0x18)));
+              if (op == 0xb2) {
+                std::string cn, fn, fd;
+                cls.memberRef(rdU2(code, pc + 1), cn, fn, fd);
+                size_t fp = 0;
+                c2 = isCat2(parseFieldType(fd, fp));
+              }
+              sstk.push_back({0, c2});
+            } else if ((op >= 0x36 && op <= 0x4e) || (op == 0xc4 && code[pc + 1] >= 0x36 && code[pc + 1] <= 0x3a) || op == 0xb3 || op == 0xc2 || op == 0xc3) {
+              markEsc(spop().sid);
+            } else if ((op >= 0x2e && op <= 0x35) || (op >= 0x60 && op <= 0x73) || (op >= 0x78 && op <= 0x83) || (op >= 0x94 && op <= 0x98)) {
+              markEsc(spop().sid);
+              markEsc(spop().sid);
+              bool c2 = (op >= 0x2e && op <= 0x35)   ? isCat2(kArrElem[op - 0x2e].ty)
+                        : (op >= 0x60 && op <= 0x73) ? (((op - 0x60) & 3) == 1 || ((op - 0x60) & 3) == 3)
+                        : (op >= 0x78 && op <= 0x83) ? ((op & 1) != 0)
+                                                     : false;
+              sstk.push_back({0, c2});
+            } else if (op >= 0x4f && op <= 0x56) {
+              markEsc(spop().sid);
+              markEsc(spop().sid);
+              markEsc(spop().sid);
+            } else if (op == 0xbc || op == 0xbd || op == 0xbe || op == 0xc0 || op == 0xc1 || (op >= 0x85 && op <= 0x93)) {
+              ScV v = spop();
+              markEsc(v.sid);
+              bool c2 = (op >= 0x85 && op <= 0x93) && isCat2(kConvTy[op - 0x85]);
+              sstk.push_back({0, c2});
+            } else if (op == 0xc5) {
+              for (uint8_t k = code[pc + 3]; k--;)
+                markEsc(spop().sid);
+              sstk.push_back({0, false});
+            } else if ((op >= 0x99 && op <= 0xa6) || op == 0xaa || op == 0xab || (op >= 0xac && op <= 0xb1) || op == 0xbf) {
+              if (op >= 0x9f && op <= 0xa6) {
+                markEsc(spop().sid);
+                markEsc(spop().sid);
+              } else if (op != 0xb1) {
+                markEsc(spop().sid);
+              }
+              break;
+            } else if (op == 0xa7 || op == 0xc8) {
+              break;
+            } else if (op == 0x00 || (op >= 0x74 && op <= 0x77) || op == 0x84 || (op == 0xc4 && code[pc + 1] == 0x84)) {
+            } else {
+              for (const ScV& sv : sstk)
+                markEsc(sv.sid);
+              sstk.clear();
+            }
+            pc = nxt;
+          }
+          for (const ScV& sv : sstk)
+            markEsc(sv.sid);
+          for (size_t s : cfgSucc[bi]) {
+            if (!visited[s])
+              continue;
+            if (!scInited[s]) {
+              scInited[s] = 1;
+              scalarBlkLoc[s] = curL;
+              sq.push_back(s);
+            } else {
+              bool ch = false;
+              for (size_t li = 0; li < nLocSlots; li++) {
+                if (scalarBlkLoc[s][li] != curL[li]) {
+                  markEsc(scalarBlkLoc[s][li]);
+                  markEsc(curL[li]);
+                  if (scalarBlkLoc[s][li] != -1) {
+                    scalarBlkLoc[s][li] = -1;
+                    ch = true;
+                  }
+                }
+              }
+              if (ch)
+                sq.push_back(s);
+            }
+          }
+        }
+        // Clear escaped candidates and allocate Op::Slots for surviving scalarized objects.
+        for (size_t bi = 0; bi < nBlk; bi++)
+          for (size_t li = 0; li < nLocSlots; li++) {
+            int32_t sid = scalarBlkLoc[bi][li];
+            if (sid < 0 || (sid > 0 && scalarCands[(size_t)(sid - 1)].escaped))
+              scalarBlkLoc[bi][li] = 0;
+          }
+        for (size_t ci = 0; ci < scalarCands.size(); ci++) {
+          ScalarCand& sc = scalarCands[ci];
+          if (sc.escaped) {
+            pcToScalarId.erase(sc.newPc);
+          } else {
+            for (const JField& jf : sc.cls->fields)
+              if (!jf.isStatic)
+                sc.fieldSlots[jf.offset] = mkValSlot(irKind(toIRType(jf.ty)));
+            scalarObjCount++;
+          }
+        }
+      }
+    }
+
+    // Track classes allocated (or potentially returned by calls) in this method so RO getfield -> TC_RO is sound even under inlining.
+    std::unordered_set<JClass*> methodUnsafeRoCls;
+    bool methodHasRefCall = false;
+    for (size_t pc = 0; pc < len; pc += instrLen(code, pc)) {
+      uint8_t op = code[pc];
+      if (op == 0xbb) {
+        if (JClass* tc = rt.findClass(cls.className(rdU2(code, pc + 1))))
+          methodUnsafeRoCls.insert(tc);
+      } else if (op >= 0xb6 && op <= 0xb9) {
+        std::string cn, mn, md;
+        cls.memberRef(rdU2(code, pc + 1), cn, mn, md);
+        std::vector<JType> pty;
+        JType rty = JT_VOID;
+        parseMethodDesc(md, pty, rty);
+        if (rty == JT_REF && cn != "java/lang/String" && cn != "java/lang/StringBuilder" &&
+            cn != "java/lang/StringBuffer" && cn != "java/lang/Integer" && cn != "java/lang/Double" &&
+            cn != "java/lang/Long")
+          methodHasRefCall = true;
+      }
+    }
+    auto canMarkRoInstField = [&](JClass* owner, uint32_t offset, bool anyLoopM) -> bool {
+      if (!anyLoopM || m.name == "<init>" || methodHasRefCall || !isRoInstField(owner, offset))
+        return false;
+      for (JClass* ac : methodUnsafeRoCls)
+        if (rt.isAssignableFrom(owner, ac))
+          return false;
+      return true;
+    };
 
     // Shared BCE preheader guard helpers (used by upward, downward, two-pointer, and SIMD epilogue guards).
     struct ArrReq {
@@ -29875,7 +30716,8 @@ struct JvmJit {
     };
     auto lowerOneBlockImpl = [&](auto&& selfLower, size_t bi, Block* startBlk, const std::vector<Block*>& tgtMap,
                                  const std::vector<uint8_t>& bcePc, const std::vector<uint8_t>& nullFreePc,
-                                 const std::vector<uint8_t>& noSextPc, bool isSlowCopy, const SelfPeelCtx* peel) -> bool {
+                                 const std::vector<uint8_t>& noSextPc, bool isSlowCopy, const SelfPeelCtx* peel,
+                                 const std::pair<size_t, JClass*>* forcedCls) -> bool {
       bool hotInline = !isSlowCopy && (blkInLoop[bi] || nBlk <= 4);
       bool hotAlloc = !isSlowCopy && (blkInLoop[bi] || isSelfRec);
       const std::vector<Inst*>& curLocSlot = peel ? *peel->locSlot : locSlot;
@@ -29913,8 +30755,14 @@ struct JvmJit {
       std::unordered_map<Inst*, int64_t> blkMaxCheckedIdx;
       std::unordered_map<Inst*, int64_t> instConstLen;
       std::unordered_map<Inst*, Inst*> blkArrLen;
+      std::unordered_map<Inst*, int32_t> instScalarId;
       std::vector<uint8_t> curLocNN = blkEntryNN[bi];
       std::vector<JClass*> curLocCls = blkEntryCls[bi];
+      std::vector<int32_t> curLocScalar = peel ? std::vector<int32_t>(nLocSlots, 0) : scalarBlkLoc[bi];
+      if (forcedCls && forcedCls->first < curLocCls.size()) {
+        curLocCls[forcedCls->first] = forcedCls->second;
+        curLocNN[forcedCls->first] = 1;
+      }
       struct BlkHmProbe {
         Inst* map = nullptr;
         Inst* key = nullptr;
@@ -30224,6 +31072,178 @@ struct JvmJit {
         emitCheckPendExc(b);
         return rty != JT_VOID ? unpackRet(b, raw, rty) : nullptr;
       };
+      // Match 4-byte LE/BE byte[] assembly `(b[i]&0xff)|((b[i+1]&0xff)<<8)|...` and fuse into one unaligned 32-bit Load.
+      struct Byte4Match {
+        bool ok = false;
+        int32_t arrLoc = -1, idxLoc = -1;
+        int64_t baseOff = 0;
+        bool isBe = false;
+        size_t nextPc = 0;
+        size_t baloadPcs[4] = {};
+      };
+      auto tryMatchByte4Assemble = [&](size_t startPc) -> Byte4Match {
+        Byte4Match res;
+        if (startPc + 12 >= endPc)
+          return res;
+        struct Lane {
+          int64_t off;
+          uint8_t shift;
+          bool masked;
+          size_t bpc;
+        };
+        struct B4S {
+          enum K : uint8_t { NONE,
+                             ARR,
+                             IDX,
+                             CONST,
+                             WORD } k = NONE;
+          int32_t arrLoc = -1, idxLoc = -1;
+          int64_t off = 0;
+          uint8_t cnt = 0;
+          Lane lanes[4] = {};
+        };
+        B4S bstk[16];
+        int top = 0;
+        auto pushB = [&](const B4S& v) -> bool {
+          if (top >= 16)
+            return false;
+          bstk[top++] = v;
+          return true;
+        };
+        auto popB = [&](B4S& out) -> bool {
+          if (top <= 0)
+            return false;
+          out = bstk[--top];
+          return true;
+        };
+        size_t sp = startPc;
+        for (int steps = 0; steps < 56 && sp < endPc; steps++) {
+          uint8_t sop = code[sp];
+          size_t snxt = sp + instrLen(code, sp);
+          if (sop == 0x19 || (sop >= 0x2a && sop <= 0x2d) || (sop == 0xc4 && code[sp + 1] == 0x19)) {
+            int32_t al = sop == 0x19 ? code[sp + 1] : (sop == 0xc4 ? rdU2(code, sp + 2) : (int32_t)(sop - 0x2a));
+            if (!pushB({B4S::ARR, al, -1, 0, 0, {}}))
+              break;
+          } else if (sop == 0x15 || (sop >= 0x1a && sop <= 0x1d) || (sop == 0xc4 && code[sp + 1] == 0x15)) {
+            int32_t il = sop == 0x15 ? code[sp + 1] : (sop == 0xc4 ? rdU2(code, sp + 2) : (int32_t)(sop - 0x1a));
+            if (!pushB({B4S::IDX, -1, il, 0, 0, {}}))
+              break;
+          } else if ((sop >= 0x02 && sop <= 0x08) || sop == 0x10 || sop == 0x11 || sop == 0x12 || sop == 0x13) {
+            int64_t cv = 0;
+            if (sop >= 0x02 && sop <= 0x08)
+              cv = (int32_t)sop - 3;
+            else if (sop == 0x10)
+              cv = (int8_t)code[sp + 1];
+            else if (sop == 0x11)
+              cv = rdS2(code, sp + 1);
+            else {
+              uint16_t ci = sop == 0x12 ? code[sp + 1] : rdU2(code, sp + 1);
+              if (ci >= cls.cp.size() || cls.cp[ci].tag != CP_Integer)
+                break;
+              cv = (int32_t)cls.cp[ci].i64;
+            }
+            if (!pushB({B4S::CONST, -1, -1, cv, 0, {}}))
+              break;
+          } else if (sop == 0x33) {
+            B4S ix, ar;
+            if (!popB(ix) || !popB(ar) || ar.k != B4S::ARR || (ix.k != B4S::IDX && ix.k != B4S::CONST))
+              break;
+            B4S w;
+            w.k = B4S::WORD;
+            w.arrLoc = ar.arrLoc;
+            w.idxLoc = ix.k == B4S::IDX ? ix.idxLoc : -1;
+            w.cnt = 1;
+            w.lanes[0] = {ix.off, 0, false, sp};
+            if (!pushB(w))
+              break;
+          } else if (sop == 0x7e) {
+            B4S r, l;
+            if (!popB(r) || !popB(l))
+              break;
+            if (l.k == B4S::CONST && r.k == B4S::WORD)
+              std::swap(l, r);
+            if (l.k != B4S::WORD || l.cnt != 1 || l.lanes[0].shift != 0 || r.k != B4S::CONST || r.off != 255)
+              break;
+            l.lanes[0].masked = true;
+            if (!pushB(l))
+              break;
+          } else if (sop == 0x78) {
+            B4S r, l;
+            if (!popB(r) || !popB(l) || l.k != B4S::WORD || l.cnt != 1 || l.lanes[0].shift != 0 || r.k != B4S::CONST)
+              break;
+            uint8_t sh = (uint8_t)(r.off & 31);
+            if (sh != 8 && sh != 16 && sh != 24)
+              break;
+            l.lanes[0].shift = sh;
+            if (!pushB(l))
+              break;
+          } else if (sop == 0x60 || sop == 0x64 || sop == 0x80) {
+            B4S r, l;
+            if (!popB(r) || !popB(l))
+              break;
+            if (sop != 0x80 && ((l.k == B4S::IDX && r.k == B4S::CONST) || (sop == 0x60 && l.k == B4S::CONST && r.k == B4S::IDX) ||
+                                (l.k == B4S::CONST && r.k == B4S::CONST))) {
+              if (l.k == B4S::CONST && r.k == B4S::IDX)
+                std::swap(l, r);
+              l.off = (sop == 0x60) ? (l.off + r.off) : (l.off - r.off);
+              if (!pushB(l))
+                break;
+            } else if ((sop == 0x80 || sop == 0x60) && l.k == B4S::WORD && r.k == B4S::WORD &&
+                       l.arrLoc == r.arrLoc && l.idxLoc == r.idxLoc && l.cnt + r.cnt <= 4) {
+              uint8_t shMask = 0;
+              bool okC = true;
+              for (uint8_t i = 0; i < l.cnt; i++) {
+                if (!l.lanes[i].masked && l.lanes[i].shift != 24)
+                  okC = false;
+                uint8_t sb = (uint8_t)(1u << (l.lanes[i].shift >> 3));
+                if (shMask & sb)
+                  okC = false;
+                shMask |= sb;
+              }
+              for (uint8_t i = 0; i < r.cnt; i++) {
+                if (!r.lanes[i].masked && r.lanes[i].shift != 24)
+                  okC = false;
+                uint8_t sb = (uint8_t)(1u << (r.lanes[i].shift >> 3));
+                if (shMask & sb)
+                  okC = false;
+                shMask |= sb;
+                l.lanes[l.cnt++] = r.lanes[i];
+              }
+              if (!okC || !pushB(l))
+                break;
+              if (top == 1 && bstk[0].cnt == 4) {
+                Lane ls[4] = {bstk[0].lanes[0], bstk[0].lanes[1], bstk[0].lanes[2], bstk[0].lanes[3]};
+                for (int i = 0; i < 4; i++)
+                  for (int j = i + 1; j < 4; j++)
+                    if (ls[j].off < ls[i].off)
+                      std::swap(ls[i], ls[j]);
+                if (ls[0].off + 1 == ls[1].off && ls[0].off + 2 == ls[2].off && ls[0].off + 3 == ls[3].off) {
+                  bool le = (ls[0].shift == 0 && ls[1].shift == 8 && ls[2].shift == 16 && ls[3].shift == 24);
+                  bool be = (ls[0].shift == 24 && ls[1].shift == 16 && ls[2].shift == 8 && ls[3].shift == 0);
+                  if (le || be) {
+                    res.ok = true;
+                    res.arrLoc = bstk[0].arrLoc;
+                    res.idxLoc = bstk[0].idxLoc;
+                    res.baseOff = ls[0].off;
+                    res.isBe = be;
+                    res.nextPc = snxt;
+                    for (int i = 0; i < 4; i++)
+                      res.baloadPcs[i] = ls[i].bpc;
+                    return res;
+                  }
+                }
+                break;
+              }
+            } else {
+              break;
+            }
+          } else {
+            break;
+          }
+          sp = snxt;
+        }
+        return res;
+      };
 
       size_t pc = blkPc[bi];
       bool term = false;
@@ -30248,14 +31268,99 @@ struct JvmJit {
         } else if (op >= 0x12 && op <= 0x14) {
           emitLdc(op == 0x12 ? code[pc + 1] : rdU2(code, pc + 1));
         } else if (op >= 0x15 && op <= 0x2d) {
+          if (op == 0x19 || (op >= 0x2a && op <= 0x2d)) {
+            if (Byte4Match m4 = tryMatchByte4Assemble(pc); m4.ok) {
+              size_t al = (size_t)m4.arrLoc;
+              Inst* arr = getLoc(al, IT_W);
+              if (al < curLocNN.size() && curLocNN[al])
+                blkNonNull.insert(arr);
+              instFromLoc[arr] = al;
+              if (al < locConstArrLen.size() && locConstArrLen[al] >= 0)
+                instConstLen[arr] = locConstArrLen[al];
+              Inst* baseIdx = m4.idxLoc >= 0
+                                  ? (m4.baseOff ? f->emitEnd(cur, Op::Add, IT_W, IRFunc::zeroLoc, getLoc((size_t)m4.idxLoc, IT_W),
+                                                             f->emitConstEnd(cur, m4.baseOff, IT_W))
+                                                : getLoc((size_t)m4.idxLoc, IT_W))
+                                  : f->emitConstEnd(cur, m4.baseOff, IT_W);
+              bool allBce = bcePc[m4.baloadPcs[0]] && bcePc[m4.baloadPcs[1]] && bcePc[m4.baloadPcs[2]] && bcePc[m4.baloadPcs[3]];
+              bool allNullFree = nullFreePc[m4.baloadPcs[0]] && nullFreePc[m4.baloadPcs[1]] &&
+                                 nullFreePc[m4.baloadPcs[2]] && nullFreePc[m4.baloadPcs[3]];
+              if (!allBce) {
+                bool skipC = false;
+                if (m4.idxLoc < 0 && m4.baseOff >= 0) {
+                  int64_t endOff = m4.baseOff + 3;
+                  if (auto cl = instConstLen.find(arr); cl != instConstLen.end() && endOff < cl->second)
+                    skipC = true;
+                  else if (auto mc = blkMaxCheckedIdx.find(arr); mc != blkMaxCheckedIdx.end() && endOff <= mc->second)
+                    skipC = true;
+                }
+                if (!skipC) {
+                  if (!allNullFree)
+                    emitNullCheck(arr);
+                  Inst* alen = nullptr;
+                  if (auto it = blkArrLen.find(arr); it != blkArrLen.end()) {
+                    alen = it->second;
+                  } else {
+                    Inst* lp = f->emitEnd(cur, Op::Add, IT_W, IRFunc::zeroLoc, arr, f->emitConstEnd(cur, (i64)offsetof(JHeader, len), IT_W));
+                    alen = f->emitEnd(cur, Op::Load, IT_W, IRFunc::zeroLoc, lp);
+                    alen->size = 4;
+                    alen->sign = false;
+                    alen->tc = kTcArrLen;
+                    blkArrLen[arr] = alen;
+                  }
+                  Inst* endIdx = f->emitEnd(cur, Op::Add, IT_W, IRFunc::zeroLoc, baseIdx, f->emitConstEnd(cur, 3, IT_W));
+                  Inst* inB = f->emitEnd(cur, Op::And, IT_W, IRFunc::zeroLoc,
+                                         f->emitEnd(cur, Op::LtU, IT_W, IRFunc::zeroLoc, baseIdx, alen),
+                                         f->emitEnd(cur, Op::LtU, IT_W, IRFunc::zeroLoc, endIdx, alen));
+                  Block* ok = f->newBlock(nullptr);
+                  Inst* br = irEmitCondBr(f, cur, inB, ok, emitTrap(1, baseIdx, alen), IRFunc::zeroLoc);
+                  br->aux = 999;
+                  cur = ok;
+                  if (m4.idxLoc < 0 && m4.baseOff >= 0) {
+                    auto it = blkMaxCheckedIdx.find(arr);
+                    if (it == blkMaxCheckedIdx.end() || m4.baseOff + 3 > it->second)
+                      blkMaxCheckedIdx[arr] = m4.baseOff + 3;
+                  }
+                }
+              }
+              Inst* base = f->emitEnd(cur, Op::Add, IT_W, IRFunc::zeroLoc, arr, f->emitConstEnd(cur, (i64)sizeof(JHeader), IT_W));
+              Inst* addr = f->emitEnd(cur, Op::Add, IT_W, IRFunc::zeroLoc, base, baseIdx);
+              Inst* ld = f->emitEnd(cur, Op::Load, IT_W, IRFunc::zeroLoc, addr);
+              ld->size = 4;
+              ld->sign = true;
+              ld->aux = 1;
+              ld->tc = (u8)(kTcArrBase + 5);
+              if (m4.isBe != M.bigEndian) {
+                Inst* sw = f->emitEnd(cur, Op::Bswap, IT_W, IRFunc::zeroLoc, ld);
+                sw->imm = 32;
+                ld = ext(cur, Op::SExt, sw, 32);
+              }
+              stk.push_back({ld, JT_INT});
+              byte4FuseCount++;
+              pc = m4.nextPc;
+              continue;
+            }
+          }
           bool w = op <= 0x19;
           JType t = (JType)(JT_INT + (w ? op - 0x15 : (op - 0x1a) / 4));
           size_t idx = w ? code[pc + 1] : (size_t)((op - 0x1a) & 3);
+          if (t == JT_REF && idx < curLocScalar.size() && curLocScalar[idx] > 0) {
+            int32_t sid = curLocScalar[idx];
+            Inst* sv = f->emitConstEnd(cur, (i64)sid, IT_W);
+            instScalarId[sv] = sid;
+            blkNonNull.insert(sv);
+            instExactCls[sv] = scalarCands[(size_t)(sid - 1)].cls;
+            stk.push_back({sv, JT_REF});
+            pc = nxt;
+            continue;
+          }
           u8 ty = toIRType(t);
           Inst* lv = getLoc(idx, ty);
           if (t == JT_REF) {
             if (idx < curLocNN.size() && curLocNN[idx])
               blkNonNull.insert(lv);
+            if (idx < locConstArrLen.size() && locConstArrLen[idx] >= 0)
+              instConstLen[lv] = locConstArrLen[idx];
             instFromLoc[lv] = idx;
             JClass* ec = (idx < curLocCls.size() && curLocCls[idx] && curLocCls[idx] != kClsBot)
                              ? curLocCls[idx]
@@ -30267,6 +31372,17 @@ struct JvmJit {
         } else if (op >= 0x36 && op <= 0x4e) {
           size_t idx = op <= 0x3a ? code[pc + 1] : (size_t)((op - 0x3b) & 3);
           SVal v = pop();
+          if (v.ty == JT_REF && idx < curLocScalar.size()) {
+            auto sit = instScalarId.find(v.v);
+            curLocScalar[idx] = sit != instScalarId.end() ? sit->second : 0;
+            if (curLocScalar[idx] > 0) {
+              curLocNN[idx] = 1;
+              if (idx < curLocCls.size())
+                curLocCls[idx] = scalarCands[(size_t)(curLocScalar[idx] - 1)].cls;
+              pc = nxt;
+              continue;
+            }
+          }
           setLoc(idx, v.v);
           if (v.ty == JT_REF && idx < curLocNN.size()) {
             curLocNN[idx] = blkNonNull.count(v.v) ? 1 : 0;
@@ -30378,11 +31494,23 @@ struct JvmJit {
             setLoc((size_t)idx, noSextPc[pc] ? sum : ext(cur, Op::SExt, sum, 32));
           } else if (sub >= 0x15 && sub <= 0x19) {
             JType t = (JType)(JT_INT + (sub - 0x15));
+            if (t == JT_REF && (size_t)idx < curLocScalar.size() && curLocScalar[(size_t)idx] > 0) {
+              int32_t sid = curLocScalar[(size_t)idx];
+              Inst* sv = f->emitConstEnd(cur, (i64)sid, IT_W);
+              instScalarId[sv] = sid;
+              blkNonNull.insert(sv);
+              instExactCls[sv] = scalarCands[(size_t)(sid - 1)].cls;
+              stk.push_back({sv, JT_REF});
+              pc = nxt;
+              continue;
+            }
             u8 ty = toIRType(t);
             Inst* lv = getLoc((size_t)idx, ty);
             if (t == JT_REF) {
               if ((size_t)idx < curLocNN.size() && curLocNN[(size_t)idx])
                 blkNonNull.insert(lv);
+              if ((size_t)idx < locConstArrLen.size() && locConstArrLen[(size_t)idx] >= 0)
+                instConstLen[lv] = locConstArrLen[(size_t)idx];
               instFromLoc[lv] = (size_t)idx;
               JClass* ec = ((size_t)idx < curLocCls.size() && curLocCls[(size_t)idx] && curLocCls[(size_t)idx] != kClsBot)
                                ? curLocCls[(size_t)idx]
@@ -30393,6 +31521,17 @@ struct JvmJit {
             stk.push_back({lv, t});
           } else if (sub >= 0x36 && sub <= 0x3a) {
             SVal v = pop();
+            if (v.ty == JT_REF && (size_t)idx < curLocScalar.size()) {
+              auto sit = instScalarId.find(v.v);
+              curLocScalar[(size_t)idx] = sit != instScalarId.end() ? sit->second : 0;
+              if (curLocScalar[(size_t)idx] > 0) {
+                curLocNN[(size_t)idx] = 1;
+                if ((size_t)idx < curLocCls.size())
+                  curLocCls[(size_t)idx] = scalarCands[(size_t)(curLocScalar[(size_t)idx] - 1)].cls;
+                pc = nxt;
+                continue;
+              }
+            }
             setLoc((size_t)idx, v.v);
             if (v.ty == JT_REF && (size_t)idx < curLocNN.size()) {
               curLocNN[(size_t)idx] = blkNonNull.count(v.v) ? 1 : 0;
@@ -30500,6 +31639,14 @@ struct JvmJit {
           }
         } else if ((op >= 0x99 && op <= 0xa6) || op == 0xc6 || op == 0xc7) {
           Inst *b = (op >= 0x9f && op <= 0xa6) ? pop().v : f->emitConstEnd(cur, 0, IT_W), *a = pop().v;
+          if ((op == 0xc6 || op == 0xc7) && instScalarId.count(a)) {
+            spill(cur);
+            Block *tb = tgtMap[(size_t)pcToBlk[(size_t)((intptr_t)pc + rdS2(code, pc + 1))]], *fb = tgtMap[(size_t)pcToBlk[nxt]];
+            irEmitBr(f, cur, op == 0xc7 ? tb : fb, IRFunc::zeroLoc);
+            term = true;
+            pc = nxt;
+            continue;
+          }
           int k = op == 0xc6 ? 0 : op == 0xc7 ? 1
                                : op <= 0x9e   ? op - 0x99
                                : op <= 0xa4   ? op - 0x9f
@@ -30597,7 +31744,7 @@ struct JvmJit {
             emitClinitCheck(owner);
             Inst* addr = f->emitConstEnd(cur, (intptr_t)&owner->statics[jf->offset], IT_W);
             u8 ty = toIRType(jf->ty), sz = ty == IT_F32 ? 4 : 8;
-            u8 stc = fieldTbaa(owner, jf->offset, true);
+            u8 stc = (op == 0xb2 && isRoStaticField(owner, jf->offset)) ? (u8)TC_RO : fieldTbaa(owner, jf->offset, true);
             if (op == 0xb2) {
               Inst* ld = f->emitEnd(cur, Op::Load, ty, IRFunc::zeroLoc, addr);
               ld->size = sz;
@@ -30619,8 +31766,30 @@ struct JvmJit {
           if (!tc || !jf || !owner)
             return false;
           u8 ty = toIRType(jf->ty);
-          u8 tcCls = fieldTbaa(owner, jf->offset, false);
           Inst *val = op == 0xb5 ? pop().v : nullptr, *objPtr = pop().v;
+          if (auto sit = instScalarId.find(objPtr); sit != instScalarId.end() && sit->second > 0) {
+            ScalarCand& sc = scalarCands[(size_t)(sit->second - 1)];
+            Inst* fslot = sc.fieldSlots[jf->offset];
+            if (op == 0xb4) {
+              Inst* lv = loadFrom(cur, fslot, ty);
+              if (jf->ty == JT_INT) {
+                if (jf->size == 1)
+                  lv = ext(cur, jf->isSigned ? Op::SExt : Op::ZExt, lv, 8);
+                else if (jf->size == 2)
+                  lv = ext(cur, jf->isSigned ? Op::SExt : Op::ZExt, lv, 16);
+                else
+                  lv = ext(cur, Op::SExt, lv, 32);
+              }
+              stk.push_back({lv, jf->ty});
+            } else {
+              storeTo(cur, fslot, val);
+            }
+            pc = nxt;
+            continue;
+          }
+          u8 tcCls = (op == 0xb4 && canMarkRoInstField(owner, jf->offset, anyLoopMethod))
+                         ? (u8)TC_RO
+                         : fieldTbaa(owner, jf->offset, false);
           emitNullCheck(objPtr);
           Inst* addr = f->emitEnd(cur, Op::Add, IT_W, IRFunc::zeroLoc, objPtr, f->emitConstEnd(cur, jf->offset, IT_W));
           if (op == 0xb4) {
@@ -30651,6 +31820,85 @@ struct JvmJit {
               stk.push_back({rty == JT_INT ? ext(cur, Op::SExt, r, 32) : r, rty});
           };
           auto lowerBuiltin = [&]() -> bool {
+            auto emitInlineFlatStrBytesEq = [&](Block* cmpB, Inst* sA, Inst* sB, Inst* lenV, Block* eqTgt, Block* neTgt, Block* fbTgt, bool inline16 = true) {
+              const i64 kStrBytesOff = (i64)(sizeof(JHeader) + sizeof(JStringBody));
+              Inst* kA = f->emitEnd(cmpB, Op::Load, IT_W, IRFunc::zeroLoc, sA);
+              kA->size = 4;
+              kA->sign = false;
+              kA->tc = TC_RO;
+              Inst* kB = f->emitEnd(cmpB, Op::Load, IT_W, IRFunc::zeroLoc, sB);
+              kB->size = 4;
+              kB->sign = false;
+              kB->tc = TC_RO;
+              Inst* okFlat = f->emitEnd(cmpB, Op::And, IT_W, IRFunc::zeroLoc,
+                                        f->emitEnd(cmpB, Op::Eq, IT_W, IRFunc::zeroLoc,
+                                                   f->emitEnd(cmpB, Op::And, IT_W, IRFunc::zeroLoc, kA, f->emitConstEnd(cmpB, 0xff, IT_W)),
+                                                   f->emitConstEnd(cmpB, HK_STRING, IT_W)),
+                                        f->emitEnd(cmpB, Op::Eq, IT_W, IRFunc::zeroLoc,
+                                                   f->emitEnd(cmpB, Op::And, IT_W, IRFunc::zeroLoc, kB, f->emitConstEnd(cmpB, 0xff, IT_W)),
+                                                   f->emitConstEnd(cmpB, HK_STRING, IT_W)));
+              if (!M.bigEndian) {
+                Block* cmp8B = f->newBlock(nullptr);
+                Block* hiChkB = inline16 ? f->newBlock(nullptr) : fbTgt;
+                Inst* fast8 = f->emitEnd(cmpB, Op::And, IT_W, IRFunc::zeroLoc, okFlat,
+                                         f->emitEnd(cmpB, Op::LeU, IT_W, IRFunc::zeroLoc, lenV, f->emitConstEnd(cmpB, 8, IT_W)));
+                vmEmitCondBrProb(f, cmpB, fast8, cmp8B, hiChkB, VM_PROB_LIKELY);
+                Inst* wA = f->emitEnd(cmp8B, Op::Load, IT_W, IRFunc::zeroLoc,
+                                      f->emitEnd(cmp8B, Op::Add, IT_W, IRFunc::zeroLoc, sA, f->emitConstEnd(cmp8B, kStrBytesOff, IT_W)));
+                wA->size = 8;
+                wA->aux = 1;
+                wA->tc = TC_RO;
+                Inst* wB = f->emitEnd(cmp8B, Op::Load, IT_W, IRFunc::zeroLoc,
+                                      f->emitEnd(cmp8B, Op::Add, IT_W, IRFunc::zeroLoc, sB, f->emitConstEnd(cmp8B, kStrBytesOff, IT_W)));
+                wB->size = 8;
+                wB->aux = 1;
+                wB->tc = TC_RO;
+                Inst* sh = f->emitEnd(cmp8B, Op::Shl, IT_W, IRFunc::zeroLoc,
+                                      f->emitEnd(cmp8B, Op::Sub, IT_W, IRFunc::zeroLoc, f->emitConstEnd(cmp8B, 8, IT_W), lenV),
+                                      f->emitConstEnd(cmp8B, 3, IT_W));
+                Inst* shifted = f->emitEnd(cmp8B, Op::Shl, IT_W, IRFunc::zeroLoc,
+                                           f->emitEnd(cmp8B, Op::Xor, IT_W, IRFunc::zeroLoc, wA, wB), sh);
+                Inst* diff = f->emitEnd(cmp8B, Op::Select, IT_W, IRFunc::zeroLoc,
+                                        f->emitEnd(cmp8B, Op::Eq, IT_W, IRFunc::zeroLoc, lenV, f->emitConstEnd(cmp8B, 0, IT_W)),
+                                        f->emitConstEnd(cmp8B, 0, IT_W), shifted);
+                vmEmitCondBrProb(f, cmp8B, f->emitEnd(cmp8B, Op::Eq, IT_W, IRFunc::zeroLoc, diff, f->emitConstEnd(cmp8B, 0, IT_W)),
+                                 eqTgt, neTgt, VM_PROB_LIKELY);
+                if (inline16) {
+                  Block* cmp16B = f->newBlock(nullptr);
+                  Inst* fast16 = f->emitEnd(hiChkB, Op::And, IT_W, IRFunc::zeroLoc, okFlat,
+                                            f->emitEnd(hiChkB, Op::LeU, IT_W, IRFunc::zeroLoc, lenV, f->emitConstEnd(hiChkB, 16, IT_W)));
+                  vmEmitCondBrProb(f, hiChkB, fast16, cmp16B, fbTgt, VM_PROB_LIKELY);
+                  Inst* wA0 = f->emitEnd(cmp16B, Op::Load, IT_W, IRFunc::zeroLoc,
+                                         f->emitEnd(cmp16B, Op::Add, IT_W, IRFunc::zeroLoc, sA, f->emitConstEnd(cmp16B, kStrBytesOff, IT_W)));
+                  wA0->size = 8;
+                  wA0->aux = 1;
+                  wA0->tc = TC_RO;
+                  Inst* wB0 = f->emitEnd(cmp16B, Op::Load, IT_W, IRFunc::zeroLoc,
+                                         f->emitEnd(cmp16B, Op::Add, IT_W, IRFunc::zeroLoc, sB, f->emitConstEnd(cmp16B, kStrBytesOff, IT_W)));
+                  wB0->size = 8;
+                  wB0->aux = 1;
+                  wB0->tc = TC_RO;
+                  Inst* tailOff = f->emitEnd(cmp16B, Op::Add, IT_W, IRFunc::zeroLoc, lenV, f->emitConstEnd(cmp16B, kStrBytesOff - 8, IT_W));
+                  Inst* wA1 = f->emitEnd(cmp16B, Op::Load, IT_W, IRFunc::zeroLoc,
+                                         f->emitEnd(cmp16B, Op::Add, IT_W, IRFunc::zeroLoc, sA, tailOff));
+                  wA1->size = 8;
+                  wA1->aux = 1;
+                  wA1->tc = TC_RO;
+                  Inst* wB1 = f->emitEnd(cmp16B, Op::Load, IT_W, IRFunc::zeroLoc,
+                                         f->emitEnd(cmp16B, Op::Add, IT_W, IRFunc::zeroLoc, sB, tailOff));
+                  wB1->size = 8;
+                  wB1->aux = 1;
+                  wB1->tc = TC_RO;
+                  Inst* d16 = f->emitEnd(cmp16B, Op::Or, IT_W, IRFunc::zeroLoc,
+                                         f->emitEnd(cmp16B, Op::Xor, IT_W, IRFunc::zeroLoc, wA0, wB0),
+                                         f->emitEnd(cmp16B, Op::Xor, IT_W, IRFunc::zeroLoc, wA1, wB1));
+                  vmEmitCondBrProb(f, cmp16B, f->emitEnd(cmp16B, Op::Eq, IT_W, IRFunc::zeroLoc, d16, f->emitConstEnd(cmp16B, 0, IT_W)),
+                                   eqTgt, neTgt, VM_PROB_LIKELY);
+                }
+              } else {
+                irEmitBr(f, cmpB, fbTgt, IRFunc::zeroLoc);
+              }
+            };
             auto emitUnboxLoad = [&](JClass* boxCls, u8 irTy, u8 sz, bool sgn, JType jty) -> bool {
               emitNullCheck(ca[0]);
               Inst* ld = f->emitEnd(cur, Op::Load, irTy, IRFunc::zeroLoc,
@@ -30876,9 +32124,11 @@ struct JvmJit {
                                              f->emitEnd(chkStrB, Op::Eq, IT_W, IRFunc::zeroLoc, lA, lB),
                                              f->emitEnd(chkStrB, Op::Eq, IT_W, IRFunc::zeroLoc, hDiff, f->emitConstEnd(chkStrB, 0, IT_W)));
                   irEmitCondBr(f, chkStrB, maybeEq, cmpB, falseB, IRFunc::zeroLoc);
-                  Inst* eqR = emitRawHostCall(cmpB, "jvm_str_eq_bytes", IT_W, {ca[0], ca[1]});
-                  storeTo(cmpB, resSlot, ext(cmpB, Op::SExt, eqR, 32));
-                  irEmitBr(f, cmpB, joinB, IRFunc::zeroLoc);
+                  Block* fbEqB = f->newBlock(nullptr);
+                  emitInlineFlatStrBytesEq(cmpB, ca[0], ca[1], lA, trueB, falseB, fbEqB);
+                  Inst* eqR = emitRawHostCall(fbEqB, "jvm_str_eq_bytes", IT_W, {ca[0], ca[1]});
+                  storeTo(fbEqB, resSlot, ext(fbEqB, Op::SExt, eqR, 32));
+                  irEmitBr(f, fbEqB, joinB, IRFunc::zeroLoc);
                   storeTo(trueB, resSlot, f->emitConstEnd(trueB, 1, IT_W));
                   irEmitBr(f, trueB, joinB, IRFunc::zeroLoc);
                   storeTo(falseB, resSlot, f->emitConstEnd(falseB, 0, IT_W));
@@ -30961,12 +32211,62 @@ struct JvmJit {
                                                     f->emitConstEnd(chkRngB, (i64)(kMaxSmallBytes - sizeof(JHeader) - sizeof(JStringBody) - 1), IT_W)));
                   vmEmitCondBrProb(f, chkRngB, f->emitEnd(chkRngB, Op::And, IT_W, IRFunc::zeroLoc, ok1, ok2), chkFullB, slowB, VM_PROB_LIKELY);
                   Inst* isFull = f->emitEnd(chkFullB, Op::Eq, IT_W, IRFunc::zeroLoc, subLen, lenV);
-                  irEmitCondBr(f, chkFullB, isFull, sameB, allocB, IRFunc::zeroLoc);
+                  Block *notFullB = f->newBlock(nullptr), *shortCallB = f->newBlock(nullptr);
+                  irEmitCondBr(f, chkFullB, isFull, sameB, notFullB, IRFunc::zeroLoc);
                   storeTo(sameB, resSlot, ca[0]);
                   irEmitBr(f, sameB, joinB, IRFunc::zeroLoc);
-                  Inst* srcP = f->emitEnd(allocB, Op::Add, IT_W, IRFunc::zeroLoc,
-                                          f->emitEnd(allocB, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(allocB, kStrBytesOff, IT_W)),
+                  Inst* srcP = f->emitEnd(notFullB, Op::Add, IT_W, IRFunc::zeroLoc,
+                                          f->emitEnd(notFullB, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(notFullB, kStrBytesOff, IT_W)),
                                           ca[1]);
+                  Block* chkShortB = f->newBlock(nullptr);
+                  vmEmitCondBrProb(f, notFullB,
+                                   f->emitEnd(notFullB, Op::LeU, IT_W, IRFunc::zeroLoc, subLen, f->emitConstEnd(notFullB, (i64)GcHeap::kShortSubMaxLen, IT_W)),
+                                   chkShortB, allocB, VM_PROB_LIKELY);
+                  if (!M.bigEndian) {
+                    // Inline 8192-entry direct-mapped cache for 1..7-byte slices (zero C++ call / zero GC alloc on hit!).
+                    Block *shortProbeB = f->newBlock(nullptr), *shortHitB = f->newBlock(nullptr);
+                    Inst* can1_7 = f->emitEnd(chkShortB, Op::And, IT_W, IRFunc::zeroLoc,
+                                              f->emitEnd(chkShortB, Op::And, IT_W, IRFunc::zeroLoc,
+                                                         f->emitEnd(chkShortB, Op::LtS, IT_W, IRFunc::zeroLoc, f->emitConstEnd(chkShortB, 0, IT_W), subLen),
+                                                         f->emitEnd(chkShortB, Op::LeS, IT_W, IRFunc::zeroLoc, subLen, f->emitConstEnd(chkShortB, 7, IT_W))),
+                                              f->emitEnd(chkShortB, Op::LeS, IT_W, IRFunc::zeroLoc,
+                                                         f->emitEnd(chkShortB, Op::Add, IT_W, IRFunc::zeroLoc, ca[1], f->emitConstEnd(chkShortB, 8, IT_W)),
+                                                         lenV));
+                    vmEmitCondBrProb(f, chkShortB, can1_7, shortProbeB, shortCallB, VM_PROB_LIKELY);
+                    Inst* raw = f->emitEnd(shortProbeB, Op::Load, IT_W, IRFunc::zeroLoc, srcP);
+                    raw->size = 8;
+                    raw->aux = 1;
+                    raw->tc = TC_RO;
+                    Inst* sh = f->emitEnd(shortProbeB, Op::Sub, IT_W, IRFunc::zeroLoc, f->emitConstEnd(shortProbeB, 64, IT_W),
+                                          f->emitEnd(shortProbeB, Op::Shl, IT_W, IRFunc::zeroLoc, subLen, f->emitConstEnd(shortProbeB, 3, IT_W)));
+                    Inst* key = f->emitEnd(shortProbeB, Op::Or, IT_W, IRFunc::zeroLoc,
+                                           f->emitEnd(shortProbeB, Op::And, IT_W, IRFunc::zeroLoc, raw,
+                                                      f->emitEnd(shortProbeB, Op::ShrL, IT_W, IRFunc::zeroLoc, f->emitConstEnd(shortProbeB, -1, IT_W), sh)),
+                                           f->emitEnd(shortProbeB, Op::Shl, IT_W, IRFunc::zeroLoc, subLen, f->emitConstEnd(shortProbeB, 56, IT_W)));
+                    Inst* ci = f->emitEnd(shortProbeB, Op::ShrL, IT_W, IRFunc::zeroLoc,
+                                          f->emitEnd(shortProbeB, Op::Mul, IT_W, IRFunc::zeroLoc, key,
+                                                     f->emitConstEnd(shortProbeB, (i64)0x9e3779b97f4a7c15ULL, IT_W)),
+                                          f->emitConstEnd(shortProbeB, 64 - GcHeap::kShortSubCacheBits, IT_W));
+                    Inst* ep = f->emitEnd(shortProbeB, Op::Add, IT_W, IRFunc::zeroLoc,
+                                          f->emitConstEnd(shortProbeB, (intptr_t)&gHeap.shortSubCache[0], IT_W),
+                                          f->emitEnd(shortProbeB, Op::Shl, IT_W, IRFunc::zeroLoc, ci, f->emitConstEnd(shortProbeB, 4, IT_W)));
+                    Inst* etag = f->emitEnd(shortProbeB, Op::Load, IT_W, IRFunc::zeroLoc, ep);
+                    etag->size = 8;
+                    etag->tc = kTcSubCache;
+                    vmEmitCondBrProb(f, shortProbeB, f->emitEnd(shortProbeB, Op::Eq, IT_W, IRFunc::zeroLoc, etag, key),
+                                     shortHitB, shortCallB, VM_PROB_LIKELY);
+                    Inst* hitS = f->emitEnd(shortHitB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                            f->emitEnd(shortHitB, Op::Add, IT_W, IRFunc::zeroLoc, ep, f->emitConstEnd(shortHitB, 8, IT_W)));
+                    hitS->size = 8;
+                    hitS->tc = kTcSubCache;
+                    storeTo(shortHitB, resSlot, hitS);
+                    irEmitBr(f, shortHitB, joinB, IRFunc::zeroLoc);
+                  } else {
+                    irEmitBr(f, chkShortB, shortCallB, IRFunc::zeroLoc);
+                  }
+                  Inst* scRes = emitRawHostCall(shortCallB, "jvm_str_sub_short", IT_W, {srcP, subLen});
+                  storeTo(shortCallB, resSlot, scRes);
+                  irEmitBr(f, shortCallB, joinB, IRFunc::zeroLoc);
                   emitInlineAllocFlatStr(allocB, srcP, subLen, slowB, resSlot, joinB);
                   Inst* sr = emitHostCall(slowB, "jvm_str_sub2", IT_W, {ca[0], ca[1], ca[2]});
                   storeTo(slowB, resSlot, sr);
@@ -31229,7 +32529,7 @@ struct JvmJit {
               const i64 kHmUsedOff = (i64)(sizeof(JHeader) + offsetof(JHashMapFields, used));
               const i64 kHsMapOff = (i64)(sizeof(JHeader) + offsetof(JHashSetFields, map));
               const i64 kStrHashOff = (i64)(sizeof(JHeader) + offsetof(JStringBody, hash));
-              // Shared compact probe-0 inline fast path with exact-key specialization, inline Integer key-eq, and empty-slot callback.
+              // Shared compact probe-0 inline fast path with exact-key specialization, inline String/Integer key-eq, and empty-slot callback.
               auto emitHmProbe0 = [&](Block* mapCur, Inst* mapObj, Inst* keyObj, Block* nullKeysTgt, Block* slowB,
                                       auto&& emitEmpty, auto&& emitHit) {
                 JClass* keyExact = instExactCls.count(keyObj) ? instExactCls[keyObj] : nullptr;
@@ -31254,6 +32554,7 @@ struct JvmJit {
                 }
                 Block* probeB = nullptr;
                 Inst* rawH = nullptr;
+                Inst* isStrKeySlot = nullptr;
                 if (keyIsInt) {
                   rawH = f->emitEnd(kCur, Op::Load, IT_W, IRFunc::zeroLoc,
                                     f->emitEnd(kCur, Op::Add, IT_W, IRFunc::zeroLoc, keyObj, f->emitConstEnd(kCur, rt.clsInteger->fields[0].offset, IT_W)));
@@ -31279,6 +32580,7 @@ struct JvmJit {
                   rawH = loadFrom(probeB, hashSlot, IT_W);
                 } else {
                   Inst* hashSlot = mkValSlot(0);
+                  isStrKeySlot = mkValSlot(0);
                   Block *strHashB = f->newBlock(nullptr), *strCalcB = f->newBlock(nullptr),
                         *chkIntB = f->newBlock(nullptr), *intHashB = f->newBlock(nullptr);
                   probeB = f->newBlock(nullptr);
@@ -31289,6 +32591,7 @@ struct JvmJit {
                   Inst* isStrK = f->emitEnd(kCur, Op::Eq, IT_W, IRFunc::zeroLoc, kCls, f->emitConstEnd(kCur, (intptr_t)rt.clsString, IT_W));
                   isStrK->ptr = true;
                   irEmitCondBr(f, kCur, isStrK, strHashB, chkIntB, IRFunc::zeroLoc);
+                  storeTo(strHashB, isStrKeySlot, f->emitConstEnd(strHashB, 1, IT_W));
                   Inst* sh = f->emitEnd(strHashB, Op::Load, IT_W, IRFunc::zeroLoc,
                                         f->emitEnd(strHashB, Op::Add, IT_W, IRFunc::zeroLoc, keyObj, f->emitConstEnd(strHashB, kStrHashOff, IT_W)));
                   sh->size = 4;
@@ -31303,6 +32606,7 @@ struct JvmJit {
                   Inst* isIntK = f->emitEnd(chkIntB, Op::Eq, IT_W, IRFunc::zeroLoc, kCls, f->emitConstEnd(chkIntB, (intptr_t)rt.clsInteger, IT_W));
                   isIntK->ptr = true;
                   irEmitCondBr(f, chkIntB, isIntK, intHashB, slowB, IRFunc::zeroLoc);
+                  storeTo(intHashB, isStrKeySlot, f->emitConstEnd(intHashB, 0, IT_W));
                   Inst* ih = f->emitEnd(intHashB, Op::Load, IT_W, IRFunc::zeroLoc,
                                         f->emitEnd(intHashB, Op::Add, IT_W, IRFunc::zeroLoc, keyObj, f->emitConstEnd(intHashB, rt.clsInteger->fields[0].offset, IT_W)));
                   ih->size = 4;
@@ -31349,19 +32653,11 @@ struct JvmJit {
                 Inst* sameK = f->emitEnd(chkKeyEqB, Op::Eq, IT_W, IRFunc::zeroLoc, ek, keyObj);
                 sameK->ptr = true;
                 irEmitCondBr(f, chkKeyEqB, sameK, hitB, cmpValB, IRFunc::zeroLoc);
-                if (keyIsInt) {
-                  // Inline Integer key equality: avoids host call when boxed Integer instances differ.
-                  Block *ekClsB = f->newBlock(nullptr), *ekValB = f->newBlock(nullptr);
-                  Inst* ekNN = f->emitEnd(cmpValB, Op::Ne, IT_W, IRFunc::zeroLoc, ek, f->emitConstEnd(cmpValB, 0, IT_W));
-                  ekNN->ptr = true;
-                  vmEmitCondBrProb(f, cmpValB, ekNN, ekClsB, slowB, VM_PROB_LIKELY);
-                  Inst* ekCls = f->emitEnd(ekClsB, Op::Load, IT_W, IRFunc::zeroLoc,
-                                           f->emitEnd(ekClsB, Op::Add, IT_W, IRFunc::zeroLoc, ek, f->emitConstEnd(ekClsB, (i64)offsetof(JHeader, cls), IT_W)));
-                  ekCls->size = 8;
-                  ekCls->tc = kTcCls;
-                  Inst* isEInt = f->emitEnd(ekClsB, Op::Eq, IT_W, IRFunc::zeroLoc, ekCls, f->emitConstEnd(ekClsB, (intptr_t)rt.clsInteger, IT_W));
+                auto emitInlineIntKeyEq = [&](Block* b, Inst* ekClsVal) {
+                  Block* ekValB = f->newBlock(nullptr);
+                  Inst* isEInt = f->emitEnd(b, Op::Eq, IT_W, IRFunc::zeroLoc, ekClsVal, f->emitConstEnd(b, (intptr_t)rt.clsInteger, IT_W));
                   isEInt->ptr = true;
-                  vmEmitCondBrProb(f, ekClsB, isEInt, ekValB, slowB, VM_PROB_LIKELY);
+                  vmEmitCondBrProb(f, b, isEInt, ekValB, slowB, VM_PROB_LIKELY);
                   Inst* ekV = f->emitEnd(ekValB, Op::Load, IT_W, IRFunc::zeroLoc,
                                          f->emitEnd(ekValB, Op::Add, IT_W, IRFunc::zeroLoc, ek, f->emitConstEnd(ekValB, rt.clsInteger->fields[0].offset, IT_W)));
                   ekV->size = 4;
@@ -31369,10 +32665,47 @@ struct JvmJit {
                   ekV->tc = kTcBoxVal;
                   vmEmitCondBrProb(f, ekValB, f->emitEnd(ekValB, Op::Eq, IT_W, IRFunc::zeroLoc, ekV, rawH),
                                    hitB, slowB, VM_PROB_LIKELY);
-                } else {
-                  Inst* eqV = emitRawHostCall(cmpValB, "jvm_hm_keyeq", IT_W, {ek, keyObj});
-                  vmEmitCondBrProb(f, cmpValB, f->emitEnd(cmpValB, Op::Ne, IT_W, IRFunc::zeroLoc, eqV, f->emitConstEnd(cmpValB, 0, IT_W)),
+                };
+                auto emitInlineStrKeyEq = [&](Block* b, Inst* ekClsVal) {
+                  Block *lenB = f->newBlock(nullptr), *flatChkB = f->newBlock(nullptr), *fbEqB = f->newBlock(nullptr);
+                  Inst* isEStr = f->emitEnd(b, Op::Eq, IT_W, IRFunc::zeroLoc, ekClsVal, f->emitConstEnd(b, (intptr_t)rt.clsString, IT_W));
+                  isEStr->ptr = true;
+                  vmEmitCondBrProb(f, b, isEStr, lenB, slowB, VM_PROB_LIKELY);
+                  Inst* lA = f->emitEnd(lenB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                        f->emitEnd(lenB, Op::Add, IT_W, IRFunc::zeroLoc, ek, f->emitConstEnd(lenB, (i64)offsetof(JHeader, len), IT_W)));
+                  lA->size = 4;
+                  lA->sign = true;
+                  lA->tc = TC_RO;
+                  Inst* lB = f->emitEnd(lenB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                        f->emitEnd(lenB, Op::Add, IT_W, IRFunc::zeroLoc, keyObj, f->emitConstEnd(lenB, (i64)offsetof(JHeader, len), IT_W)));
+                  lB->size = 4;
+                  lB->sign = true;
+                  lB->tc = TC_RO;
+                  vmEmitCondBrProb(f, lenB, f->emitEnd(lenB, Op::Eq, IT_W, IRFunc::zeroLoc, lA, lB), flatChkB, slowB, VM_PROB_LIKELY);
+                  emitInlineFlatStrBytesEq(flatChkB, ek, keyObj, lA, hitB, slowB, fbEqB, keyIsStr);
+                  Inst* eqV = emitRawHostCall(fbEqB, "jvm_str_eq_bytes", IT_W, {ek, keyObj});
+                  vmEmitCondBrProb(f, fbEqB, f->emitEnd(fbEqB, Op::Ne, IT_W, IRFunc::zeroLoc, eqV, f->emitConstEnd(fbEqB, 0, IT_W)),
                                    hitB, slowB, VM_PROB_LIKELY);
+                };
+                Block* ekClsB = f->newBlock(nullptr);
+                Inst* ekNN = f->emitEnd(cmpValB, Op::Ne, IT_W, IRFunc::zeroLoc, ek, f->emitConstEnd(cmpValB, 0, IT_W));
+                ekNN->ptr = true;
+                vmEmitCondBrProb(f, cmpValB, ekNN, ekClsB, slowB, VM_PROB_LIKELY);
+                Inst* ekCls = f->emitEnd(ekClsB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                         f->emitEnd(ekClsB, Op::Add, IT_W, IRFunc::zeroLoc, ek, f->emitConstEnd(ekClsB, (i64)offsetof(JHeader, cls), IT_W)));
+                ekCls->size = 8;
+                ekCls->tc = kTcCls;
+                if (keyIsInt) {
+                  emitInlineIntKeyEq(ekClsB, ekCls);
+                } else if (keyIsStr) {
+                  emitInlineStrKeyEq(ekClsB, ekCls);
+                } else {
+                  Block *ekStrB = f->newBlock(nullptr), *ekIntB = f->newBlock(nullptr);
+                  Inst* isStrFlag = loadFrom(ekClsB, isStrKeySlot, IT_W);
+                  irEmitCondBr(f, ekClsB, f->emitEnd(ekClsB, Op::Ne, IT_W, IRFunc::zeroLoc, isStrFlag, f->emitConstEnd(ekClsB, 0, IT_W)),
+                               ekStrB, ekIntB, IRFunc::zeroLoc);
+                  emitInlineStrKeyEq(ekStrB, ekCls);
+                  emitInlineIntKeyEq(ekIntB, ekCls);
                 }
                 emitEmpty(emptySlotB, slot, h, keys, cap, hashes);
                 emitHit(hitB, slot);
@@ -32324,7 +33657,7 @@ struct JvmJit {
             irEmitBr(f, cur, pBlks[0], IRFunc::zeroLoc);
             SelfPeelCtx subCtx{&pLoc, &pStk, pRetBlk, pRetSlot};
             for (size_t pb = 0; pb < nBlk; pb++)
-              if (visited[pb] && !selfLower(selfLower, pb, pBlks[pb], pBlks, bcePc, nullFreePc, noSextPc, false, &subCtx))
+              if (visited[pb] && !selfLower(selfLower, pb, pBlks[pb], pBlks, bcePc, nullFreePc, noSextPc, false, &subCtx, nullptr))
                 return false;
             cur = pRetBlk;
             if (pRetSlot)
@@ -32346,6 +33679,144 @@ struct JvmJit {
             if (!tc)
               return false;
             if (op == 0xb8 || op == 0xb7) {
+              // Inline <init> directly onto scalarized non-escaping object field slots!
+              if (op == 0xb7 && mn == "<init>" && !ca.empty() && instScalarId.count(ca[0]) && instScalarId[ca[0]] > 0) {
+                int32_t sid = instScalarId[ca[0]];
+                ScalarCand& sc = scalarCands[(size_t)(sid - 1)];
+                JMethod* im = rt.findMethod(sc.cls, mn, md);
+                if (!im)
+                  return false;
+                std::vector<SVal> iloc(im->maxLocals + 2, {nullptr, JT_VOID});
+                iloc[0] = {ca[0], JT_REF};
+                size_t sl = 1;
+                for (size_t pi = 0; pi < im->params.size(); pi++) {
+                  iloc[sl] = {ca[pi + 1], im->params[pi]};
+                  sl += isCat2(im->params[pi]) ? 2 : 1;
+                }
+                std::vector<SVal> istk;
+                const uint8_t* ic = im->code.data();
+                for (size_t ipc = 0, ilen = im->code.size(); ipc < ilen;) {
+                  uint8_t iop = ic[ipc];
+                  size_t inxt = ipc + instrLen(ic, ipc);
+                  if (iop == 0x00 || iop == 0xb1) {
+                  } else if (iop == 0x01)
+                    istk.push_back({f->emitConstEnd(cur, 0, IT_W), JT_REF});
+                  else if (iop >= 0x02 && iop <= 0x0f) {
+                    if (iop <= 0x08)
+                      istk.push_back({f->emitConstEnd(cur, (int32_t)iop - 3, IT_W), JT_INT});
+                    else if (iop <= 0x0a)
+                      istk.push_back({f->emitConstEnd(cur, iop - 9, IT_W), JT_LONG});
+                    else if (iop <= 0x0d)
+                      istk.push_back({emitFConst((float)(iop - 0x0b)), JT_FLOAT});
+                    else
+                      istk.push_back({emitDConst((double)(iop - 0x0e)), JT_DOUBLE});
+                  } else if (iop == 0x10 || iop == 0x11) {
+                    istk.push_back({f->emitConstEnd(cur, iop == 0x10 ? (int8_t)ic[ipc + 1] : rdS2(ic, ipc + 1), IT_W), JT_INT});
+                  } else if (iop >= 0x12 && iop <= 0x14) {
+                    const CpEntry& ce = sc.cls->cp[iop == 0x12 ? ic[ipc + 1] : rdU2(ic, ipc + 1)];
+                    if (ce.tag == CP_Integer)
+                      istk.push_back({f->emitConstEnd(cur, (int32_t)ce.i64, IT_W), JT_INT});
+                    else if (ce.tag == CP_Float)
+                      istk.push_back({emitFConst(ce.f32), JT_FLOAT});
+                    else if (ce.tag == CP_Long)
+                      istk.push_back({f->emitConstEnd(cur, ce.i64, IT_W), JT_LONG});
+                    else if (ce.tag == CP_Double)
+                      istk.push_back({emitDConst(ce.f64), JT_DOUBLE});
+                    else if (ce.tag == CP_String)
+                      istk.push_back({f->emitConstEnd(cur, (intptr_t)jvmInternString(sc.cls->utf8((uint16_t)ce.u1)), IT_W), JT_REF});
+                  } else if (iop >= 0x15 && iop <= 0x2d) {
+                    size_t lix = iop <= 0x19 ? ic[ipc + 1] : (size_t)((iop - 0x1a) & 3);
+                    istk.push_back(iloc[lix]);
+                  } else if (iop == 0xb7) {
+                    istk.pop_back();  // Object.<init>()V
+                  } else if (iop == 0xb5) {
+                    SVal fv = istk.back();
+                    istk.pop_back();
+                    istk.pop_back();
+                    std::string fcn, ffn, ffd;
+                    sc.cls->memberRef(rdU2(ic, ipc + 1), fcn, ffn, ffd);
+                    JClass* fow = nullptr;
+                    JField* fjf = rt.findField(sc.cls, ffn, &fow);
+                    storeTo(cur, sc.fieldSlots[fjf->offset], fv.v);
+                  } else if (iop == 0xb4) {
+                    istk.pop_back();
+                    std::string fcn, ffn, ffd;
+                    sc.cls->memberRef(rdU2(ic, ipc + 1), fcn, ffn, ffd);
+                    JClass* fow = nullptr;
+                    JField* fjf = rt.findField(sc.cls, ffn, &fow);
+                    istk.push_back({loadFrom(cur, sc.fieldSlots[fjf->offset], toIRType(fjf->ty)), fjf->ty});
+                  } else if (iop >= 0x60 && iop <= 0x73) {
+                    static constexpr Op kIO[5] = {Op::Add, Op::Sub, Op::Mul, Op::DivS, Op::RemS};
+                    static constexpr Op kFO[4] = {Op::FAdd, Op::FSub, Op::FMul, Op::FDiv};
+                    int k = (iop - 0x60) >> 2, sub = (iop - 0x60) & 3;
+                    Inst* b = istk.back().v;
+                    istk.pop_back();
+                    Inst* a = istk.back().v;
+                    istk.pop_back();
+                    if (sub >= 2)
+                      istk.push_back({f->emitEnd(cur, kFO[k], sub == 2 ? IT_F32 : IT_F64, IRFunc::zeroLoc, a, b), sub == 2 ? JT_FLOAT : JT_DOUBLE});
+                    else {
+                      Inst* r = f->emitEnd(cur, kIO[k], IT_W, IRFunc::zeroLoc, a, b);
+                      istk.push_back({sub == 0 ? ext(cur, Op::SExt, r, 32) : r, sub == 0 ? JT_INT : JT_LONG});
+                    }
+                  } else if (iop >= 0x74 && iop <= 0x77) {
+                    Inst* a = istk.back().v;
+                    istk.pop_back();
+                    if (iop == 0x74)
+                      istk.push_back({ext(cur, Op::SExt, f->emitEnd(cur, Op::Neg, IT_W, IRFunc::zeroLoc, a), 32), JT_INT});
+                    else if (iop == 0x75)
+                      istk.push_back({f->emitEnd(cur, Op::Neg, IT_W, IRFunc::zeroLoc, a), JT_LONG});
+                    else
+                      istk.push_back({f->emitEnd(cur, Op::FNeg, iop == 0x76 ? IT_F32 : IT_F64, IRFunc::zeroLoc, a), iop == 0x76 ? JT_FLOAT : JT_DOUBLE});
+                  } else if (iop >= 0x78 && iop <= 0x83) {
+                    Inst* b = istk.back().v;
+                    istk.pop_back();
+                    Inst* a = istk.back().v;
+                    istk.pop_back();
+                    bool isL = (iop & 1) != 0;
+                    Op sop2 = iop <= 0x79 ? Op::Shl : iop <= 0x7b ? Op::ShrA
+                                                  : iop <= 0x7d   ? Op::ShrL
+                                                  : iop <= 0x7f   ? Op::And
+                                                  : iop <= 0x81   ? Op::Or
+                                                                  : Op::Xor;
+                    if (iop <= 0x7d) {
+                      b = f->emitEnd(cur, Op::And, IT_W, IRFunc::zeroLoc, b, f->emitConstEnd(cur, isL ? 63 : 31, IT_W));
+                      if (iop == 0x7c)
+                        a = ext(cur, Op::ZExt, a, 32);
+                    }
+                    Inst* r = f->emitEnd(cur, sop2, IT_W, IRFunc::zeroLoc, a, b);
+                    istk.push_back({isL ? r : ext(cur, Op::SExt, r, 32), isL ? JT_LONG : JT_INT});
+                  } else if (iop >= 0x85 && iop <= 0x93) {
+                    Inst* a = istk.back().v;
+                    istk.pop_back();
+                    JType dt = kConvTy[iop - 0x85];
+                    Inst* r = a;
+                    if (iop == 0x86 || iop == 0x87 || iop == 0x89 || iop == 0x8a) {
+                      r = f->emitEnd(cur, Op::IToF, toIRType(dt), IRFunc::zeroLoc, a);
+                      r->sign = true;
+                    } else if (iop == 0x8b || iop == 0x8c || iop == 0x8e || iop == 0x8f) {
+                      r = f->emitEnd(cur, Op::FToI, IT_W, IRFunc::zeroLoc, a);
+                      r->sign = true;
+                      r->size = dt == JT_INT ? 4 : 8;
+                      if (dt == JT_INT)
+                        r = ext(cur, Op::SExt, r, 32);
+                    } else if (iop == 0x8d || iop == 0x90)
+                      r = f->emitEnd(cur, Op::FConv, toIRType(dt), IRFunc::zeroLoc, a);
+                    else if (iop == 0x88)
+                      r = ext(cur, Op::SExt, a, 32);
+                    else if (iop == 0x91)
+                      r = ext(cur, Op::SExt, a, 8);
+                    else if (iop == 0x92)
+                      r = ext(cur, Op::ZExt, a, 16);
+                    else if (iop == 0x93)
+                      r = ext(cur, Op::SExt, a, 16);
+                    istk.push_back({r, dt});
+                  }
+                  ipc = inxt;
+                }
+                pc = nxt;
+                continue;
+              }
               // invokestatic or invokespecial
               if (op == 0xb8)
                 emitClinitCheck(tc);
@@ -32378,6 +33849,11 @@ struct JvmJit {
                   c->imm = tm->irFuncIdx;
                   for (Inst* a : ca)
                     addArg(c, a);
+                  if (rty == JT_REF && tm->jitReturnsNonNull) {
+                    blkNonNull.insert(c);
+                    if (tm->jitExactRetCls)
+                      instExactCls[c] = tm->jitExactRetCls;
+                  }
                   pushRes(c);
                 }
               } else {
@@ -32469,6 +33945,11 @@ struct JvmJit {
                     return false;
                 } else {
                   Inst* c = emitTargetCall(cur, targets[0]);
+                  if (rty == JT_REF && uniqueM->jitReturnsNonNull) {
+                    blkNonNull.insert(c);
+                    if (uniqueM->jitExactRetCls)
+                      instExactCls[c] = uniqueM->jitExactRetCls;
+                  }
                   pushRes(c);
                 }
               } else if (allJitted && targets.size() >= 1 && targets.size() <= 4) {
@@ -32587,6 +34068,27 @@ struct JvmJit {
               });
           stk.push_back({emitHostCall(cur, "jvm_sb_tostr", IT_W, {sb}), JT_REF});
         } else if (op == 0xbb) {
+          if (!peel) {
+            if (auto sit = pcToScalarId.find(pc); sit != pcToScalarId.end()) {
+              int32_t sid = sit->second;
+              ScalarCand& sc = scalarCands[(size_t)(sid - 1)];
+              for (const JField& jf : sc.cls->fields) {
+                if (jf.isStatic)
+                  continue;
+                u8 ty = toIRType(jf.ty);
+                Inst* z = ty == IT_F32 ? emitFConst(0.0f) : ty == IT_F64 ? emitDConst(0.0)
+                                                                         : f->emitConstEnd(cur, 0, IT_W);
+                storeTo(cur, sc.fieldSlots[jf.offset], z);
+              }
+              Inst* sv = f->emitConstEnd(cur, (i64)sid, IT_W);
+              instScalarId[sv] = sid;
+              blkNonNull.insert(sv);
+              instExactCls[sv] = sc.cls;
+              stk.push_back({sv, JT_REF});
+              pc = nxt;
+              continue;
+            }
+          }
           JClass* tc = rt.resolveClass(cls.className(rdU2(code, pc + 1)));
           if (!tc)
             return false;
@@ -32819,8 +34321,9 @@ struct JvmJit {
     };
     auto lowerOneBlock = [&](size_t bi, Block* startBlk, const std::vector<Block*>& tgtMap,
                              const std::vector<uint8_t>& bcePc, const std::vector<uint8_t>& nullFreePc,
-                             const std::vector<uint8_t>& noSextPc, bool isSlowCopy = false) -> bool {
-      return lowerOneBlockImpl(lowerOneBlockImpl, bi, startBlk, tgtMap, bcePc, nullFreePc, noSextPc, isSlowCopy, nullptr);
+                             const std::vector<uint8_t>& noSextPc, bool isSlowCopy = false,
+                             const std::pair<size_t, JClass*>* forcedCls = nullptr) -> bool {
+      return lowerOneBlockImpl(lowerOneBlockImpl, bi, startBlk, tgtMap, bcePc, nullFreePc, noSextPc, isSlowCopy, nullptr, forcedCls);
     };
 
     auto emitSimdOuterLoop = [&](const SimdOuterLoop& S, Block* guardB, Block* slowHdr,
@@ -33352,7 +34855,28 @@ struct JvmJit {
         }
       }
 
-      // Select outermost eligible BCE loops strictly inside this region (not overlapping selected SIMD loops).
+      // At root level, select non-overlapping Counted-Loop Unswitching loops (invariant polymorphic receivers).
+      std::vector<size_t> selUnswitch;
+      std::vector<uint8_t> unswitchClaimed(nBlk, 0);
+      if (isRoot && !unswitchLoops.empty() && clonedBlocks < kMaxClonedBlocks) {
+        for (size_t ui = 0; ui < unswitchLoops.size(); ui++) {
+          const UnswitchLoop& U = unswitchLoops[ui];
+          const BceLoop& L = allCountedLoops[U.loopIdx];
+          bool overlap = false;
+          for (size_t b : L.body)
+            if (simdClaimed[b] || unswitchClaimed[b])
+              overlap = true;
+          size_t cost = L.body.size() * U.targetClasses.size();
+          if (!overlap && clonedBlocks + cost <= kMaxClonedBlocks) {
+            selUnswitch.push_back(ui);
+            clonedBlocks += cost;
+            for (size_t b : L.body)
+              unswitchClaimed[b] = 1;
+          }
+        }
+      }
+
+      // Select outermost eligible BCE loops strictly inside this region (not overlapping selected SIMD/unswitched loops).
       std::vector<size_t> selLoops;
       if (depth < 3 && clonedBlocks < kMaxClonedBlocks) {
         std::vector<uint8_t> elig(bceLoops.size(), 0);
@@ -33362,7 +34886,7 @@ struct JvmJit {
             continue;
           bool subset = true;
           for (size_t b : L.body)
-            if (!inReg[b] || simdClaimed[b]) {
+            if (!inReg[b] || simdClaimed[b] || unswitchClaimed[b]) {
               subset = false;
               break;
             }
@@ -33415,6 +34939,43 @@ struct JvmJit {
           blkSelSimd[b] = (int)si;
       }
 
+      std::vector<std::vector<std::vector<Block*>>> unswitchMaps(selUnswitch.size());
+      std::vector<int> blkSelUnswitch(nBlk, -1);
+      for (size_t si = 0; si < selUnswitch.size(); si++) {
+        const UnswitchLoop& U = unswitchLoops[selUnswitch[si]];
+        const BceLoop& L = allCountedLoops[U.loopIdx];
+        unswitchMaps[si].resize(U.targetClasses.size());
+        for (size_t ti = 0; ti < U.targetClasses.size(); ti++) {
+          unswitchMaps[si][ti].assign(nBlk, nullptr);
+          for (size_t b : L.body)
+            unswitchMaps[si][ti][b] = f->newBlock(nullptr);
+        }
+        for (size_t b : L.body)
+          blkSelUnswitch[b] = (int)si;
+        Block* dispB = f->newBlock(nullptr);
+        outerTgt[L.hdr] = (!L.bceAcc.empty() || !L.nullAcc.empty()) ? emitBceGuard(L, dispB, curBlks[L.hdr]) : dispB;
+        Block* uCur = dispB;
+        Inst* recv = loadFrom(uCur, locSlot[(size_t)U.recvLoc * 3], IT_W);
+        if ((size_t)U.recvLoc >= blkEntryNN[L.hdr].size() || !blkEntryNN[L.hdr][(size_t)U.recvLoc]) {
+          Inst* nn = f->emitEnd(uCur, Op::Ne, IT_W, IRFunc::zeroLoc, recv, f->emitConstEnd(uCur, 0, IT_W));
+          nn->ptr = true;
+          checkGuard(uCur, curBlks[L.hdr], nn);
+        }
+        Inst* dynCls = f->emitEnd(uCur, Op::Load, IT_W, IRFunc::zeroLoc,
+                                  f->emitEnd(uCur, Op::Add, IT_W, IRFunc::zeroLoc, recv, f->emitConstEnd(uCur, (i64)offsetof(JHeader, cls), IT_W)));
+        dynCls->size = 8;
+        dynCls->tc = kTcCls;
+        for (size_t ti = 0; ti < U.targetClasses.size(); ti++) {
+          Block* missB = (ti + 1 < U.targetClasses.size()) ? f->newBlock(nullptr) : curBlks[L.hdr];
+          Inst* eq = f->emitEnd(uCur, Op::Eq, IT_W, IRFunc::zeroLoc, dynCls, f->emitConstEnd(uCur, (intptr_t)U.targetClasses[ti], IT_W));
+          eq->ptr = true;
+          Inst* br = irEmitCondBr(f, uCur, eq, unswitchMaps[si][ti][L.hdr], missB, IRFunc::zeroLoc);
+          if (ti + 1 == U.targetClasses.size())
+            br->aux = 999;
+          uCur = missB;
+        }
+      }
+
       std::vector<std::vector<Block*>> fastMaps(selLoops.size());
       std::vector<int> blkSelLoop(nBlk, -1);
       for (size_t si = 0; si < selLoops.size(); si++) {
@@ -33440,6 +35001,14 @@ struct JvmJit {
             slowTgt[lb] = curBlks[lb];
           if (!lowerOneBlock(b, curBlks[b], slowTgt, curBcePc, curNullPc, curNoSextPc))
             return false;
+        } else if (blkSelUnswitch[b] >= 0) {
+          // Generic fallback copy of unswitched loop (handles null / unexpected receiver class / BCE miss).
+          const BceLoop& L = allCountedLoops[unswitchLoops[selUnswitch[(size_t)blkSelUnswitch[b]]].loopIdx];
+          std::vector<Block*> slowTgt = outerTgt;
+          for (size_t lb : L.body)
+            slowTgt[lb] = curBlks[lb];
+          if (!lowerOneBlock(b, curBlks[b], slowTgt, curBcePc, curNullPc, curNoSextPc, true))
+            return false;
         } else if (blkSelLoop[b] < 0) {
           if (!lowerOneBlock(b, curBlks[b], outerTgt, curBcePc, curNullPc, curNoSextPc))
             return false;
@@ -33460,6 +35029,32 @@ struct JvmJit {
         simdOuterCount++;
         if (!emitSimdOuterLoop(S, simdGuards[si], curBlks[O.hdr], outerTgt, curBcePc, curNullPc, curNoSextPc))
           return false;
+      }
+
+      for (size_t si = 0; si < selUnswitch.size(); si++) {
+        const UnswitchLoop& U = unswitchLoops[selUnswitch[si]];
+        const BceLoop& L = allCountedLoops[U.loopIdx];
+        unswitchLoopCount++;
+        std::vector<uint8_t> fBce = curBcePc, fNull = curNullPc, fNoSext = curNoSextPc;
+        if (!L.bceAcc.empty() || !L.nullAcc.empty()) {
+          for (const BceAccess& a : L.bceAcc)
+            fBce[a.pc] = 1;
+          for (const NullAccess& na : L.nullAcc)
+            fNull[na.pc] = 1;
+          if (L.updPc < len)
+            fNoSext[L.updPc] = 1;
+          if (L.upd2Pc < len)
+            fNoSext[L.upd2Pc] = 1;
+        }
+        for (size_t ti = 0; ti < U.targetClasses.size(); ti++) {
+          std::pair<size_t, JClass*> fc{(size_t)U.recvLoc, U.targetClasses[ti]};
+          std::vector<Block*> specTgt = outerTgt;
+          for (size_t lb : L.body)
+            specTgt[lb] = unswitchMaps[si][ti][lb];
+          for (size_t lb : L.body)
+            if (!lowerOneBlock(lb, unswitchMaps[si][ti][lb], specTgt, fBce, fNull, fNoSext, false, &fc))
+              return false;
+        }
       }
 
       for (size_t si = 0; si < selLoops.size(); si++) {
@@ -33533,29 +35128,192 @@ struct JvmJit {
     simdF64Lanes = vmSimdF64Lanes(*T, VC_FLOAT | VC_CMP | VC_LT | VC_LOGIC);
 
     // Pre-scan all LambdaMetafactory invokedynamic sites so CHA/PIC sees every lambda,
-    // and check whether any loaded class references java/lang/reflect/Proxy.
+    // detect dynamic proxy / reflection field mutation, collect written fields, and track
+    // constant-length array captures for private synthetic lambda bodies.
     if (!pendingOnly)
       rt.usesDynamicProxy = false;
+    usesFieldReflect = false;
+    writtenStaticFields.clear();
+    writtenInstFields.clear();
+    singleLambdaImpl.clear();
+    std::unordered_set<const JMethod*> directCalledMethods;
     size_t nLoaded = rt.classes.size();
     for (size_t ci = 0; ci < nLoaded; ci++) {
       JClass* c = rt.classes[ci].get();
       if (c->isBuiltin || c->lambdaInfo)
         continue;
       for (const CpEntry& ce : c->cp)
-        if (ce.tag == CP_Class && c->utf8((uint16_t)ce.u1) == "java/lang/reflect/Proxy")
-          rt.usesDynamicProxy = true;
+        if (ce.tag == CP_Class) {
+          const std::string& cn = c->utf8((uint16_t)ce.u1);
+          if (cn == "java/lang/reflect/Proxy")
+            rt.usesDynamicProxy = true;
+          else if (cn == "java/lang/reflect/Field" || cn == "java/lang/invoke/VarHandle")
+            usesFieldReflect = true;
+        }
       for (const JMethod& m : c->methods) {
-        if (pendingOnly && (m.jitFn || m.jitFailed))
-          continue;
         const uint8_t* code = m.code.data();
-        for (size_t pc = 0, clen = m.code.size(); pc < clen; pc += instrLen(code, pc))
-          if (code[pc] == 0xba)
-            rt.getOrCreateLambdaInfo(*c, rdU2(code, pc + 1));
+        size_t clen = m.code.size();
+        // Track locals initialized exclusively by a single `newarray/anewarray` with constant length (handles `new T[]{...}`).
+        std::vector<int64_t> locArrLen(m.maxLocals + 2, -2);  // -2=unseen, -1=unknown/multi, >=0=const len
+        struct CapStkE {
+          int64_t cval = -1, arrLen = -1;
+          int32_t loc = -1;
+          bool cat2 = false;
+        };
+        std::vector<CapStkE> cstk;
+        auto cpop = [&]() -> CapStkE {
+          if (cstk.empty())
+            return {};
+          CapStkE v = cstk.back();
+          cstk.pop_back();
+          return v;
+        };
+        struct PendingCapCheck {
+          JLambdaInfo* li;
+          size_t ci;
+          int32_t loc;
+        };
+        std::vector<PendingCapCheck> pendCaps;
+        for (size_t pc = 0; pc < clen;) {
+          uint8_t op = code[pc];
+          size_t nxt = pc + instrLen(code, pc);
+          if (op >= 0x03 && op <= 0x08) {
+            cstk.push_back({(int64_t)(op - 3), -1, -1, false});
+          } else if (op == 0x10) {
+            int8_t v = (int8_t)code[pc + 1];
+            cstk.push_back({v >= 0 ? (int64_t)v : -1, -1, -1, false});
+          } else if (op == 0x11) {
+            int16_t v = rdS2(code, pc + 1);
+            cstk.push_back({v >= 0 ? (int64_t)v : -1, -1, -1, false});
+          } else if (op == 0xbc || op == 0xbd) {
+            CapStkE n = cpop();
+            cstk.push_back({-1, n.cval >= 0 ? n.cval : -1, -1, false});
+          } else if (op == 0x19 || (op >= 0x2a && op <= 0x2d) || (op == 0xc4 && code[pc + 1] == 0x19)) {
+            int32_t sl = op == 0x19 ? code[pc + 1] : (op == 0xc4 ? rdU2(code, pc + 2) : (int32_t)(op - 0x2a));
+            int64_t al = (sl >= 0 && (size_t)sl < locArrLen.size() && locArrLen[(size_t)sl] >= 0) ? locArrLen[(size_t)sl] : -1;
+            cstk.push_back({-1, al, sl, false});
+          } else if (op == 0x3a || (op >= 0x4b && op <= 0x4e) || (op == 0xc4 && code[pc + 1] == 0x3a)) {
+            size_t dl = op == 0x3a ? code[pc + 1] : (op == 0xc4 ? rdU2(code, pc + 2) : (size_t)(op - 0x4b));
+            CapStkE v = cpop();
+            if (dl < locArrLen.size()) {
+              if (locArrLen[dl] == -2 && v.arrLen >= 0)
+                locArrLen[dl] = v.arrLen;
+              else
+                locArrLen[dl] = -1;
+            }
+          } else if (op >= 0x57 && op <= 0x5f) {
+            if (!cstk.empty() && ((op == 0x57 || op == 0x59) ||
+                                  ((op == 0x58 || op == 0x5c) && (cstk.back().cat2 || cstk.size() >= 2)) ||
+                                  ((op == 0x5a || op == 0x5f) && cstk.size() >= 2) ||
+                                  ((op == 0x5b || op == 0x5d) && cstk.size() >= 3) ||
+                                  (op == 0x5e && cstk.size() >= 4)))
+              applyStackOp(op, cstk, [](const CapStkE& e) { return e.cat2; });
+            else
+              cstk.clear();
+          } else if (op == 0xb3 && m.name != "<clinit>") {
+            cpop();
+            std::string cn, fn, fd;
+            c->memberRef(rdU2(code, pc + 1), cn, fn, fd);
+            JClass* owner = nullptr;
+            if (JField* jf = rt.findField(rt.findClass(cn), fn, &owner); jf && owner)
+              writtenStaticFields.insert(fieldKey(owner, jf->offset));
+          } else if (op == 0xb5 && m.name != "<init>") {
+            cpop();
+            cpop();
+            std::string cn, fn, fd;
+            c->memberRef(rdU2(code, pc + 1), cn, fn, fd);
+            JClass* owner = nullptr;
+            if (JField* jf = rt.findField(rt.findClass(cn), fn, &owner); jf && owner)
+              writtenInstFields.insert(fieldKey(owner, jf->offset));
+          } else if (op >= 0xb6 && op <= 0xb9) {
+            std::string cn, mn, md;
+            c->memberRef(rdU2(code, pc + 1), cn, mn, md);
+            std::vector<JType> pty;
+            JType rty = JT_VOID;
+            parseMethodDesc(md, pty, rty);
+            for (size_t k = pty.size() + (op != 0xb8 ? 1 : 0); k--;)
+              cpop();
+            if (rty != JT_VOID)
+              cstk.push_back({-1, -1, -1, isCat2(rty)});
+            if (JClass* tc = rt.findClass(cn))
+              if (JMethod* tm = rt.findMethod(tc, mn, md))
+                directCalledMethods.insert(tm);
+          } else if (op == 0xba && (!pendingOnly || (!m.jitFn && !m.jitFailed))) {
+            uint16_t cpIdx = rdU2(code, pc + 1);
+            std::string nm, md;
+            c->nameAndType((uint16_t)c->cp[cpIdx].u2, nm, md);
+            std::vector<JType> pty;
+            JType rty = JT_VOID;
+            parseMethodDesc(md, pty, rty);
+            std::vector<CapStkE> caps(pty.size());
+            for (size_t k = pty.size(); k--;)
+              caps[k] = cpop();
+            if (JLambdaInfo* li = rt.getOrCreateLambdaInfo(*c, cpIdx); li && li->implMethod) {
+              auto it = singleLambdaImpl.find(li->implMethod);
+              if (it == singleLambdaImpl.end())
+                singleLambdaImpl.emplace(li->implMethod, li);
+              else if (it->second != li)
+                it->second = nullptr;
+              if (li->capConstLen.size() != li->capTypes.size())
+                li->capConstLen.assign(li->capTypes.size(), -1);
+              for (size_t ci2 = 0; ci2 < li->capTypes.size() && ci2 < caps.size(); ci2++) {
+                if (li->capTypes[ci2] == JT_REF && caps[ci2].arrLen >= 0) {
+                  li->capConstLen[ci2] = caps[ci2].arrLen;
+                  if (caps[ci2].loc >= 0)
+                    pendCaps.push_back({li, ci2, caps[ci2].loc});
+                }
+              }
+            }
+            if (rty != JT_VOID)
+              cstk.push_back({-1, -1, -1, isCat2(rty)});
+          } else if (op >= 0x4f && op <= 0x56) {
+            cpop();
+            cpop();
+            cpop();
+          } else if ((op >= 0x99 && op <= 0xb1) || op == 0xbf || op == 0xc6 || op == 0xc7 || op == 0xc8) {
+            cstk.clear();
+          } else if ((op >= 0x01 && op <= 0x14) || (op >= 0x15 && op <= 0x2d) || (op == 0xc4 && code[pc + 1] >= 0x15 && code[pc + 1] <= 0x19) || op == 0xbb || op == 0xb2) {
+            bool c2 = (op == 0x09 || op == 0x0a || op == 0x0e || op == 0x0f || op == 0x14 ||
+                       op == 0x16 || op == 0x18 || (op >= 0x1e && op <= 0x21) || (op >= 0x26 && op <= 0x29) ||
+                       (op == 0xc4 && (code[pc + 1] == 0x16 || code[pc + 1] == 0x18)));
+            cstk.push_back({-1, -1, -1, c2});
+          } else if ((op >= 0x36 && op <= 0x4e) || (op == 0xc4 && code[pc + 1] >= 0x36 && code[pc + 1] <= 0x3a) || op == 0xb3 || op == 0xc2 || op == 0xc3) {
+            cpop();
+          } else if ((op >= 0x2e && op <= 0x35) || (op >= 0x60 && op <= 0x73) || (op >= 0x78 && op <= 0x83) || (op >= 0x94 && op <= 0x98)) {
+            cpop();
+            cpop();
+            bool c2 = (op >= 0x2e && op <= 0x35)   ? isCat2(kArrElem[op - 0x2e].ty)
+                      : (op >= 0x60 && op <= 0x73) ? (((op - 0x60) & 3) == 1 || ((op - 0x60) & 3) == 3)
+                      : (op >= 0x78 && op <= 0x83) ? ((op & 1) != 0)
+                                                   : false;
+            cstk.push_back({-1, -1, -1, c2});
+          } else if (op == 0xb4 || op == 0xbe || op == 0xc1 || (op >= 0x85 && op <= 0x93)) {
+            cpop();
+            bool c2 = (op >= 0x85 && op <= 0x93) && isCat2(kConvTy[op - 0x85]);
+            cstk.push_back({-1, -1, -1, c2});
+          } else if (op == 0xb5) {
+            cpop();
+            cpop();
+          }
+          pc = nxt;
+        }
+        for (const PendingCapCheck& pc2 : pendCaps)
+          if (pc2.loc < 0 || (size_t)pc2.loc >= locArrLen.size() || locArrLen[(size_t)pc2.loc] < 0)
+            pc2.li->capConstLen[pc2.ci] = -1;
       }
     }
+    for (const JMethod* dm : directCalledMethods)
+      singleLambdaImpl.erase(dm);
+    // Invalidate any lambda whose capture local was later overwritten after the invokedynamic site.
+    for (auto it = singleLambdaImpl.begin(); it != singleLambdaImpl.end();)
+      if (!it->second || !it->first->isPrivate || !it->first->isStatic || it->second->capConstLen.empty())
+        it = singleLambdaImpl.erase(it);
+      else
+        ++it;
 
-    // Register all eligible user methods into ONE IRModule so RIR can inline across classes.
-    // Host helpers are registered lazily on demand during lowering.
+    // Register all eligible user methods into ONE IRModule so RIR can inline across classes
+    // (defer giant loop-free branch/switch methods to a fast -O1 tier to avoid compile bloat).
+    std::vector<std::pair<JClass*, JMethod*>> fastTierMethods;
     size_t nFuncs = 0;
     for (size_t ci = 0; ci < rt.classes.size(); ci++) {
       JClass* c = rt.classes[ci].get();
@@ -33564,6 +35322,10 @@ struct JvmJit {
       for (auto& m : c->methods) {
         if (m.code.empty() || m.name == "<clinit>" || (pendingOnly && (m.jitFn || m.jitFailed)))
           continue;
+        if (!pendingOnly && isGiantLoopFreeMethod(m)) {
+          fastTierMethods.push_back({c, &m});
+          continue;
+        }
         m.symName = c->name + "$" + m.name + "$" + m.desc;
         IRFunc* f = vmAddIRFunc(M, m.symName.c_str(), toIRType(m.ret), {}, true);
         if (!m.isStatic)
@@ -33575,9 +35337,173 @@ struct JvmJit {
         nFuncs++;
       }
     }
-    if (nFuncs == 0)
+    if (nFuncs == 0 && fastTierMethods.empty())
       return true;
     nUserFuncs = M.funcs.n;
+
+    // Lightweight interprocedural non-null & exact-class return analysis (e.g., makeRng, bottomUpTree).
+    for (int riter = 0; riter < 2; riter++) {
+      for (size_t ci = 0; ci < rt.classes.size(); ci++) {
+        JClass* c = rt.classes[ci].get();
+        if (c->isBuiltin || c->lambdaInfo)
+          continue;
+        for (JMethod& m : c->methods) {
+          if (m.code.empty() || m.ret != JT_REF || (pendingOnly && m.irFuncIdx == ~0u))
+            continue;
+          const uint8_t* mc = m.code.data();
+          size_t mlen = m.code.size();
+          // Track guaranteed non-null / exact-class stack & locals in straight-line segments ending in areturn.
+          std::vector<uint8_t> locNN(m.maxLocals + 2, 0);
+          std::vector<JClass*> locCls(m.maxLocals + 2, nullptr);
+          std::vector<uint8_t> locWr(m.maxLocals + 2, 0);
+          if (!m.isStatic) {
+            locNN[0] = 1;
+            if (!c->isInterface && !c->isAbstract && !rt.hasConcreteSubclass(c))
+              locCls[0] = c;
+          }
+          for (size_t pc = 0; pc < mlen; pc += instrLen(mc, pc)) {
+            uint8_t op = mc[pc];
+            if (op == 0x3a || (op >= 0x4b && op <= 0x4e) || (op == 0xc4 && mc[pc + 1] == 0x3a)) {
+              size_t dl = op == 0x3a ? mc[pc + 1] : (op == 0xc4 ? rdU2(mc, pc + 2) : (size_t)(op - 0x4b));
+              if (dl < locWr.size())
+                locWr[dl]++;
+            }
+          }
+          if (!m.isStatic && locWr[0] > 0) {
+            locNN[0] = 0;
+            locCls[0] = nullptr;
+          }
+          bool allNN = true, sawRet = false;
+          JClass* retCls = nullptr;
+          bool retClsBad = false;
+          struct RVal {
+            uint8_t nn = 0;
+            JClass* cls = nullptr;
+          };
+          std::vector<RVal> rstk;
+          for (size_t pc = 0; pc < mlen;) {
+            uint8_t op = mc[pc];
+            size_t nxt = pc + instrLen(mc, pc);
+            auto rpop = [&]() -> RVal {
+              if (rstk.empty())
+                return {};
+              RVal v = rstk.back();
+              rstk.pop_back();
+              return v;
+            };
+            if (op == 0xbb) {
+              JClass* tc = rt.findClass(c->className(rdU2(mc, pc + 1)));
+              rstk.push_back({1, tc});
+            } else if (op == 0xbc || op == 0xbd || op == 0xc5) {
+              if (op == 0xc5)
+                for (uint8_t k = mc[pc + 3]; k--;)
+                  rpop();
+              else
+                rpop();
+              rstk.push_back({1, nullptr});
+            } else if (op == 0x12 || op == 0x13 || op == 0x14) {
+              uint16_t ci2 = op == 0x12 ? mc[pc + 1] : rdU2(mc, pc + 1);
+              bool isS = ci2 < c->cp.size() && c->cp[ci2].tag == CP_String;
+              bool isC = ci2 < c->cp.size() && c->cp[ci2].tag == CP_Class;
+              rstk.push_back({(uint8_t)(isS || isC ? 1 : 0), isS ? rt.clsString : isC ? rt.clsClass
+                                                                                      : nullptr});
+            } else if (op == 0x19 || (op >= 0x2a && op <= 0x2d) || (op == 0xc4 && mc[pc + 1] == 0x19)) {
+              size_t sl = op == 0x19 ? mc[pc + 1] : (op == 0xc4 ? rdU2(mc, pc + 2) : (size_t)(op - 0x2a));
+              rstk.push_back({sl < locNN.size() ? locNN[sl] : (uint8_t)0, sl < locCls.size() ? locCls[sl] : nullptr});
+            } else if (op == 0x3a || (op >= 0x4b && op <= 0x4e) || (op == 0xc4 && mc[pc + 1] == 0x3a)) {
+              size_t dl = op == 0x3a ? mc[pc + 1] : (op == 0xc4 ? rdU2(mc, pc + 2) : (size_t)(op - 0x4b));
+              RVal v = rpop();
+              if (dl < locNN.size() && locWr[dl] == 1) {
+                locNN[dl] = v.nn;
+                locCls[dl] = v.cls;
+              }
+            } else if (op == 0x59) {
+              rstk.push_back(rstk.empty() ? RVal{} : rstk.back());
+            } else if (op == 0x57) {
+              rpop();
+            } else if (op == 0x5f && rstk.size() >= 2) {
+              std::swap(rstk[rstk.size() - 1], rstk[rstk.size() - 2]);
+            } else if (op == 0xb0) {
+              sawRet = true;
+              RVal v = rpop();
+              if (!v.nn)
+                allNN = false;
+              if (!v.cls)
+                retClsBad = true;
+              else if (!retCls)
+                retCls = v.cls;
+              else if (retCls != v.cls)
+                retClsBad = true;
+              rstk.clear();
+            } else if (op == 0xba) {
+              uint16_t cpIdx = rdU2(mc, pc + 1);
+              std::string nm, md;
+              c->nameAndType((uint16_t)c->cp[cpIdx].u2, nm, md);
+              std::vector<JType> pty;
+              JType rty = JT_VOID;
+              parseMethodDesc(md, pty, rty);
+              for (size_t k = pty.size(); k--;)
+                rpop();
+              JClass* lc = nullptr;
+              if (c->cp[cpIdx].u1 < c->bootstrapMethods.size()) {
+                const BootstrapMethod& bm = c->bootstrapMethods[c->cp[cpIdx].u1];
+                if (bm.methodHandleIdx < c->cp.size() && c->cp[bm.methodHandleIdx].tag == CP_MethodHandle) {
+                  std::string bCls, bNm, bDesc;
+                  c->memberRef((uint16_t)c->cp[bm.methodHandleIdx].u2, bCls, bNm, bDesc);
+                  if (bCls == "java/lang/invoke/LambdaMetafactory") {
+                    if (JLambdaInfo* li = rt.getOrCreateLambdaInfo(*c, cpIdx))
+                      lc = li->synthCls;
+                  } else if (bCls == "java/lang/invoke/StringConcatFactory") {
+                    lc = rt.clsString;
+                  }
+                }
+              }
+              if (rty != JT_VOID)
+                rstk.push_back({1, lc});
+            } else if (op >= 0xb6 && op <= 0xb9) {
+              std::string cn, mn, md;
+              c->memberRef(rdU2(mc, pc + 1), cn, mn, md);
+              std::vector<JType> pty;
+              JType rty = JT_VOID;
+              parseMethodDesc(md, pty, rty);
+              for (size_t k = pty.size() + (op != 0xb8 ? 1 : 0); k--;)
+                rpop();
+              if (rty != JT_VOID) {
+                RVal rv{};
+                if (op == 0xb8 || op == 0xb7)
+                  if (JClass* tc = rt.findClass(cn))
+                    if (JMethod* tm = rt.findMethod(tc, mn, md))
+                      rv = {(uint8_t)(tm->jitReturnsNonNull ? 1 : 0), tm->jitExactRetCls};
+                rstk.push_back(rv);
+              }
+            } else if ((op >= 0x99 && op <= 0xb1) || op == 0xbf || op == 0xc6 || op == 0xc7 || op == 0xc8) {
+              rstk.clear();
+            } else if ((op >= 0x01 && op <= 0x11) || (op >= 0x15 && op <= 0x2d) || (op == 0xc4 && mc[pc + 1] >= 0x15 && mc[pc + 1] <= 0x19) || op == 0xb2) {
+              rstk.push_back({});
+            } else if ((op >= 0x36 && op <= 0x4e) || (op == 0xc4 && mc[pc + 1] >= 0x36 && mc[pc + 1] <= 0x3a) || op == 0xb3 || op == 0xc2 || op == 0xc3) {
+              rpop();
+            } else if ((op >= 0x2e && op <= 0x35) || (op >= 0x60 && op <= 0x73) || (op >= 0x78 && op <= 0x83) || (op >= 0x94 && op <= 0x98)) {
+              rpop();
+              rpop();
+              rstk.push_back({});
+            } else if (op >= 0x4f && op <= 0x56) {
+              rpop();
+              rpop();
+              rpop();
+            } else if (op == 0xb4 || op == 0xbe || op == 0xc1 || (op >= 0x85 && op <= 0x93)) {
+              rpop();
+              rstk.push_back({});
+            } else if (op == 0xb5) {
+              rpop();
+              rpop();
+            }
+            pc = nxt;
+          }
+          m.jitReturnsNonNull = sawRet && allNN;
+          m.jitExactRetCls = (sawRet && allNN && !retClsBad) ? retCls : nullptr;
+        }
+      }
+    }
 
     // Conservative interprocedural exception analysis (noThrow & onlyImplicitRuntimeThrow)
     // so try blocks can emit direct RIR calls & CHA/PIC without setjmp() when sound.
@@ -33739,48 +35665,105 @@ struct JvmJit {
     }
 
     // Lower each method; any method that cannot be lowered cleanly falls back to interpreter.
-    for (size_t ci = 0; ci < rt.classes.size(); ci++) {
-      JClass* c = rt.classes[ci].get();
-      if (c->isBuiltin)
-        continue;
-      for (auto& m : c->methods) {
-        if (m.irFuncIdx == ~0u)
+    if (nFuncs > 0) {
+      for (size_t ci = 0; ci < rt.classes.size(); ci++) {
+        JClass* c = rt.classes[ci].get();
+        if (c->isBuiltin)
           continue;
-        IRFunc* f = M.funcs[m.irFuncIdx];
-        if (!lowerMethod(rt, *c, m, f)) {
-          releaseBody(f);
-          f->exported = false;
-          m.irFuncIdx = ~0u;
-          m.jitFailed = true;
-        }
-      }
-    }
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    opt.optSize = 1;        // -Os: full O2 LICM/PRE/DSE/SLP/TBAA without unroll/tail-dup compile bloat
-    opt.contract = false;   // strict Java IEEE-754 (no FMA contraction)
-    opt.assoc = 0;          // strict Java float sum order
-    opt.mathErrno = false;  // direct hardware sqrtsd
-    opt.strictAlias = 1;
-    opt.verifyIr = verifyIr;
-    opt.dumpIr = dumpIr;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, outImg, outObj, &err, &hostSyms)) {
-      for (size_t ci = 0; ci < rt.classes.size(); ci++)
-        for (auto& m : rt.classes[ci]->methods)
-          if (m.irFuncIdx != ~0u) {
+        for (auto& m : c->methods) {
+          if (m.irFuncIdx == ~0u)
+            continue;
+          IRFunc* f = M.funcs[m.irFuncIdx];
+          if (!lowerMethod(rt, *c, m, f)) {
+            releaseBody(f);
+            f->exported = false;
             m.irFuncIdx = ~0u;
             m.jitFailed = true;
           }
-      return fprintf(stderr, "jvm: jitCompileIR failed: %s\n", err.c_str()), false;
-    }
-    for (size_t ci = 0; ci < rt.classes.size(); ci++)
-      for (auto& m : rt.classes[ci]->methods)
-        if (m.irFuncIdx != ~0u) {
-          m.jitFn = outImg.lookup(outObj, m.symName.c_str());
-          m.irFuncIdx = ~0u;
         }
+      }
+
+      CompileOptions opt;
+      opt.optLevel = 2;
+      opt.optSize = 1;        // -Os: full O2 LICM/PRE/DSE/SLP/TBAA without unroll/tail-dup compile bloat
+      opt.contract = false;   // strict Java IEEE-754 (no FMA contraction)
+      opt.assoc = 0;          // strict Java float sum order
+      opt.mathErrno = false;  // direct hardware sqrtsd
+      opt.strictAlias = 1;
+      opt.verifyIr = verifyIr;
+      opt.dumpIr = dumpIr;
+      StrBuf err;
+      if (!jitCompileIR(M, *T, opt, outImg, outObj, &err, &hostSyms)) {
+        for (size_t ci = 0; ci < rt.classes.size(); ci++)
+          for (auto& m : rt.classes[ci]->methods)
+            if (m.irFuncIdx != ~0u) {
+              m.irFuncIdx = ~0u;
+              m.jitFailed = true;
+            }
+        return fprintf(stderr, "jvm: jitCompileIR failed: %s\n", err.c_str()), false;
+      }
+      for (size_t ci = 0; ci < rt.classes.size(); ci++)
+        for (auto& m : rt.classes[ci]->methods)
+          if (m.irFuncIdx != ~0u) {
+            m.jitFn = outImg.lookup(outObj, m.symName.c_str());
+            m.irFuncIdx = ~0u;
+          }
+    }
+    // Compile deferred giant loop-free branch/switch methods in a fast -O1 module.
+    if (!fastTierMethods.empty()) {
+      auto oj = std::make_unique<JvmRuntime::OwnedJit>();
+      JvmJit fj;
+      vmInitModule(fj.M, *T);
+      fj.usesFieldReflect = usesFieldReflect;
+      fj.writtenStaticFields = writtenStaticFields;
+      fj.writtenInstFields = writtenInstFields;
+      fj.singleLambdaImpl = singleLambdaImpl;
+      for (auto& cm : fastTierMethods) {
+        JClass* c = cm.first;
+        JMethod* mp = cm.second;
+        mp->symName = c->name + "$" + mp->name + "$" + mp->desc;
+        IRFunc* f = vmAddIRFunc(fj.M, mp->symName.c_str(), toIRType(mp->ret), {}, true);
+        if (!mp->isStatic)
+          f->paramTy.push(IT_W);
+        for (JType p : mp->params)
+          f->paramTy.push(toIRType(p));
+        f->nparams = f->paramTy.n;
+        mp->irFuncIdx = f->index;
+      }
+      fj.nUserFuncs = fj.M.funcs.n;
+      for (auto& cm : fastTierMethods) {
+        IRFunc* f = fj.M.funcs[cm.second->irFuncIdx];
+        if (!fj.lowerMethod(rt, *cm.first, *cm.second, f)) {
+          releaseBody(f);
+          f->exported = false;
+          cm.second->irFuncIdx = ~0u;
+          cm.second->jitFailed = true;
+        }
+      }
+      CompileOptions fopt;
+      fopt.optLevel = 1;
+      fopt.contract = false;
+      fopt.assoc = 0;
+      fopt.mathErrno = false;
+      fopt.strictAlias = 1;
+      fopt.verifyIr = verifyIr;
+      fopt.dumpIr = dumpIr;
+      StrBuf ferr;
+      if (jitCompileIR(fj.M, *T, fopt, oj->img, oj->obj, &ferr, &fj.hostSyms)) {
+        for (auto& cm : fastTierMethods)
+          if (cm.second->irFuncIdx != ~0u) {
+            cm.second->jitFn = oj->img.lookup(oj->obj, cm.second->symName.c_str());
+            cm.second->irFuncIdx = ~0u;
+          }
+        rt.extraJits.push_back(std::move(oj));
+      } else {
+        for (auto& cm : fastTierMethods)
+          if (cm.second->irFuncIdx != ~0u) {
+            cm.second->irFuncIdx = ~0u;
+            cm.second->jitFailed = true;
+          }
+      }
+    }
     if (!pendingOnly) {
       rt.jitEnabled = true;
       rt.jitVerifyIr = verifyIr;
