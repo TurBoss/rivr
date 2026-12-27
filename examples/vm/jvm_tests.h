@@ -5591,6 +5591,1656 @@ static int runRound2StdlibFeatureTests(bool verifyIr, bool dumpIr) {
   return 0;
 }
 
+static int runCore3Tests(bool verifyIr, bool dumpIr) {
+  auto runInterpAndJit = [&](JvmRuntime& rt, JClass* cls, const char* mn, const char* md, int32_t expected) -> bool {
+    JMethod* m = rt.findMethod(cls, mn, md);
+    if (!m || !m->jitFn)
+      return fprintf(stderr, "FAIL %s.%s not JIT-compiled\n", cls->name.c_str(), mn), false;
+    bool saved = rt.jitEnabled;
+    rt.jitEnabled = false;
+    int32_t iv = interpret(rt, *cls, *m, {}).i();
+    rt.jitEnabled = saved;
+    int32_t jv = (int32_t)((intptr_t (*)())m->jitFn)();
+    if (iv != expected || jv != expected)
+      return fprintf(stderr, "FAIL %s.%s: interp=%d jit=%d expected=%d\n", cls->name.c_str(), mn, iv, jv, expected), false;
+    return true;
+  };
+  auto writeFileBytes = [](const std::string& p, const std::vector<uint8_t>& data) -> bool {
+    FILE* f = fopen(p.c_str(), "wb");
+    if (!f)
+      return false;
+    bool ok = data.empty() || fwrite(data.data(), 1, data.size(), f) == data.size();
+    fclose(f);
+    return ok;
+  };
+
+  // C1. Dynamic Class.forName JIT compile + Object.clone()/Cloneable + Runtime Checks & Exception Hierarchy
+  {
+    std::string dynDir = "tmp/jvm_c3_dyn";
+    mkdir("tmp", 0755);
+    mkdir(dynDir.c_str(), 0755);
+    std::string plugPath = dynDir + "/DynPlug.class";
+    {
+      ClassWriter pw("DynPlug");
+      {
+        ByteBuf c;
+        c.put({0x1a, 0x1a, 0x68, 0xac});  // x * x
+        pw.addMethod(0x0009, "square", "(I)I", 2, 1, std::move(c.b));
+      }
+      if (!writeFileBytes(plugPath, pw.finish()))
+        return fprintf(stderr, "FAIL write DynPlug.class\n"), 1;
+    }
+
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    rt.addClassPath(dynDir);
+
+    // CloneItem implements Cloneable (gap-packed int a, long b, String s)
+    {
+      ClassWriter cw("CloneItem");
+      cw.ifaces.push_back(cw.addClass("java/lang/Cloneable"));
+      uint16_t mObjInit = cw.addMember(CP_Methodref, "java/lang/Object", "<init>", "()V");
+      uint16_t mObjClone = cw.addMember(CP_Methodref, "java/lang/Object", "clone", "()Ljava/lang/Object;");
+      cw.addField(0x0001, "a", "I");
+      cw.addField(0x0001, "b", "J");
+      cw.addField(0x0001, "s", "Ljava/lang/String;");
+      {
+        ByteBuf c;
+        c.put({0x2a});
+        c.op2(0xb7, mObjInit);
+        c.put({0xb1});
+        cw.addMethod(0x0001, "<init>", "()V", 2, 1, std::move(c.b));
+      }
+      {
+        ByteBuf c;
+        c.put({0x2a});
+        c.op2(0xb7, mObjClone);
+        c.put({0xb0});
+        cw.addMethod(0x0001, "clone", "()Ljava/lang/Object;", 2, 1, std::move(c.b));
+      }
+      auto b = cw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL CloneItem load\n"), 1;
+    }
+    // NoClone (does NOT implement Cloneable)
+    {
+      ClassWriter cw("NoClone");
+      uint16_t mObjInit = cw.addMember(CP_Methodref, "java/lang/Object", "<init>", "()V");
+      uint16_t mObjClone = cw.addMember(CP_Methodref, "java/lang/Object", "clone", "()Ljava/lang/Object;");
+      {
+        ByteBuf c;
+        c.put({0x2a});
+        c.op2(0xb7, mObjInit);
+        c.put({0xb1});
+        cw.addMethod(0x0001, "<init>", "()V", 2, 1, std::move(c.b));
+      }
+      {
+        ByteBuf c;
+        c.put({0x2a});
+        c.op2(0xb7, mObjClone);
+        c.put({0xb0});
+        cw.addMethod(0x0001, "clone", "()Ljava/lang/Object;", 2, 1, std::move(c.b));
+      }
+      auto b = cw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL NoClone load\n"), 1;
+    }
+    // BadInit (<clinit> throws RuntimeException -> ExceptionInInitializerError)
+    {
+      ClassWriter cw("BadInit");
+      uint16_t cRe = cw.addClass("java/lang/RuntimeException");
+      uint16_t mReInit = cw.addMember(CP_Methodref, "java/lang/RuntimeException", "<init>", "(Ljava/lang/String;)V");
+      uint16_t sBoom = cw.addString("boom");
+      cw.addField(0x0009, "val", "I");
+      {
+        ByteBuf c;
+        c.op2(0xbb, cRe);
+        c.put({0x59});
+        c.op2(0x13, sBoom);
+        c.op2(0xb7, mReInit);
+        c.put({0xbf});
+        cw.addMethod(0x0008, "<clinit>", "()V", 4, 0, std::move(c.b));
+      }
+      auto b = cw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL BadInit load\n"), 1;
+    }
+    // AbstractBase + BrokenSub (inherits abstract method without implementing -> AbstractMethodError)
+    {
+      ClassWriter cw("AbsBase");
+      cw.accessFlags = 0x0421;
+      uint16_t mObjInit = cw.addMember(CP_Methodref, "java/lang/Object", "<init>", "()V");
+      {
+        ByteBuf c;
+        c.put({0x2a});
+        c.op2(0xb7, mObjInit);
+        c.put({0xb1});
+        cw.addMethod(0x0001, "<init>", "()V", 2, 1, std::move(c.b));
+      }
+      cw.addMethod(0x0401, "ping", "()I", 0, 1, {});
+      auto b = cw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL AbsBase load\n"), 1;
+    }
+    {
+      ClassWriter cw("BrokenSub", "AbsBase");
+      uint16_t mSupInit = cw.addMember(CP_Methodref, "AbsBase", "<init>", "()V");
+      {
+        ByteBuf c;
+        c.put({0x2a});
+        c.op2(0xb7, mSupInit);
+        c.put({0xb1});
+        cw.addMethod(0x0001, "<init>", "()V", 2, 1, std::move(c.b));
+      }
+      auto b = cw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL BrokenSub load\n"), 1;
+    }
+
+    // Driver class Core1Test
+    ClassWriter cw("Core1Test");
+    uint16_t cCloneItem = cw.addClass("CloneItem"), cNoClone = cw.addClass("NoClone");
+    uint16_t cBroken = cw.addClass("BrokenSub"), cStr = cw.addClass("java/lang/String");
+    uint16_t cCls = cw.addClass("java/lang/Class"), cObj = cw.addClass("java/lang/Object");
+    uint16_t cInt2D = cw.addClass("[[I");
+    uint16_t cCnse = cw.addClass("java/lang/CloneNotSupportedException");
+    uint16_t cNpe = cw.addClass("java/lang/NullPointerException");
+    uint16_t cNase = cw.addClass("java/lang/NegativeArraySizeException");
+    uint16_t cAse = cw.addClass("java/lang/ArrayStoreException");
+    uint16_t cCce = cw.addClass("java/lang/ClassCastException");
+    uint16_t cAme = cw.addClass("java/lang/AbstractMethodError");
+    uint16_t cEiie = cw.addClass("java/lang/ExceptionInInitializerError");
+    uint16_t cNcdf = cw.addClass("java/lang/NoClassDefFoundError");
+    uint16_t fIntType = cw.addMember(CP_Fieldref, "java/lang/Integer", "TYPE", "Ljava/lang/Class;");
+    uint16_t fCiA = cw.addMember(CP_Fieldref, "CloneItem", "a", "I");
+    uint16_t fCiB = cw.addMember(CP_Fieldref, "CloneItem", "b", "J");
+    uint16_t fCiS = cw.addMember(CP_Fieldref, "CloneItem", "s", "Ljava/lang/String;");
+    uint16_t fBadVal = cw.addMember(CP_Fieldref, "BadInit", "val", "I");
+    uint16_t mCiInit = cw.addMember(CP_Methodref, "CloneItem", "<init>", "()V");
+    uint16_t mCiClone = cw.addMember(CP_Methodref, "CloneItem", "clone", "()Ljava/lang/Object;");
+    uint16_t mNcInit = cw.addMember(CP_Methodref, "NoClone", "<init>", "()V");
+    uint16_t mNcClone = cw.addMember(CP_Methodref, "NoClone", "clone", "()Ljava/lang/Object;");
+    uint16_t mBrInit = cw.addMember(CP_Methodref, "BrokenSub", "<init>", "()V");
+    uint16_t mAbsPing = cw.addMember(CP_Methodref, "AbsBase", "ping", "()I");
+    uint16_t mForName = cw.addMember(CP_Methodref, "java/lang/Class", "forName", "(Ljava/lang/String;)Ljava/lang/Class;");
+    uint16_t mGetMeth = cw.addMember(CP_Methodref, "java/lang/Class", "getMethod", "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;");
+    uint16_t mMInvoke = cw.addMember(CP_Methodref, "java/lang/reflect/Method", "invoke", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mBoxI = cw.addMember(CP_Methodref, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+    uint16_t mUnboxI = cw.addMember(CP_Methodref, "java/lang/Integer", "intValue", "()I");
+    uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t mArrClone = cw.addMember(CP_Methodref, "[I", "clone", "()Ljava/lang/Object;");
+    uint16_t sPlug = cw.addString("DynPlug"), sSq = cw.addString("square"), sHi = cw.addString("hi");
+    {
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      c.put({0x03, 0x3b});  // acc = 0
+
+      // 1) Dynamic Class.forName("DynPlug").getMethod("square", int.class).invoke(null, 7) == 49 -> +10
+      c.op2(0x13, sPlug);
+      c.op2(0xb8, mForName);
+      c.op2(0x13, sSq);
+      c.put({0x04});
+      c.op2(0xbd, cCls);
+      c.put({0x59, 0x03});
+      c.op2(0xb2, fIntType);
+      c.put({0x53});
+      c.op2(0xb6, mGetMeth);
+      c.put({0x01, 0x04});
+      c.op2(0xbd, cObj);
+      c.put({0x59, 0x03, 0x10, 7});
+      c.op2(0xb8, mBoxI);
+      c.put({0x53});
+      c.op2(0xb6, mMInvoke);
+      c.op2(0xb6, mUnboxI);
+      c.put({0x10, 49, 0xa0, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+
+      // 2) CloneItem.clone() shallow copy preserves gap-packed int a, long b, String s + independent mutation -> +15
+      c.op2(0xbb, cCloneItem);
+      c.put({0x59});
+      c.op2(0xb7, mCiInit);
+      c.put({0x4c, 0x2b, 0x10, 42});
+      c.op2(0xb5, fCiA);
+      c.put({0x2b, 0x10, 99, 0x85});
+      c.op2(0xb5, fCiB);
+      c.put({0x2b});
+      c.op2(0x13, sHi);
+      c.op2(0xb5, fCiS);
+      c.put({0x2b});
+      c.op2(0xb6, mCiClone);
+      c.op2(0xc0, cCloneItem);
+      c.put({0x4d, 0x2c, 0x10, 77});
+      c.op2(0xb5, fCiA);  // mutate clone.a = 77; orig.a stays 42!
+      c.put({0x2b});
+      c.op2(0xb4, fCiA);
+      c.put({0x10, 42, 0xa0, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});  // +5
+      c.put({0x2c});
+      c.op2(0xb4, fCiB);
+      c.put({0x10, 99, 0x85, 0x94, 0x9a, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});  // +5
+      c.put({0x2c});
+      c.op2(0xb4, fCiS);
+      c.op2(0x13, sHi);
+      c.op2(0xb6, mStrEq);
+      c.put({0x99, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});  // +5
+
+      // 3) NoClone.clone() throws CloneNotSupportedException -> +10
+      uint16_t t0 = (uint16_t)c.b.size();
+      c.op2(0xbb, cNoClone);
+      c.put({0x59});
+      c.op2(0xb7, mNcInit);
+      c.op2(0xb6, mNcClone);
+      c.put({0x57});
+      uint16_t e0 = (uint16_t)c.b.size();
+      c.put({0xa7, 0x00, 0x09});  // goto skip
+      uint16_t h0 = (uint16_t)c.b.size();
+      c.put({0x57, 0x1a, 0x10, 10, 0x60, 0x3b});
+      ex.push_back({t0, e0, h0, cCnse});
+
+      // 4) int[].clone() -> +5
+      c.put({0x05, 0xbc, 10, 0x59, 0x03, 0x10, 11, 0x4f, 0x59, 0x04, 0x10, 22, 0x4f});
+      c.op2(0xb6, mArrClone);
+      c.put({0x04, 0x2e, 0x10, 22, 0xa0, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+
+      // 5) athrow null -> NullPointerException -> +10
+      uint16_t t1 = (uint16_t)c.b.size();
+      c.put({0x01, 0xbf});
+      uint16_t e1 = (uint16_t)c.b.size();
+      uint16_t h1 = (uint16_t)c.b.size();
+      c.put({0x57, 0x1a, 0x10, 10, 0x60, 0x3b});
+      ex.push_back({t1, e1, h1, cNpe});
+
+      // 6) negative newarray, anewarray, multianewarray -> NegativeArraySizeException (+15)
+      uint16_t t2 = (uint16_t)c.b.size();
+      c.put({0x02, 0xbc, 10, 0x57});
+      uint16_t e2 = (uint16_t)c.b.size();
+      c.put({0xa7, 0x00, 0x08});
+      uint16_t h2 = (uint16_t)c.b.size();
+      c.put({0x57, 0x1a, 0x08, 0x60, 0x3b});
+      ex.push_back({t2, e2, h2, cNase});
+
+      uint16_t t3 = (uint16_t)c.b.size();
+      c.put({0x02});
+      c.op2(0xbd, cStr);
+      c.put({0x57});
+      uint16_t e3 = (uint16_t)c.b.size();
+      c.put({0xa7, 0x00, 0x08});
+      uint16_t h3 = (uint16_t)c.b.size();
+      c.put({0x57, 0x1a, 0x08, 0x60, 0x3b});
+      ex.push_back({t3, e3, h3, cNase});
+
+      uint16_t t4 = (uint16_t)c.b.size();
+      c.put({0x05, 0x02, 0xc5});
+      c.u2(cInt2D);
+      c.u1(2);
+      c.put({0x57});
+      uint16_t e4 = (uint16_t)c.b.size();
+      c.put({0xa7, 0x00, 0x08});
+      uint16_t h4 = (uint16_t)c.b.size();
+      c.put({0x57, 0x1a, 0x08, 0x60, 0x3b});
+      ex.push_back({t4, e4, h4, cNase});
+
+      // 7) aastore type mismatch -> ArrayStoreException -> +10
+      uint16_t t5 = (uint16_t)c.b.size();
+      c.put({0x05});
+      c.op2(0xbd, cStr);
+      c.put({0x03, 0x10, 7});
+      c.op2(0xb8, mBoxI);
+      c.put({0x53});
+      uint16_t e5 = (uint16_t)c.b.size();
+      c.put({0xa7, 0x00, 0x09});
+      uint16_t h5 = (uint16_t)c.b.size();
+      c.put({0x57, 0x1a, 0x10, 10, 0x60, 0x3b});
+      ex.push_back({t5, e5, h5, cAse});
+
+      // 8) checkcast failure -> ClassCastException -> +5
+      uint16_t t6 = (uint16_t)c.b.size();
+      c.put({0x10, 5});
+      c.op2(0xb8, mBoxI);
+      c.op2(0xc0, cStr);
+      c.put({0x57});
+      uint16_t e6 = (uint16_t)c.b.size();
+      c.put({0xa7, 0x00, 0x08});
+      uint16_t h6 = (uint16_t)c.b.size();
+      c.put({0x57, 0x1a, 0x08, 0x60, 0x3b});
+      ex.push_back({t6, e6, h6, cCce});
+
+      // 9) AbstractMethodError on unimplemented abstract method -> +10
+      uint16_t t7 = (uint16_t)c.b.size();
+      c.op2(0xbb, cBroken);
+      c.put({0x59});
+      c.op2(0xb7, mBrInit);
+      c.op2(0xb6, mAbsPing);
+      c.put({0x57});
+      uint16_t e7 = (uint16_t)c.b.size();
+      c.put({0xa7, 0x00, 0x09});
+      uint16_t h7 = (uint16_t)c.b.size();
+      c.put({0x57, 0x1a, 0x10, 10, 0x60, 0x3b});
+      ex.push_back({t7, e7, h7, cAme});
+
+      // 10) BadInit.<clinit> throws ExceptionInInitializerError (first run) or NoClassDefFoundError (second run) -> +10
+      uint16_t t8 = (uint16_t)c.b.size();
+      c.op2(0xb2, fBadVal);
+      c.put({0x57});
+      uint16_t e8 = (uint16_t)c.b.size();
+      c.put({0xa7, 0x00, 0x09});
+      uint16_t h8 = (uint16_t)c.b.size();
+      c.put({0x57, 0x1a, 0x10, 10, 0x60, 0x3b});
+      ex.push_back({t8, e8, h8, cEiie});
+      ex.push_back({t8, e8, h8, cNcdf});
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 10, 4, std::move(c.b), std::move(ex));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL Core1Test load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    // Run interpreter first (with DynPlug NOT loaded yet? No, test dynamic JIT specifically on JIT run!)
+    // Reset rt for clean dynamic-JIT check on JIT execution!
+    if (!runInterpAndJit(rt, rt.findClass("Core1Test"), "run", "()I", 100))
+      return 1;
+    // Verify dynamic JIT compilation of DynPlug when loaded under jitEnabled=true
+    {
+      JvmRuntime rt2;
+      initRuntimeStreams(rt2);
+      rt2.addClassPath(dynDir);
+      auto b1 = cw.finish();
+      // Re-use minimal loader class to load DynPlug AFTER jit.compile!
+      ClassWriter dw("DynOnly");
+      uint16_t cCls2 = dw.addClass("java/lang/Class"), cObj2 = dw.addClass("java/lang/Object");
+      uint16_t fIt = dw.addMember(CP_Fieldref, "java/lang/Integer", "TYPE", "Ljava/lang/Class;");
+      uint16_t mFn = dw.addMember(CP_Methodref, "java/lang/Class", "forName", "(Ljava/lang/String;)Ljava/lang/Class;");
+      uint16_t mGm = dw.addMember(CP_Methodref, "java/lang/Class", "getMethod", "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;");
+      uint16_t mIv = dw.addMember(CP_Methodref, "java/lang/reflect/Method", "invoke", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;");
+      uint16_t mBi = dw.addMember(CP_Methodref, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+      uint16_t mUi = dw.addMember(CP_Methodref, "java/lang/Integer", "intValue", "()I");
+      uint16_t sP = dw.addString("DynPlug"), sS = dw.addString("square");
+      ByteBuf c;
+      c.op2(0x13, sP);
+      c.op2(0xb8, mFn);
+      c.op2(0x13, sS);
+      c.put({0x04});
+      c.op2(0xbd, cCls2);
+      c.put({0x59, 0x03});
+      c.op2(0xb2, fIt);
+      c.put({0x53});
+      c.op2(0xb6, mGm);
+      c.put({0x01, 0x04});
+      c.op2(0xbd, cObj2);
+      c.put({0x59, 0x03, 0x10, 9});
+      c.op2(0xb8, mBi);
+      c.put({0x53});
+      c.op2(0xb6, mIv);
+      c.op2(0xb6, mUi);
+      c.put({0xac});
+      dw.addMethod(0x0009, "run", "()I", 8, 2, std::move(c.b));
+      auto db = dw.finish();
+      if (!rt2.loadBytes(db.data(), db.size()))
+        return fprintf(stderr, "FAIL DynOnly load\n"), 1;
+      JvmJit jit2;
+      if (!jit2.compile(rt2, verifyIr, dumpIr))
+        return 1;
+      if (rt2.classMap.count("DynPlug"))
+        return fprintf(stderr, "FAIL DynPlug should not be preloaded\n"), 1;
+      JMethod* rm = rt2.findMethod(rt2.findClass("DynOnly"), "run", "()I");
+      int32_t res = (int32_t)((intptr_t (*)())rm->jitFn)();
+      JClass* dynCls = rt2.findClass("DynPlug");
+      JMethod* sqM = dynCls ? rt2.findOwnMethod(dynCls, "square", "(I)I") : nullptr;
+      if (res != 81 || !sqM || !sqM->jitFn || rt2.extraJits.empty())
+        return fprintf(stderr, "FAIL dynamic lazy JIT: res=%d jitFn=%p extraJits=%zu\n", res, sqM ? sqM->jitFn : nullptr, rt2.extraJits.size()), 1;
+    }
+    unlink(plugPath.c_str());
+    gHeap.freeAll();
+  }
+
+  // C2. MethodType, MethodHandles, MethodHandle (virtual/static/ctor/getter/setter/bindTo/invokeExact/invokeWithArguments), VarHandle (atomic CAS/getAndAdd/bitwise)
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    {
+      ClassWriter tw("MhTarget");
+      uint16_t mObjInit = tw.addMember(CP_Methodref, "java/lang/Object", "<init>", "()V");
+      uint16_t fX = tw.addMember(CP_Fieldref, "MhTarget", "x", "I");
+      uint16_t fFlags = tw.addMember(CP_Fieldref, "MhTarget", "flags", "I");
+      tw.addField(0x0001, "x", "I");
+      tw.addField(0x0001, "flags", "I");
+      {
+        ByteBuf c;
+        c.put({0x2a});
+        c.op2(0xb7, mObjInit);
+        c.put({0x2a, 0x1b});
+        c.op2(0xb5, fX);
+        c.put({0x2a, 0x03});
+        c.op2(0xb5, fFlags);
+        c.put({0xb1});
+        tw.addMethod(0x0001, "<init>", "(I)V", 3, 2, std::move(c.b));
+      }
+      {
+        ByteBuf c;
+        c.put({0x1a, 0x1b, 0x60, 0xac});
+        tw.addMethod(0x0009, "addStatic", "(II)I", 2, 2, std::move(c.b));
+      }
+      {
+        ByteBuf c;
+        c.put({0x2a});
+        c.op2(0xb4, fX);
+        c.put({0x1b, 0x60, 0xac});
+        tw.addMethod(0x0001, "addX", "(I)I", 2, 2, std::move(c.b));
+      }
+      auto b = tw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL MhTarget load\n"), 1;
+    }
+
+    ClassWriter cw("InvokeTest");
+    uint16_t cTgt = cw.addClass("MhTarget"), cObj = cw.addClass("java/lang/Object");
+    uint16_t cCls = cw.addClass("java/lang/Class");
+    uint16_t fIntT = cw.addMember(CP_Fieldref, "java/lang/Integer", "TYPE", "Ljava/lang/Class;");
+    uint16_t fVoidT = cw.addMember(CP_Fieldref, "java/lang/Void", "TYPE", "Ljava/lang/Class;");
+    uint16_t mMt1 = cw.addMember(CP_Methodref, "java/lang/invoke/MethodType", "methodType", "(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;");
+    uint16_t mMt2 = cw.addMember(CP_Methodref, "java/lang/invoke/MethodType", "methodType", "(Ljava/lang/Class;Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/invoke/MethodType;");
+    uint16_t mMtDesc = cw.addMember(CP_Methodref, "java/lang/invoke/MethodType", "toMethodDescriptorString", "()Ljava/lang/String;");
+    uint16_t mLookup = cw.addMember(CP_Methodref, "java/lang/invoke/MethodHandles", "lookup", "()Ljava/lang/invoke/MethodHandles$Lookup;");
+    uint16_t mFindStat = cw.addMember(CP_Methodref, "java/lang/invoke/MethodHandles$Lookup", "findStatic", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;");
+    uint16_t mFindVirt = cw.addMember(CP_Methodref, "java/lang/invoke/MethodHandles$Lookup", "findVirtual", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;");
+    uint16_t mFindCtor = cw.addMember(CP_Methodref, "java/lang/invoke/MethodHandles$Lookup", "findConstructor", "(Ljava/lang/Class;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;");
+    uint16_t mFindGet = cw.addMember(CP_Methodref, "java/lang/invoke/MethodHandles$Lookup", "findGetter", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;");
+    uint16_t mFindSet = cw.addMember(CP_Methodref, "java/lang/invoke/MethodHandles$Lookup", "findSetter", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;");
+    uint16_t mFindVh = cw.addMember(CP_Methodref, "java/lang/invoke/MethodHandles$Lookup", "findVarHandle", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;");
+    uint16_t mBindTo = cw.addMember(CP_Methodref, "java/lang/invoke/MethodHandle", "bindTo", "(Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;");
+    uint16_t mInvExactII = cw.addMember(CP_Methodref, "java/lang/invoke/MethodHandle", "invokeExact", "(II)I");
+    uint16_t mInvCtor = cw.addMember(CP_Methodref, "java/lang/invoke/MethodHandle", "invoke", "(I)LMhTarget;");
+    uint16_t mInvI = cw.addMember(CP_Methodref, "java/lang/invoke/MethodHandle", "invoke", "(I)I");
+    uint16_t mInvWithArgs = cw.addMember(CP_Methodref, "java/lang/invoke/MethodHandle", "invokeWithArguments", "([Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mInvGet = cw.addMember(CP_Methodref, "java/lang/invoke/MethodHandle", "invoke", "(LMhTarget;)I");
+    uint16_t mInvSet = cw.addMember(CP_Methodref, "java/lang/invoke/MethodHandle", "invoke", "(LMhTarget;I)V");
+    uint16_t mVhGetV = cw.addMember(CP_Methodref, "java/lang/invoke/VarHandle", "getVolatile", "(LMhTarget;)I");
+    uint16_t mVhSetR = cw.addMember(CP_Methodref, "java/lang/invoke/VarHandle", "setRelease", "(LMhTarget;I)V");
+    uint16_t mVhCas = cw.addMember(CP_Methodref, "java/lang/invoke/VarHandle", "compareAndSet", "(LMhTarget;II)Z");
+    uint16_t mVhAdd = cw.addMember(CP_Methodref, "java/lang/invoke/VarHandle", "getAndAdd", "(LMhTarget;I)I");
+    uint16_t mVhOr = cw.addMember(CP_Methodref, "java/lang/invoke/VarHandle", "getAndBitwiseOr", "(LMhTarget;I)I");
+    uint16_t mVhAnd = cw.addMember(CP_Methodref, "java/lang/invoke/VarHandle", "getAndBitwiseAnd", "(LMhTarget;I)I");
+    uint16_t mVhXor = cw.addMember(CP_Methodref, "java/lang/invoke/VarHandle", "getAndBitwiseXor", "(LMhTarget;I)I");
+    uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t mBoxI = cw.addMember(CP_Methodref, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+    uint16_t mUnboxI = cw.addMember(CP_Methodref, "java/lang/Integer", "intValue", "()I");
+    uint16_t sDesc = cw.addString("(II)I"), sAddS = cw.addString("addStatic"), sAddX = cw.addString("addX");
+    uint16_t sX = cw.addString("x"), sFl = cw.addString("flags");
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // acc = 0
+      c.op2(0xb8, mLookup);
+      c.put({0x4c});  // loc 1 = lookup
+
+      // 1) MethodType(int, int, int).toMethodDescriptorString() == "(II)I" -> +10
+      c.op2(0xb2, fIntT);
+      c.op2(0xb2, fIntT);
+      c.put({0x04});
+      c.op2(0xbd, cCls);
+      c.put({0x59, 0x03});
+      c.op2(0xb2, fIntT);
+      c.put({0x53});
+      c.op2(0xb8, mMt2);
+      c.put({0x4d, 0x2c});  // loc 2 = mt(II)I
+      c.op2(0xb6, mMtDesc);
+      c.op2(0x13, sDesc);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});
+
+      // 2) findStatic + invokeExact(13, 29) == 42 -> +15 (25)
+      c.put({0x2b});
+      c.op2(0x13, cTgt);
+      c.op2(0x13, sAddS);
+      c.put({0x2c});
+      c.op2(0xb6, mFindStat);
+      c.put({0x10, 13, 0x10, 29});
+      c.op2(0xb6, mInvExactII);
+      c.put({0x10, 42, 0xa0, 0x00, 0x08, 0x1a, 0x10, 15, 0x60, 0x3b});
+
+      // 3) findConstructor(MhTarget, (I)V) -> new MhTarget(10) -> loc 3
+      c.put({0x2b});
+      c.op2(0x13, cTgt);
+      c.op2(0xb2, fVoidT);
+      c.op2(0xb2, fIntT);
+      c.op2(0xb8, mMt1);
+      c.op2(0xb6, mFindCtor);
+      c.put({0x10, 10});
+      c.op2(0xb6, mInvCtor);
+      c.put({0x4e});  // loc 3 = tgt
+
+      // 4) findVirtual + bindTo(tgt) + invoke(5) == 15 & invokeWithArguments([7]) == 17 -> +20 (45)
+      c.put({0x2b});
+      c.op2(0x13, cTgt);
+      c.op2(0x13, sAddX);
+      c.op2(0xb2, fIntT);
+      c.op2(0xb2, fIntT);
+      c.op2(0xb8, mMt1);
+      c.op2(0xb6, mFindVirt);
+      c.put({0x2d});
+      c.op2(0xb6, mBindTo);
+      c.put({0x59, 0x08});
+      c.op2(0xb6, mInvI);
+      c.put({0x10, 15, 0xa0, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+      c.put({0x04});
+      c.op2(0xbd, cObj);
+      c.put({0x59, 0x03, 0x10, 7});
+      c.op2(0xb8, mBoxI);
+      c.put({0x53});
+      c.op2(0xb6, mInvWithArgs);
+      c.op2(0xb6, mUnboxI);
+      c.put({0x10, 17, 0xa0, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+
+      // 5) findSetter/findGetter: set x = 20, get x == 20 -> +15 (60)
+      c.put({0x2b});
+      c.op2(0x13, cTgt);
+      c.op2(0x13, sX);
+      c.op2(0xb2, fIntT);
+      c.op2(0xb6, mFindSet);
+      c.put({0x2d, 0x10, 20});
+      c.op2(0xb6, mInvSet);
+      c.put({0x2b});
+      c.op2(0x13, cTgt);
+      c.op2(0x13, sX);
+      c.op2(0xb2, fIntT);
+      c.op2(0xb6, mFindGet);
+      c.put({0x2d});
+      c.op2(0xb6, mInvGet);
+      c.put({0x10, 20, 0xa0, 0x00, 0x08, 0x1a, 0x10, 15, 0x60, 0x3b});
+
+      // 6) VarHandle atomic ops on tgt.x & tgt.flags -> +40 (100)
+      c.put({0x2b});
+      c.op2(0x13, cTgt);
+      c.op2(0x13, sX);
+      c.op2(0xb2, fIntT);
+      c.op2(0xb6, mFindVh);
+      c.put({0x3a, 4});  // loc 4 = vhX
+      c.put({0x19, 4, 0x2d, 0x10, 20, 0x10, 30});
+      c.op2(0xb6, mVhCas);  // true (20->30)
+      c.put({0x99, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+      c.put({0x19, 4, 0x2d, 0x10, 20, 0x10, 99});
+      c.op2(0xb6, mVhCas);  // false (already 30)
+      c.put({0x9a, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+      c.put({0x19, 4, 0x2d, 0x10, 12});
+      c.op2(0xb6, mVhAdd);  // prev=30, now 42
+      c.put({0x10, 30, 0xa0, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+
+      // Bitwise on flags: setRelease(0x03), or(0x0C)->0x0F, xor(0x05)->0x0A, and(0x0E)->0x0A, getVolatile==0x0A -> +10
+      c.put({0x2b});
+      c.op2(0x13, cTgt);
+      c.op2(0x13, sFl);
+      c.op2(0xb2, fIntT);
+      c.op2(0xb6, mFindVh);
+      c.put({0x3a, 5, 0x19, 5, 0x2d, 0x06});
+      c.op2(0xb6, mVhSetR);
+      c.put({0x19, 5, 0x2d, 0x10, 0x0c});
+      c.op2(0xb6, mVhOr);
+      c.put({0x57, 0x19, 5, 0x2d, 0x08});
+      c.op2(0xb6, mVhXor);
+      c.put({0x57, 0x19, 5, 0x2d, 0x10, 0x0e});
+      c.op2(0xb6, mVhAnd);
+      c.put({0x57, 0x19, 5, 0x2d});
+      c.op2(0xb6, mVhGetV);
+      c.put({0x10, 0x0a, 0xa0, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 10, 6, std::move(c.b));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL InvokeTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (!runInterpAndJit(rt, rt.findClass("InvokeTest"), "run", "()I", 100))
+      return 1;
+    gHeap.freeAll();
+  }
+
+  // C3. ClassLoader (getResourceAsStream from JAR & dir) + Class Reflection Completeness + reflect.Array & Modifier
+  {
+    std::string resDir = "tmp/jvm_c3_res";
+    std::string resJar = "tmp/jvm_c3_res.jar";
+    mkdir("tmp", 0755);
+    mkdir(resDir.c_str(), 0755);
+    std::string dirTxt = resDir + "/hello.txt";
+    std::string dirContent = "from-dir";
+    std::string jarContent = "from-jar";
+    if (!writeFileBytes(dirTxt, std::vector<uint8_t>(dirContent.begin(), dirContent.end())))
+      return fprintf(stderr, "FAIL write hello.txt\n"), 1;
+    if (!writeZipFile(resJar, {{"pkg/data.txt", std::vector<uint8_t>(jarContent.begin(), jarContent.end()), true}}))
+      return fprintf(stderr, "FAIL write resJar\n"), 1;
+
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    rt.addClassPath(resDir);
+    rt.addClassPath(resJar);
+    auto colB = buildColorEnumClass();
+    if (!rt.loadBytes(colB.data(), colB.size()))
+      return fprintf(stderr, "FAIL Color load\n"), 1;
+    // Sample record class
+    {
+      ClassWriter rw("PtRec", "java/lang/Record");
+      rw.accessFlags = 0x0031;  // PUBLIC | FINAL | SUPER
+      uint16_t mRecInit = rw.addMember(CP_Methodref, "java/lang/Record", "<init>", "()V");
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb7, mRecInit);
+      c.put({0xb1});
+      rw.addMethod(0x0001, "<init>", "()V", 2, 1, std::move(c.b));
+      auto b = rw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL PtRec load\n"), 1;
+    }
+
+    ClassWriter cw("ReflFullTest");
+    uint16_t cColor = cw.addClass("Color"), cRec = cw.addClass("PtRec");
+    uint16_t cIntArr = cw.addClass("[I"), cStr = cw.addClass("java/lang/String");
+    uint16_t cObj = cw.addClass("java/lang/Object");
+    uint16_t fIntT = cw.addMember(CP_Fieldref, "java/lang/Integer", "TYPE", "Ljava/lang/Class;");
+    uint16_t mSysCl = cw.addMember(CP_Methodref, "java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
+    uint16_t mClRes = cw.addMember(CP_Methodref, "java/lang/ClassLoader", "getResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;");
+    uint16_t mClsRes = cw.addMember(CP_Methodref, "java/lang/Class", "getResourceAsStream", "(Ljava/lang/String;)Ljava/io/InputStream;");
+    uint16_t mIsReadAll = cw.addMember(CP_Methodref, "java/io/InputStream", "readAllBytes", "()[B");
+    uint16_t mStrNew = cw.addMember(CP_Methodref, "java/lang/String", "<init>", "([B)V");
+    uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t mGetCtors = cw.addMember(CP_Methodref, "java/lang/Class", "getDeclaredConstructors", "()[Ljava/lang/reflect/Constructor;");
+    uint16_t mGetComp = cw.addMember(CP_Methodref, "java/lang/Class", "getComponentType", "()Ljava/lang/Class;");
+    uint16_t mGetMod = cw.addMember(CP_Methodref, "java/lang/Class", "getModifiers", "()I");
+    uint16_t mIsEnum = cw.addMember(CP_Methodref, "java/lang/Class", "isEnum", "()Z");
+    uint16_t mEnumConsts = cw.addMember(CP_Methodref, "java/lang/Class", "getEnumConstants", "()[Ljava/lang/Object;");
+    uint16_t mIsRec = cw.addMember(CP_Methodref, "java/lang/Class", "isRecord", "()Z");
+    uint16_t mCast = cw.addMember(CP_Methodref, "java/lang/Class", "cast", "(Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mAsSub = cw.addMember(CP_Methodref, "java/lang/Class", "asSubclass", "(Ljava/lang/Class;)Ljava/lang/Class;");
+    uint16_t mArrNew = cw.addMember(CP_Methodref, "java/lang/reflect/Array", "newInstance", "(Ljava/lang/Class;I)Ljava/lang/Object;");
+    uint16_t mArrLen = cw.addMember(CP_Methodref, "java/lang/reflect/Array", "getLength", "(Ljava/lang/Object;)I");
+    uint16_t mArrSetI = cw.addMember(CP_Methodref, "java/lang/reflect/Array", "setInt", "(Ljava/lang/Object;II)V");
+    uint16_t mArrGetI = cw.addMember(CP_Methodref, "java/lang/reflect/Array", "getInt", "(Ljava/lang/Object;I)I");
+    uint16_t mModPub = cw.addMember(CP_Methodref, "java/lang/reflect/Modifier", "isPublic", "(I)Z");
+    uint16_t mModFin = cw.addMember(CP_Methodref, "java/lang/reflect/Modifier", "isFinal", "(I)Z");
+    uint16_t mModStr = cw.addMember(CP_Methodref, "java/lang/reflect/Modifier", "toString", "(I)Ljava/lang/String;");
+    uint16_t sDirRes = cw.addString("hello.txt"), sJarRes = cw.addString("/pkg/data.txt");
+    uint16_t sDirExp = cw.addString("from-dir"), sJarExp = cw.addString("from-jar");
+    uint16_t sPubFin = cw.addString("public final");
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // acc = 0
+
+      // 1) ClassLoader.getSystemClassLoader().getResourceAsStream("hello.txt") -> "from-dir" (+15)
+      c.op2(0xb8, mSysCl);
+      c.op2(0x13, sDirRes);
+      c.op2(0xb6, mClRes);
+      c.op2(0xb6, mIsReadAll);
+      c.op2(0xbb, cStr);
+      c.put({0x5a, 0x5f});
+      c.op2(0xb7, mStrNew);
+      c.op2(0x13, sDirExp);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 15, 0x68, 0x1a, 0x60, 0x3b});
+
+      // 2) PtRec.class.getResourceAsStream("/pkg/data.txt") -> "from-jar" (+15 -> 30)
+      c.op2(0x13, cRec);
+      c.op2(0x13, sJarRes);
+      c.op2(0xb6, mClsRes);
+      c.op2(0xb6, mIsReadAll);
+      c.op2(0xbb, cStr);
+      c.put({0x5a, 0x5f});
+      c.op2(0xb7, mStrNew);
+      c.op2(0x13, sJarExp);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 15, 0x68, 0x1a, 0x60, 0x3b});
+
+      // 3) Class reflection: getComponentType([I)==int.class, isEnum/getEnumConstants(Color)==3, isRecord(PtRec), getDeclaredConstructors==1, cast & asSubclass -> +35 (65)
+      c.op2(0x13, cIntArr);
+      c.op2(0xb6, mGetComp);
+      c.op2(0xb2, fIntT);
+      c.put({0xa6, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+      c.op2(0x13, cColor);
+      c.op2(0xb6, mIsEnum);
+      c.put({0x99, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+      c.op2(0x13, cColor);
+      c.op2(0xb6, mEnumConsts);
+      c.put({0xbe, 0x06, 0xa0, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+      c.op2(0x13, cRec);
+      c.op2(0xb6, mIsRec);
+      c.put({0x99, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+      c.op2(0x13, cRec);
+      c.op2(0xb6, mGetCtors);
+      c.put({0xbe, 0x04, 0xa0, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+      c.op2(0x13, cStr);
+      c.op2(0x13, sDirExp);
+      c.op2(0xb6, mCast);
+      c.op2(0x13, sDirExp);
+      c.op2(0xb6, mStrEq);
+      c.put({0x99, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+      c.op2(0x13, cStr);
+      c.op2(0x13, cObj);
+      c.op2(0xb6, mAsSub);
+      c.op2(0x13, cStr);
+      c.put({0xa6, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+
+      // 4) reflect.Array: newInstance(int.class, 4), setInt(2, 55), getInt(2)==55, getLength==4 -> +20 (85)
+      c.op2(0xb2, fIntT);
+      c.put({0x07});
+      c.op2(0xb8, mArrNew);
+      c.put({0x4c, 0x2b, 0x05, 0x10, 55});
+      c.op2(0xb8, mArrSetI);
+      c.put({0x2b, 0x05});
+      c.op2(0xb8, mArrGetI);
+      c.put({0x10, 55, 0xa0, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+      c.put({0x2b});
+      c.op2(0xb8, mArrLen);
+      c.put({0x07, 0xa0, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+
+      // 5) reflect.Modifier on PtRec.class.getModifiers() -> isPublic && isFinal && toString=="public final" -> +15 (100)
+      c.op2(0x13, cRec);
+      c.op2(0xb6, mGetMod);
+      c.put({0x3c, 0x1b});
+      c.op2(0xb8, mModPub);
+      c.put({0x99, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+      c.put({0x1b});
+      c.op2(0xb8, mModFin);
+      c.put({0x99, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+      c.put({0x1b});
+      c.op2(0xb8, mModStr);
+      c.op2(0x13, sPubFin);
+      c.op2(0xb6, mStrEq);
+      c.put({0x99, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 10, 4, std::move(c.b));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL ReflFullTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (!runInterpAndJit(rt, rt.findClass("ReflFullTest"), "run", "()I", 105))
+      return 1;
+    unlink(dirTxt.c_str());
+    unlink(resJar.c_str());
+    gHeap.freeAll();
+  }
+
+  // C4. ObjectOutputStream & ObjectInputStream (cycles, superclass, transient, collections, NotSerializableException)
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    {
+      ClassWriter bw("SerBase");
+      bw.ifaces.push_back(bw.addClass("java/io/Serializable"));
+      uint16_t mObjInit = bw.addMember(CP_Methodref, "java/lang/Object", "<init>", "()V");
+      bw.addField(0x0001, "baseId", "I");
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb7, mObjInit);
+      c.put({0xb1});
+      bw.addMethod(0x0001, "<init>", "()V", 2, 1, std::move(c.b));
+      auto b = bw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL SerBase load\n"), 1;
+    }
+    {
+      ClassWriter nw("SerNode", "SerBase");
+      uint16_t mSupInit = nw.addMember(CP_Methodref, "SerBase", "<init>", "()V");
+      nw.addField(0x0001, "name", "Ljava/lang/String;");
+      nw.addField(0x0081, "secret", "I");  // public transient int secret
+      nw.addField(0x0001, "next", "LSerNode;");
+      nw.addField(0x0001, "tags", "Ljava/util/ArrayList;");
+      nw.addField(0x0001, "meta", "Ljava/util/HashMap;");
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb7, mSupInit);
+      c.put({0xb1});
+      nw.addMethod(0x0001, "<init>", "()V", 2, 1, std::move(c.b));
+      auto b = nw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL SerNode load\n"), 1;
+    }
+    {
+      ClassWriter pw("NotSer");
+      uint16_t mObjInit = pw.addMember(CP_Methodref, "java/lang/Object", "<init>", "()V");
+      ByteBuf c;
+      c.put({0x2a});
+      c.op2(0xb7, mObjInit);
+      c.put({0xb1});
+      pw.addMethod(0x0001, "<init>", "()V", 2, 1, std::move(c.b));
+      auto b = pw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL NotSer load\n"), 1;
+    }
+
+    ClassWriter cw("SerTest");
+    uint16_t cNode = cw.addClass("SerNode"), cNotSer = cw.addClass("NotSer");
+    uint16_t cBaos = cw.addClass("java/io/ByteArrayOutputStream"), cBais = cw.addClass("java/io/ByteArrayInputStream");
+    uint16_t cOos = cw.addClass("java/io/ObjectOutputStream"), cOis = cw.addClass("java/io/ObjectInputStream");
+    uint16_t cAl = cw.addClass("java/util/ArrayList"), cHm = cw.addClass("java/util/HashMap");
+    uint16_t cNse = cw.addClass("java/io/NotSerializableException");
+    uint16_t fBase = cw.addMember(CP_Fieldref, "SerNode", "baseId", "I");
+    uint16_t fName = cw.addMember(CP_Fieldref, "SerNode", "name", "Ljava/lang/String;");
+    uint16_t fSec = cw.addMember(CP_Fieldref, "SerNode", "secret", "I");
+    uint16_t fNext = cw.addMember(CP_Fieldref, "SerNode", "next", "LSerNode;");
+    uint16_t fTags = cw.addMember(CP_Fieldref, "SerNode", "tags", "Ljava/util/ArrayList;");
+    uint16_t fMeta = cw.addMember(CP_Fieldref, "SerNode", "meta", "Ljava/util/HashMap;");
+    uint16_t mNodeInit = cw.addMember(CP_Methodref, "SerNode", "<init>", "()V");
+    uint16_t mNsInit = cw.addMember(CP_Methodref, "NotSer", "<init>", "()V");
+    uint16_t mBaosInit = cw.addMember(CP_Methodref, "java/io/ByteArrayOutputStream", "<init>", "()V");
+    uint16_t mBaosArr = cw.addMember(CP_Methodref, "java/io/ByteArrayOutputStream", "toByteArray", "()[B");
+    uint16_t mBaisInit = cw.addMember(CP_Methodref, "java/io/ByteArrayInputStream", "<init>", "([B)V");
+    uint16_t mOosInit = cw.addMember(CP_Methodref, "java/io/ObjectOutputStream", "<init>", "(Ljava/io/OutputStream;)V");
+    uint16_t mOosWr = cw.addMember(CP_Methodref, "java/io/ObjectOutputStream", "writeObject", "(Ljava/lang/Object;)V");
+    uint16_t mOisInit = cw.addMember(CP_Methodref, "java/io/ObjectInputStream", "<init>", "(Ljava/io/InputStream;)V");
+    uint16_t mOisRd = cw.addMember(CP_Methodref, "java/io/ObjectInputStream", "readObject", "()Ljava/lang/Object;");
+    uint16_t mAlInit = cw.addMember(CP_Methodref, "java/util/ArrayList", "<init>", "()V");
+    uint16_t mAlAdd = cw.addMember(CP_Methodref, "java/util/ArrayList", "add", "(Ljava/lang/Object;)Z");
+    uint16_t mAlGet = cw.addMember(CP_Methodref, "java/util/ArrayList", "get", "(I)Ljava/lang/Object;");
+    uint16_t mHmInit = cw.addMember(CP_Methodref, "java/util/HashMap", "<init>", "()V");
+    uint16_t mHmPut = cw.addMember(CP_Methodref, "java/util/HashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mHmGet = cw.addMember(CP_Methodref, "java/util/HashMap", "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t sA = cw.addString("Alpha"), sB = cw.addString("Beta"), sT = cw.addString("tag1"), sK = cw.addString("k"), sV = cw.addString("v");
+    {
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      c.put({0x03, 0x3b});  // acc = 0
+      // Create cyclic pair a <-> b
+      c.op2(0xbb, cNode);
+      c.put({0x59});
+      c.op2(0xb7, mNodeInit);
+      c.put({0x4c});  // loc 1 = a
+      c.op2(0xbb, cNode);
+      c.put({0x59});
+      c.op2(0xb7, mNodeInit);
+      c.put({0x4d});  // loc 2 = b
+      c.put({0x2b, 0x10, 17});
+      c.op2(0xb5, fBase);
+      c.put({0x2b});
+      c.op2(0x13, sA);
+      c.op2(0xb5, fName);
+      c.put({0x2b, 0x10, 77});
+      c.op2(0xb5, fSec);
+      c.put({0x2b, 0x2c});
+      c.op2(0xb5, fNext);
+      c.put({0x2c});
+      c.op2(0x13, sB);
+      c.op2(0xb5, fName);
+      c.put({0x2c, 0x2b});
+      c.op2(0xb5, fNext);
+      // tags = ["tag1"], meta = {"k": "v"}
+      c.op2(0xbb, cAl);
+      c.put({0x59});
+      c.op2(0xb7, mAlInit);
+      c.put({0x59});
+      c.op2(0x13, sT);
+      c.op2(0xb6, mAlAdd);
+      c.put({0x57, 0x2b, 0x5f});
+      c.op2(0xb5, fTags);
+      c.op2(0xbb, cHm);
+      c.put({0x59});
+      c.op2(0xb7, mHmInit);
+      c.put({0x59});
+      c.op2(0x13, sK);
+      c.op2(0x13, sV);
+      c.op2(0xb6, mHmPut);
+      c.put({0x57, 0x2b, 0x5f});
+      c.op2(0xb5, fMeta);
+
+      // Serialize a
+      c.op2(0xbb, cBaos);
+      c.put({0x59});
+      c.op2(0xb7, mBaosInit);
+      c.put({0x4e});  // loc 3 = baos
+      c.op2(0xbb, cOos);
+      c.put({0x59, 0x2d});
+      c.op2(0xb7, mOosInit);
+      c.put({0x3a, 4, 0x19, 4, 0x2b});
+      c.op2(0xb6, mOosWr);
+
+      // Deserialize into loc 5 = da
+      c.op2(0xbb, cOis);
+      c.put({0x59});
+      c.op2(0xbb, cBais);
+      c.put({0x59, 0x2d});
+      c.op2(0xb6, mBaosArr);
+      c.op2(0xb7, mBaisInit);
+      c.op2(0xb7, mOisInit);
+      c.op2(0xb6, mOisRd);
+      c.op2(0xc0, cNode);
+      c.put({0x3a, 5});
+
+      // Verify: da != a (+10), da.next.next == da (+20), da.baseId == 17 (+10), da.secret == 0 (+15),
+      // da.next.name == "Beta" (+15), da.tags.get(0) == "tag1" (+10), da.meta.get("k") == "v" (+10)
+      c.put({0x19, 5, 0x2b, 0xa5, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+      c.put({0x19, 5});
+      c.op2(0xb4, fNext);
+      c.op2(0xb4, fNext);
+      c.put({0x19, 5, 0xa6, 0x00, 0x08, 0x1a, 0x10, 20, 0x60, 0x3b});
+      c.put({0x19, 5});
+      c.op2(0xb4, fBase);
+      c.put({0x10, 17, 0xa0, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+      c.put({0x19, 5});
+      c.op2(0xb4, fSec);
+      c.put({0x9a, 0x00, 0x08, 0x1a, 0x10, 15, 0x60, 0x3b});
+      c.put({0x19, 5});
+      c.op2(0xb4, fNext);
+      c.op2(0xb4, fName);
+      c.op2(0x13, sB);
+      c.op2(0xb6, mStrEq);
+      c.put({0x99, 0x00, 0x08, 0x1a, 0x10, 15, 0x60, 0x3b});
+      c.put({0x19, 5});
+      c.op2(0xb4, fTags);
+      c.put({0x03});
+      c.op2(0xb6, mAlGet);
+      c.op2(0x13, sT);
+      c.op2(0xb6, mStrEq);
+      c.put({0x99, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+      c.put({0x19, 5});
+      c.op2(0xb4, fMeta);
+      c.op2(0x13, sK);
+      c.op2(0xb6, mHmGet);
+      c.op2(0x13, sV);
+      c.op2(0xb6, mStrEq);
+      c.put({0x99, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+
+      // NotSerializableException -> +10 (100)
+      uint16_t t0 = (uint16_t)c.b.size();
+      c.put({0x19, 4});
+      c.op2(0xbb, cNotSer);
+      c.put({0x59});
+      c.op2(0xb7, mNsInit);
+      c.op2(0xb6, mOosWr);
+      uint16_t e0 = (uint16_t)c.b.size();
+      c.put({0xa7, 0x00, 0x09});
+      uint16_t h0 = (uint16_t)c.b.size();
+      c.put({0x57, 0x1a, 0x10, 10, 0x60, 0x3b});
+      ex.push_back({t0, e0, h0, cNse});
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 10, 7, std::move(c.b), std::move(ex));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL SerTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (!runInterpAndJit(rt, rt.findClass("SerTest"), "run", "()I", 100))
+      return 1;
+    gHeap.freeAll();
+  }
+
+  // C5. NIO Selector + SelectionKey + Pipe (non-blocking poll() readiness)
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    ClassWriter cw("SelectorPipeTest");
+    uint16_t cStr = cw.addClass("java/lang/String");
+    uint16_t mPipeOpen = cw.addMember(CP_Methodref, "java/nio/channels/Pipe", "open", "()Ljava/nio/channels/Pipe;");
+    uint16_t mPipeSrc = cw.addMember(CP_Methodref, "java/nio/channels/Pipe", "source", "()Ljava/nio/channels/Pipe$SourceChannel;");
+    uint16_t mPipeSnk = cw.addMember(CP_Methodref, "java/nio/channels/Pipe", "sink", "()Ljava/nio/channels/Pipe$SinkChannel;");
+    uint16_t mSelOpen = cw.addMember(CP_Methodref, "java/nio/channels/Selector", "open", "()Ljava/nio/channels/Selector;");
+    uint16_t mSelNow = cw.addMember(CP_Methodref, "java/nio/channels/Selector", "selectNow", "()I");
+    uint16_t mSelTmo = cw.addMember(CP_Methodref, "java/nio/channels/Selector", "select", "(J)I");
+    uint16_t mSelKeys = cw.addMember(CP_Methodref, "java/nio/channels/Selector", "selectedKeys", "()Ljava/util/Set;");
+    uint16_t mSelClose = cw.addMember(CP_Methodref, "java/nio/channels/Selector", "close", "()V");
+    uint16_t mSetClear = cw.addMember(CP_InterfaceMethodref, "java/util/Set", "clear", "()V");
+    uint16_t mSrcBlk = cw.addMember(CP_Methodref, "java/nio/channels/Pipe$SourceChannel", "configureBlocking", "(Z)Ljava/nio/channels/SelectableChannel;");
+    uint16_t mSnkBlk = cw.addMember(CP_Methodref, "java/nio/channels/Pipe$SinkChannel", "configureBlocking", "(Z)Ljava/nio/channels/SelectableChannel;");
+    uint16_t mSrcReg = cw.addMember(CP_Methodref, "java/nio/channels/Pipe$SourceChannel", "register", "(Ljava/nio/channels/Selector;ILjava/lang/Object;)Ljava/nio/channels/SelectionKey;");
+    uint16_t mSnkReg = cw.addMember(CP_Methodref, "java/nio/channels/Pipe$SinkChannel", "register", "(Ljava/nio/channels/Selector;I)Ljava/nio/channels/SelectionKey;");
+    uint16_t mSrcRead = cw.addMember(CP_Methodref, "java/nio/channels/Pipe$SourceChannel", "read", "(Ljava/nio/ByteBuffer;)I");
+    uint16_t mSnkWrite = cw.addMember(CP_Methodref, "java/nio/channels/Pipe$SinkChannel", "write", "(Ljava/nio/ByteBuffer;)I");
+    uint16_t mSrcClose = cw.addMember(CP_Methodref, "java/nio/channels/Pipe$SourceChannel", "close", "()V");
+    uint16_t mSnkClose = cw.addMember(CP_Methodref, "java/nio/channels/Pipe$SinkChannel", "close", "()V");
+    uint16_t mKeyWr = cw.addMember(CP_Methodref, "java/nio/channels/SelectionKey", "isWritable", "()Z");
+    uint16_t mKeyRd = cw.addMember(CP_Methodref, "java/nio/channels/SelectionKey", "isReadable", "()Z");
+    uint16_t mKeyAtt = cw.addMember(CP_Methodref, "java/nio/channels/SelectionKey", "attachment", "()Ljava/lang/Object;");
+    uint16_t fOpRd = cw.addMember(CP_Fieldref, "java/nio/channels/SelectionKey", "OP_READ", "I");
+    uint16_t fOpWr = cw.addMember(CP_Fieldref, "java/nio/channels/SelectionKey", "OP_WRITE", "I");
+    uint16_t mBbWrap = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "wrap", "([B)Ljava/nio/ByteBuffer;");
+    uint16_t mBbAlloc = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "allocate", "(I)Ljava/nio/ByteBuffer;");
+    uint16_t mBbArr = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "array", "()[B");
+    uint16_t mStrBytes = cw.addMember(CP_Methodref, "java/lang/String", "getBytes", "()[B");
+    uint16_t mStrNew = cw.addMember(CP_Methodref, "java/lang/String", "<init>", "([BII)V");
+    uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t sMsg = cw.addString("hello-pipe"), sAtt = cw.addString("att1");
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // acc = 0
+      c.op2(0xb8, mPipeOpen);
+      c.put({0x59});
+      c.op2(0xb6, mPipeSrc);
+      c.put({0x4c});  // loc 1 = src
+      c.op2(0xb6, mPipeSnk);
+      c.put({0x4d});  // loc 2 = snk
+      c.put({0x2b, 0x03});
+      c.op2(0xb6, mSrcBlk);
+      c.put({0x57, 0x2c, 0x03});
+      c.op2(0xb6, mSnkBlk);
+      c.put({0x57});
+      c.op2(0xb8, mSelOpen);
+      c.put({0x4e});  // loc 3 = sel
+      c.put({0x2b, 0x2d});
+      c.op2(0xb2, fOpRd);
+      c.op2(0x13, sAtt);
+      c.op2(0xb6, mSrcReg);
+      c.put({0x3a, 4});  // loc 4 = rdKey
+      c.put({0x2c, 0x2d});
+      c.op2(0xb2, fOpWr);
+      c.op2(0xb6, mSnkReg);
+      c.put({0x3a, 5});  // loc 5 = wrKey
+
+      // selectNow() >= 1, wrKey.isWritable() == true, rdKey.isReadable() == false -> +30
+      c.put({0x2d});
+      c.op2(0xb6, mSelNow);
+      c.put({0x9e, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+      c.put({0x19, 5});
+      c.op2(0xb6, mKeyWr);
+      c.put({0x99, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+      c.put({0x19, 4});
+      c.op2(0xb6, mKeyRd);
+      c.put({0x9a, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+
+      // Write "hello-pipe" to sink
+      c.put({0x2c});
+      c.op2(0x13, sMsg);
+      c.op2(0xb6, mStrBytes);
+      c.op2(0xb8, mBbWrap);
+      c.op2(0xb6, mSnkWrite);
+      c.put({0x10, 10, 0xa0, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});  // +10 (40)
+
+      // Clear selectedKeys, select(1000) -> rdKey.isReadable() && attachment=="att1" -> +30 (70)
+      c.put({0x2d});
+      c.op2(0xb6, mSelKeys);
+      c.op2(0xb9, mSetClear);
+      c.put({1, 0, 0x2d, 0x11, 0x03, 0xe8, 0x85});  // 1000L
+      c.op2(0xb6, mSelTmo);
+      c.put({0x9e, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+      c.put({0x19, 4});
+      c.op2(0xb6, mKeyRd);
+      c.put({0x99, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+      c.put({0x19, 4});
+      c.op2(0xb6, mKeyAtt);
+      c.op2(0x13, sAtt);
+      c.op2(0xb6, mStrEq);
+      c.put({0x99, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+
+      // Read back from source into ByteBuffer -> "hello-pipe" -> +30 (100)
+      c.put({0x10, 32});
+      c.op2(0xb8, mBbAlloc);
+      c.put({0x3a, 6, 0x2b, 0x19, 6});
+      c.op2(0xb6, mSrcRead);
+      c.put({0x36, 7});  // loc 7 = nread
+      c.op2(0xbb, cStr);
+      c.put({0x59, 0x19, 6});
+      c.op2(0xb6, mBbArr);
+      c.put({0x03, 0x15, 7});
+      c.op2(0xb7, mStrNew);
+      c.op2(0x13, sMsg);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 30, 0x68, 0x1a, 0x60, 0x3b});
+
+      c.put({0x2b});
+      c.op2(0xb6, mSrcClose);
+      c.put({0x2c});
+      c.op2(0xb6, mSnkClose);
+      c.put({0x2d});
+      c.op2(0xb6, mSelClose);
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 10, 8, std::move(c.b));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL SelectorPipeTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (!runInterpAndJit(rt, rt.findClass("SelectorPipeTest"), "run", "()I", 100))
+      return 1;
+    gHeap.freeAll();
+  }
+
+  // C6. HttpClient / HttpRequest / HttpResponse / HttpURLConnection + HTTP/1.1 wire builder & chunked parser
+  {
+    // Verify HTTP/1.1 wire serializer & chunked response parser directly
+    ParsedUri pu;
+    if (!parseRfc3986("http://example.com:8080/v1/items?a=1", pu))
+      return fprintf(stderr, "FAIL HTTP URI parse\n"), 1;
+    std::string reqWire = httpBuildWireRequest("POST", pu, {{"Content-Type", "text/plain"}}, (const uint8_t*)"abc", 3);
+    if (reqWire.find("POST /v1/items?a=1 HTTP/1.1\r\n") != 0 || reqWire.find("Host: example.com:8080\r\n") == std::string::npos ||
+        reqWire.find("Content-Length: 3\r\n") == std::string::npos || reqWire.rfind("\r\n\r\nabc") == std::string::npos)
+      return fprintf(stderr, "FAIL httpBuildWireRequest\n"), 1;
+    std::string chunkedResp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Custom: ok\r\n\r\n5\r\nHello\r\n7\r\n, Rivr!\r\n0\r\n\r\n";
+    int32_t stCode = 0;
+    std::string stMsg;
+    std::vector<std::pair<std::string, std::string>> rh;
+    std::vector<uint8_t> rb;
+    if (!httpParseWireResponse((const uint8_t*)chunkedResp.data(), chunkedResp.size(), stCode, stMsg, rh, rb) ||
+        stCode != 200 || stMsg != "OK" || std::string(rb.begin(), rb.end()) != "Hello, Rivr!" || rh.size() != 2)
+      return fprintf(stderr, "FAIL httpParseWireResponse chunked\n"), 1;
+
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    ClassWriter cw("HttpTest");
+    uint16_t cUrl = cw.addClass("java/net/URL"), cIoe = cw.addClass("java/io/IOException");
+    uint16_t mUriCreate = cw.addMember(CP_Methodref, "java/net/URI", "create", "(Ljava/lang/String;)Ljava/net/URI;");
+    uint16_t mReqNewB = cw.addMember(CP_Methodref, "java/net/http/HttpRequest", "newBuilder", "(Ljava/net/URI;)Ljava/net/http/HttpRequest$Builder;");
+    uint16_t mReqHdr = cw.addMember(CP_Methodref, "java/net/http/HttpRequest$Builder", "header", "(Ljava/lang/String;Ljava/lang/String;)Ljava/net/http/HttpRequest$Builder;");
+    uint16_t mReqPost = cw.addMember(CP_Methodref, "java/net/http/HttpRequest$Builder", "POST", "(Ljava/net/http/HttpRequest$BodyPublisher;)Ljava/net/http/HttpRequest$Builder;");
+    uint16_t mReqBuild = cw.addMember(CP_Methodref, "java/net/http/HttpRequest$Builder", "build", "()Ljava/net/http/HttpRequest;");
+    uint16_t mBpStr = cw.addMember(CP_Methodref, "java/net/http/HttpRequest$BodyPublishers", "ofString", "(Ljava/lang/String;)Ljava/net/http/HttpRequest$BodyPublisher;");
+    uint16_t mReqMeth = cw.addMember(CP_Methodref, "java/net/http/HttpRequest", "method", "()Ljava/lang/String;");
+    uint16_t mReqHdrs = cw.addMember(CP_Methodref, "java/net/http/HttpRequest", "headers", "()Ljava/net/http/HttpHeaders;");
+    uint16_t mHdrFirst = cw.addMember(CP_Methodref, "java/net/http/HttpHeaders", "firstValue", "(Ljava/lang/String;)Ljava/util/Optional;");
+    uint16_t mOptGet = cw.addMember(CP_Methodref, "java/util/Optional", "get", "()Ljava/lang/Object;");
+    uint16_t mHcNew = cw.addMember(CP_Methodref, "java/net/http/HttpClient", "newHttpClient", "()Ljava/net/http/HttpClient;");
+    uint16_t mHcSend = cw.addMember(CP_Methodref, "java/net/http/HttpClient", "send", "(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;");
+    uint16_t mBhStr = cw.addMember(CP_Methodref, "java/net/http/HttpResponse$BodyHandlers", "ofString", "()Ljava/net/http/HttpResponse$BodyHandler;");
+    uint16_t mUrlInit = cw.addMember(CP_Methodref, "java/net/URL", "<init>", "(Ljava/lang/String;)V");
+    uint16_t mUrlOpen = cw.addMember(CP_Methodref, "java/net/URL", "openConnection", "()Ljava/net/URLConnection;");
+    uint16_t mUcSetM = cw.addMember(CP_Methodref, "java/net/HttpURLConnection", "setRequestMethod", "(Ljava/lang/String;)V");
+    uint16_t mUcGetM = cw.addMember(CP_Methodref, "java/net/HttpURLConnection", "getRequestMethod", "()Ljava/lang/String;");
+    uint16_t mUcSetP = cw.addMember(CP_Methodref, "java/net/HttpURLConnection", "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V");
+    uint16_t mUcGetP = cw.addMember(CP_Methodref, "java/net/HttpURLConnection", "getRequestProperty", "(Ljava/lang/String;)Ljava/lang/String;");
+    uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t sUri = cw.addString("http://127.0.0.1:1/test"), sHk = cw.addString("X-Token"), sHv = cw.addString("abc123");
+    uint16_t sBody = cw.addString("hello"), sPost = cw.addString("POST"), sPut = cw.addString("PUT");
+    {
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      c.put({0x03, 0x3b});
+      // Build HttpRequest -> verify method=="POST" (+20) and header X-Token=="abc123" (+20)
+      c.op2(0x13, sUri);
+      c.op2(0xb8, mUriCreate);
+      c.op2(0xb8, mReqNewB);
+      c.op2(0x13, sHk);
+      c.op2(0x13, sHv);
+      c.op2(0xb6, mReqHdr);
+      c.op2(0x13, sBody);
+      c.op2(0xb8, mBpStr);
+      c.op2(0xb6, mReqPost);
+      c.op2(0xb6, mReqBuild);
+      c.put({0x4c, 0x2b});
+      c.op2(0xb6, mReqMeth);
+      c.op2(0x13, sPost);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 20, 0x68, 0x1a, 0x60, 0x3b});
+      c.put({0x2b});
+      c.op2(0xb6, mReqHdrs);
+      c.op2(0x13, sHk);
+      c.op2(0xb6, mHdrFirst);
+      c.op2(0xb6, mOptGet);
+      c.op2(0x13, sHv);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 20, 0x68, 0x1a, 0x60, 0x3b});
+
+      // HttpClient.send to unreachable 127.0.0.1:1 cleanly throws IOException -> +30 (70)
+      uint16_t t0 = (uint16_t)c.b.size();
+      c.op2(0xb8, mHcNew);
+      c.put({0x2b});
+      c.op2(0xb8, mBhStr);
+      c.op2(0xb6, mHcSend);
+      c.put({0x57});
+      uint16_t e0 = (uint16_t)c.b.size();
+      c.put({0xa7, 0x00, 0x09});
+      uint16_t h0 = (uint16_t)c.b.size();
+      c.put({0x57, 0x1a, 0x10, 30, 0x60, 0x3b});
+      ex.push_back({t0, e0, h0, cIoe});
+
+      // URL.openConnection() -> HttpURLConnection method & request property -> +30 (100)
+      c.op2(0xbb, cUrl);
+      c.put({0x59});
+      c.op2(0x13, sUri);
+      c.op2(0xb7, mUrlInit);
+      c.op2(0xb6, mUrlOpen);
+      c.put({0x4d, 0x2c});
+      c.op2(0x13, sPut);
+      c.op2(0xb6, mUcSetM);
+      c.put({0x2c});
+      c.op2(0x13, sHk);
+      c.op2(0x13, sHv);
+      c.op2(0xb6, mUcSetP);
+      c.put({0x2c});
+      c.op2(0xb6, mUcGetM);
+      c.op2(0x13, sPut);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 15, 0x68, 0x1a, 0x60, 0x3b});
+      c.put({0x2c});
+      c.op2(0x13, sHk);
+      c.op2(0xb6, mUcGetP);
+      c.op2(0x13, sHv);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 15, 0x68, 0x1a, 0x60, 0x3b});
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 10, 4, std::move(c.b), std::move(ex));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL HttpTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (!runInterpAndJit(rt, rt.findClass("HttpTest"), "run", "()I", 100))
+      return 1;
+    gHeap.freeAll();
+  }
+
+  // C7. Comparator Combinators + Regex Completeness (flags, quote, named groups, appendReplacement/appendTail)
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    ClassWriter cw("CmpRegexTest");
+    uint16_t cAl = cw.addClass("java/util/ArrayList"), cSb = cw.addClass("java/lang/StringBuilder");
+    uint16_t mAlInit = cw.addMember(CP_Methodref, "java/util/ArrayList", "<init>", "()V");
+    uint16_t mAlAdd = cw.addMember(CP_Methodref, "java/util/ArrayList", "add", "(Ljava/lang/Object;)Z");
+    uint16_t mAlGet = cw.addMember(CP_Methodref, "java/util/ArrayList", "get", "(I)Ljava/lang/Object;");
+    uint16_t mAlSort = cw.addMember(CP_Methodref, "java/util/ArrayList", "sort", "(Ljava/util/Comparator;)V");
+    uint16_t mCmpNat = cw.addMember(CP_InterfaceMethodref, "java/util/Comparator", "naturalOrder", "()Ljava/util/Comparator;");
+    uint16_t mCmpRev = cw.addMember(CP_InterfaceMethodref, "java/util/Comparator", "reversed", "()Ljava/util/Comparator;");
+    uint16_t mCmpNullF = cw.addMember(CP_InterfaceMethodref, "java/util/Comparator", "nullsFirst", "(Ljava/util/Comparator;)Ljava/util/Comparator;");
+    uint16_t mCmpInt = cw.addMember(CP_InterfaceMethodref, "java/util/Comparator", "comparingInt", "(Ljava/util/function/ToIntFunction;)Ljava/util/Comparator;");
+    uint16_t mCmpThen = cw.addMember(CP_InterfaceMethodref, "java/util/Comparator", "thenComparing", "(Ljava/util/Comparator;)Ljava/util/Comparator;");
+    uint16_t mStrLen = cw.addMember(CP_Methodref, "java/lang/String", "length", "()I");
+    uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t mPatComp = cw.addMember(CP_Methodref, "java/util/regex/Pattern", "compile", "(Ljava/lang/String;I)Ljava/util/regex/Pattern;");
+    uint16_t mPatQuote = cw.addMember(CP_Methodref, "java/util/regex/Pattern", "quote", "(Ljava/lang/String;)Ljava/lang/String;");
+    uint16_t mPatMatch = cw.addMember(CP_Methodref, "java/util/regex/Pattern", "matcher", "(Ljava/lang/CharSequence;)Ljava/util/regex/Matcher;");
+    uint16_t mMFind = cw.addMember(CP_Methodref, "java/util/regex/Matcher", "find", "()Z");
+    uint16_t mMMatches = cw.addMember(CP_Methodref, "java/util/regex/Matcher", "matches", "()Z");
+    uint16_t mMGrpS = cw.addMember(CP_Methodref, "java/util/regex/Matcher", "group", "(Ljava/lang/String;)Ljava/lang/String;");
+    uint16_t mMAppR = cw.addMember(CP_Methodref, "java/util/regex/Matcher", "appendReplacement", "(Ljava/lang/StringBuilder;Ljava/lang/String;)Ljava/util/regex/Matcher;");
+    uint16_t mMAppT = cw.addMember(CP_Methodref, "java/util/regex/Matcher", "appendTail", "(Ljava/lang/StringBuilder;)Ljava/lang/StringBuilder;");
+    uint16_t mMQuoteR = cw.addMember(CP_Methodref, "java/util/regex/Matcher", "quoteReplacement", "(Ljava/lang/String;)Ljava/lang/String;");
+    uint16_t mSbInit = cw.addMember(CP_Methodref, "java/lang/StringBuilder", "<init>", "()V");
+    uint16_t mSbStr = cw.addMember(CP_Methodref, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;");
+    uint16_t fPatCi = cw.addMember(CP_Fieldref, "java/util/regex/Pattern", "CASE_INSENSITIVE", "I");
+    uint16_t fPatDot = cw.addMember(CP_Fieldref, "java/util/regex/Pattern", "DOTALL", "I");
+    uint16_t mhLmf = cw.addMethodHandle(6, cw.addMember(CP_Methodref, "java/lang/invoke/LambdaMetafactory", "metafactory",
+                                                        "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;"));
+    uint16_t mtToIntSam = cw.addMethodType("(Ljava/lang/Object;)I");
+    uint16_t mtToIntInst = cw.addMethodType("(Ljava/lang/String;)I");
+    uint16_t mhStrLen = cw.addMethodHandle(5, mStrLen);
+    uint16_t bsmLen = cw.addBootstrapMethod(mhLmf, {mtToIntSam, mhStrLen, mtToIntInst});
+    uint16_t indyLen = cw.addInvokeDynamic(bsmLen, "applyAsInt", "()Ljava/util/function/ToIntFunction;");
+    uint16_t sPear = cw.addString("pear"), sFig = cw.addString("fig"), sAnt = cw.addString("ant"), sKiwi = cw.addString("kiwi");
+    uint16_t sRxFlags = cw.addString("foo.bar"), sInFlags = cw.addString("FOO\nBAR");
+    uint16_t sLit = cw.addString("a.b[c]+(d)"), sNonLit = cw.addString("axbc");
+    uint16_t sNamedRx = cw.addString("(?<k>[a-z]+)=(?<v>[0-9]+)"), sNamedIn = cw.addString("x=10, y=20");
+    uint16_t sK = cw.addString("k"), sV = cw.addString("v"), sX = cw.addString("x"), s10 = cw.addString("10");
+    uint16_t sRepl = cw.addString("[${k}:${v}]"), sAppExp = cw.addString("[x:10], [y:20]");
+    uint16_t sQrIn = cw.addString("$1\\a"), sQrExp = cw.addString("\\$1\\\\a");
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // acc = 0
+
+      // 1) Comparator: nullsFirst(comparingInt(String::length).thenComparing(naturalOrder().reversed()))
+      // Input: ["pear", null, "fig", "ant", "kiwi"] -> Expected: [null, "fig", "ant", "pear", "kiwi"]
+      // ("fig" & "ant" len 3, reversed alpha -> "fig" before "ant"; "pear" & "kiwi" len 4 -> "pear" before "kiwi"!)
+      c.op2(0xbb, cAl);
+      c.put({0x59});
+      c.op2(0xb7, mAlInit);
+      c.put({0x4c});  // loc 1 = list
+      for (uint16_t si : {sPear, (uint16_t)0, sFig, sAnt, sKiwi}) {
+        c.put({0x2b});
+        if (si)
+          c.op2(0x13, si);
+        else
+          c.put({0x01});
+        c.op2(0xb6, mAlAdd);
+        c.put({0x57});
+      }
+      c.put({0x2b});
+      c.op2(0xba, indyLen);
+      c.put({0, 0});
+      c.op2(0xb8, mCmpInt);
+      c.op2(0xb8, mCmpNat);
+      c.op2(0xb9, mCmpRev);
+      c.put({1, 0});
+      c.op2(0xb9, mCmpThen);
+      c.put({2, 0});
+      c.op2(0xb8, mCmpNullF);
+      c.op2(0xb6, mAlSort);
+      // Verify list[0]==null, list[1]=="fig", list[2]=="ant", list[3]=="pear" -> +30
+      c.put({0x2b, 0x03});
+      c.op2(0xb6, mAlGet);
+      c.put({0xc7, 0x00, 0x08, 0x1a, 0x10, 10, 0x60, 0x3b});
+      c.put({0x2b, 0x04});
+      c.op2(0xb6, mAlGet);
+      c.op2(0x13, sFig);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});
+      c.put({0x2b, 0x06});
+      c.op2(0xb6, mAlGet);
+      c.op2(0x13, sPear);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});
+
+      // 2) Pattern.compile("foo.bar", CASE_INSENSITIVE | DOTALL) matches "FOO\nBAR" -> +15 (45)
+      c.op2(0x13, sRxFlags);
+      c.op2(0xb2, fPatCi);
+      c.op2(0xb2, fPatDot);
+      c.put({0x80});
+      c.op2(0xb8, mPatComp);
+      c.op2(0x13, sInFlags);
+      c.op2(0xb6, mPatMatch);
+      c.op2(0xb6, mMMatches);
+      c.put({0x10, 15, 0x68, 0x1a, 0x60, 0x3b});
+
+      // 3) Pattern.quote("a.b[c]+(d)") matches literal, NOT "axbc" -> +15 (60)
+      c.op2(0x13, sLit);
+      c.op2(0xb8, mPatQuote);
+      c.put({0x03});
+      c.op2(0xb8, mPatComp);
+      c.put({0x4d, 0x2c});
+      c.op2(0x13, sLit);
+      c.op2(0xb6, mPatMatch);
+      c.op2(0xb6, mMMatches);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});
+      c.put({0x2c});
+      c.op2(0x13, sNonLit);
+      c.op2(0xb6, mPatMatch);
+      c.op2(0xb6, mMMatches);
+      c.put({0x9a, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+
+      // 4) Named groups (?<k>[a-z]+)=(?<v>[0-9]+) + appendReplacement/appendTail + quoteReplacement -> +40 (100)
+      c.op2(0x13, sNamedRx);
+      c.put({0x03});
+      c.op2(0xb8, mPatComp);
+      c.op2(0x13, sNamedIn);
+      c.op2(0xb6, mPatMatch);
+      c.put({0x4e});  // loc 3 = matcher
+      c.op2(0xbb, cSb);
+      c.put({0x59});
+      c.op2(0xb7, mSbInit);
+      c.put({0x3a, 4});  // loc 4 = sb
+      // First match: group("k")=="x", group("v")=="10" -> +15
+      c.put({0x2d});
+      c.op2(0xb6, mMFind);
+      c.put({0x57, 0x2d});
+      c.op2(0x13, sK);
+      c.op2(0xb6, mMGrpS);
+      c.op2(0x13, sX);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 8, 0x68, 0x1a, 0x60, 0x3b});
+      c.put({0x2d});
+      c.op2(0x13, sV);
+      c.op2(0xb6, mMGrpS);
+      c.op2(0x13, s10);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 7, 0x68, 0x1a, 0x60, 0x3b});
+      // appendReplacement for match 1, find match 2 + appendReplacement, appendTail -> "[x:10], [y:20]" -> +15
+      c.put({0x2d, 0x19, 4});
+      c.op2(0x13, sRepl);
+      c.op2(0xb6, mMAppR);
+      c.put({0x57, 0x2d});
+      c.op2(0xb6, mMFind);
+      c.put({0x57, 0x2d, 0x19, 4});
+      c.op2(0x13, sRepl);
+      c.op2(0xb6, mMAppR);
+      c.put({0x57, 0x2d, 0x19, 4});
+      c.op2(0xb6, mMAppT);
+      c.op2(0xb6, mSbStr);
+      c.op2(0x13, sAppExp);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 15, 0x68, 0x1a, 0x60, 0x3b});
+      // Matcher.quoteReplacement("$1\\a") == "\\$1\\\\a" -> +10
+      c.op2(0x13, sQrIn);
+      c.op2(0xb8, mMQuoteR);
+      c.op2(0x13, sQrExp);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 10, 6, std::move(c.b));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL CmpRegexTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (!runInterpAndJit(rt, rt.findClass("CmpRegexTest"), "run", "()I", 100))
+      return 1;
+    gHeap.freeAll();
+  }
+
+  // C8. Logger/Level/Handler, StringBuffer, StrictMath, Date/Calendar/SimpleDateFormat, Charset
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    // Custom Handler subclass counting published records
+    {
+      ClassWriter hw("CountHandler", "java/util/logging/Handler");
+      uint16_t mSupInit = hw.addMember(CP_Methodref, "java/util/logging/Handler", "<init>", "()V");
+      uint16_t fCnt = hw.addMember(CP_Fieldref, "CountHandler", "count", "I");
+      hw.addField(0x0001, "count", "I");
+      {
+        ByteBuf c;
+        c.put({0x2a});
+        c.op2(0xb7, mSupInit);
+        c.put({0xb1});
+        hw.addMethod(0x0001, "<init>", "()V", 2, 1, std::move(c.b));
+      }
+      {
+        ByteBuf c;
+        c.put({0x2a, 0x59});
+        c.op2(0xb4, fCnt);
+        c.put({0x04, 0x60});
+        c.op2(0xb5, fCnt);
+        c.put({0xb1});
+        hw.addMethod(0x0001, "publish", "(Ljava/util/logging/LogRecord;)V", 3, 2, std::move(c.b));
+      }
+      auto b = hw.finish();
+      if (!rt.loadBytes(b.data(), b.size()))
+        return fprintf(stderr, "FAIL CountHandler load\n"), 1;
+    }
+
+    ClassWriter cw("StdlibMisc3Test");
+    uint16_t cH = cw.addClass("CountHandler"), cSbuf = cw.addClass("java/lang/StringBuffer");
+    uint16_t cCal = cw.addClass("java/util/GregorianCalendar"), cSdf = cw.addClass("java/text/SimpleDateFormat");
+    uint16_t cPe = cw.addClass("java/text/ParseException"), cUce = cw.addClass("java/nio/charset/UnsupportedCharsetException");
+    uint16_t fHCnt = cw.addMember(CP_Fieldref, "CountHandler", "count", "I");
+    uint16_t fLvlFine = cw.addMember(CP_Fieldref, "java/util/logging/Level", "FINE", "Ljava/util/logging/Level;");
+    uint16_t fSmPi = cw.addMember(CP_Fieldref, "java/lang/StrictMath", "PI", "D");
+    uint16_t fCalFeb = cw.addMember(CP_Fieldref, "java/util/Calendar", "FEBRUARY", "I");
+    uint16_t fCalDom = cw.addMember(CP_Fieldref, "java/util/Calendar", "DAY_OF_MONTH", "I");
+    uint16_t mHInit = cw.addMember(CP_Methodref, "CountHandler", "<init>", "()V");
+    uint16_t mLogGet = cw.addMember(CP_Methodref, "java/util/logging/Logger", "getLogger", "(Ljava/lang/String;)Ljava/util/logging/Logger;");
+    uint16_t mLogSetL = cw.addMember(CP_Methodref, "java/util/logging/Logger", "setLevel", "(Ljava/util/logging/Level;)V");
+    uint16_t mLogUseP = cw.addMember(CP_Methodref, "java/util/logging/Logger", "setUseParentHandlers", "(Z)V");
+    uint16_t mLogAddH = cw.addMember(CP_Methodref, "java/util/logging/Logger", "addHandler", "(Ljava/util/logging/Handler;)V");
+    uint16_t mLogRemH = cw.addMember(CP_Methodref, "java/util/logging/Logger", "removeHandler", "(Ljava/util/logging/Handler;)V");
+    uint16_t mLogInfo = cw.addMember(CP_Methodref, "java/util/logging/Logger", "info", "(Ljava/lang/String;)V");
+    uint16_t mLogFine = cw.addMember(CP_Methodref, "java/util/logging/Logger", "fine", "(Ljava/lang/String;)V");
+    uint16_t mLogFiner = cw.addMember(CP_Methodref, "java/util/logging/Logger", "finer", "(Ljava/lang/String;)V");
+    uint16_t mSbufInit = cw.addMember(CP_Methodref, "java/lang/StringBuffer", "<init>", "()V");
+    uint16_t mSbufApp = cw.addMember(CP_Methodref, "java/lang/StringBuffer", "append", "(Ljava/lang/String;)Ljava/lang/StringBuffer;");
+    uint16_t mSbufRev = cw.addMember(CP_Methodref, "java/lang/StringBuffer", "reverse", "()Ljava/lang/StringBuffer;");
+    uint16_t mSbufStr = cw.addMember(CP_Methodref, "java/lang/StringBuffer", "toString", "()Ljava/lang/String;");
+    uint16_t mGetCls = cw.addMember(CP_Methodref, "java/lang/Object", "getClass", "()Ljava/lang/Class;");
+    uint16_t mSmHyp = cw.addMember(CP_Methodref, "java/lang/StrictMath", "hypot", "(DD)D");
+    uint16_t mSmCbrt = cw.addMember(CP_Methodref, "java/lang/StrictMath", "cbrt", "(D)D");
+    uint16_t mSmFdiv = cw.addMember(CP_Methodref, "java/lang/StrictMath", "floorDiv", "(II)I");
+    uint16_t mCalInit = cw.addMember(CP_Methodref, "java/util/GregorianCalendar", "<init>", "(III)V");
+    uint16_t mCalLeap = cw.addMember(CP_Methodref, "java/util/GregorianCalendar", "isLeapYear", "(I)Z");
+    uint16_t mCalAdd = cw.addMember(CP_Methodref, "java/util/GregorianCalendar", "add", "(II)V");
+    uint16_t mCalTime = cw.addMember(CP_Methodref, "java/util/GregorianCalendar", "getTime", "()Ljava/util/Date;");
+    uint16_t mSdfInit = cw.addMember(CP_Methodref, "java/text/SimpleDateFormat", "<init>", "(Ljava/lang/String;)V");
+    uint16_t mSdfFmt = cw.addMember(CP_Methodref, "java/text/SimpleDateFormat", "format", "(Ljava/util/Date;)Ljava/lang/String;");
+    uint16_t mSdfParse = cw.addMember(CP_Methodref, "java/text/SimpleDateFormat", "parse", "(Ljava/lang/String;)Ljava/util/Date;");
+    uint16_t mDateEq = cw.addMember(CP_Methodref, "java/util/Date", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t mCsForName = cw.addMember(CP_Methodref, "java/nio/charset/Charset", "forName", "(Ljava/lang/String;)Ljava/nio/charset/Charset;");
+    uint16_t mCsName = cw.addMember(CP_Methodref, "java/nio/charset/Charset", "name", "()Ljava/lang/String;");
+    uint16_t mCsEnc = cw.addMember(CP_Methodref, "java/nio/charset/Charset", "encode", "(Ljava/lang/String;)Ljava/nio/ByteBuffer;");
+    uint16_t mCsDec = cw.addMember(CP_Methodref, "java/nio/charset/Charset", "decode", "(Ljava/nio/ByteBuffer;)Ljava/nio/CharBuffer;");
+    uint16_t mCbStr = cw.addMember(CP_Methodref, "java/nio/CharBuffer", "toString", "()Ljava/lang/String;");
+    uint16_t mBbRem = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "remaining", "()I");
+    uint16_t mStrEq = cw.addMember(CP_Methodref, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+    uint16_t sLogN = cw.addString("app.c3"), sM1 = cw.addString("m1");
+    uint16_t sAbc = cw.addString("abc"), sCba = cw.addString("cba");
+    uint16_t sPat = cw.addString("yyyy-MM-dd"), sLeap = cw.addString("2024-02-29"), sBadD = cw.addString("nope");
+    uint16_t sUtf16 = cw.addString("UTF-16BE"), sUtf16Up = cw.addString("UTF-16BE"), sAb = cw.addString("AB"), sBadCs = cw.addString("NO-SUCH-CS");
+    uint16_t kD2 = cw.addDouble(2.0), kD3 = cw.addDouble(3.0), kD4 = cw.addDouble(4.0), kD5 = cw.addDouble(5.0), kD8 = cw.addDouble(8.0);
+    {
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      c.put({0x03, 0x3b});
+
+      // 1) Logger + CountHandler + Level.FINE -> info & fine delivered (2), finer skipped -> +20
+      c.op2(0x13, sLogN);
+      c.op2(0xb8, mLogGet);
+      c.put({0x4c});  // loc 1 = logger
+      c.op2(0xbb, cH);
+      c.put({0x59});
+      c.op2(0xb7, mHInit);
+      c.put({0x4d});  // loc 2 = handler
+      c.put({0x2b, 0x03});
+      c.op2(0xb6, mLogUseP);
+      c.put({0x2b});
+      c.op2(0xb2, fLvlFine);
+      c.op2(0xb6, mLogSetL);
+      c.put({0x2b, 0x2c});
+      c.op2(0xb6, mLogAddH);
+      c.put({0x2b});
+      c.op2(0x13, sM1);
+      c.op2(0xb6, mLogInfo);
+      c.put({0x2b});
+      c.op2(0x13, sM1);
+      c.op2(0xb6, mLogFine);
+      c.put({0x2b});
+      c.op2(0x13, sM1);
+      c.op2(0xb6, mLogFiner);
+      c.put({0x2b, 0x2c});
+      c.op2(0xb6, mLogRemH);
+      c.put({0x2c});
+      c.op2(0xb4, fHCnt);
+      c.put({0x05, 0xa0, 0x00, 0x08, 0x1a, 0x10, 20, 0x60, 0x3b});
+
+      // 2) StringBuffer: getClass()==StringBuffer.class & append/reverse=="cba" -> +15 (35)
+      c.op2(0xbb, cSbuf);
+      c.put({0x59});
+      c.op2(0xb7, mSbufInit);
+      c.put({0x4e, 0x2d});
+      c.op2(0xb6, mGetCls);
+      c.op2(0x13, cSbuf);
+      c.put({0xa6, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+      c.put({0x2d});
+      c.op2(0x13, sAbc);
+      c.op2(0xb6, mSbufApp);
+      c.op2(0xb6, mSbufRev);
+      c.op2(0xb6, mSbufStr);
+      c.op2(0x13, sCba);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});
+
+      // 3) StrictMath: PI > 3.0, hypot(3,4)==5.0, cbrt(27)==3.0, floorDiv(-7,2)==-4 -> +20 (55)
+      c.op2(0xb2, fSmPi);
+      c.op2(0x14, kD3);
+      c.put({0x97, 0x9e, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+      c.op2(0x14, kD3);
+      c.op2(0x14, kD4);
+      c.op2(0xb8, mSmHyp);
+      c.op2(0x14, kD5);
+      c.put({0x97, 0x9a, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+      c.op2(0x14, kD8);
+      c.op2(0xb8, mSmCbrt);
+      c.op2(0x14, kD2);
+      c.put({0x97, 0x9a, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+      c.put({0x10, (uint8_t)(int8_t)-7, 0x05});
+      c.op2(0xb8, mSmFdiv);
+      c.put({0x10, (uint8_t)(int8_t)-4, 0xa0, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});
+
+      // 4) GregorianCalendar(2024, FEB, 28) + isLeapYear(2024) + add(DOM, 1) -> SimpleDateFormat "2024-02-29" round-trip + ParseException -> +25 (80)
+      c.op2(0xbb, cCal);
+      c.put({0x59, 0x11, 0x07, 0xe8});  // 2024
+      c.op2(0xb2, fCalFeb);
+      c.put({0x10, 28});
+      c.op2(0xb7, mCalInit);
+      c.put({0x3a, 4, 0x19, 4, 0x11, 0x07, 0xe8});
+      c.op2(0xb6, mCalLeap);
+      c.put({0x99, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});  // +5
+      c.put({0x19, 4});
+      c.op2(0xb2, fCalDom);
+      c.put({0x04});
+      c.op2(0xb6, mCalAdd);
+      c.put({0x19, 4});
+      c.op2(0xb6, mCalTime);
+      c.put({0x3a, 5});  // loc 5 = Date
+      c.op2(0xbb, cSdf);
+      c.put({0x59});
+      c.op2(0x13, sPat);
+      c.op2(0xb7, mSdfInit);
+      c.put({0x3a, 6, 0x19, 6, 0x19, 5});
+      c.op2(0xb6, mSdfFmt);
+      c.op2(0x13, sLeap);
+      c.op2(0xb6, mStrEq);
+      c.put({0x10, 10, 0x68, 0x1a, 0x60, 0x3b});  // +10
+      c.put({0x19, 6});
+      c.op2(0x13, sLeap);
+      c.op2(0xb6, mSdfParse);
+      c.put({0x19, 5});
+      c.op2(0xb6, mDateEq);
+      c.put({0x99, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});  // +5
+      uint16_t t0 = (uint16_t)c.b.size();
+      c.put({0x19, 6});
+      c.op2(0x13, sBadD);
+      c.op2(0xb6, mSdfParse);
+      c.put({0x57});
+      uint16_t e0 = (uint16_t)c.b.size();
+      c.put({0xa7, 0x00, 0x08});
+      uint16_t h0 = (uint16_t)c.b.size();
+      c.put({0x57, 0x1a, 0x08, 0x60, 0x3b});  // +5
+      ex.push_back({t0, e0, h0, cPe});
+
+      // 5) Charset.forName("UTF-16BE") encode("AB") -> 4 bytes -> decode -> "AB" + UnsupportedCharsetException -> +20 (100)
+      c.op2(0x13, sUtf16);
+      c.op2(0xb8, mCsForName);
+      c.put({0x3a, 7, 0x19, 7});
+      c.op2(0xb6, mCsName);
+      c.op2(0x13, sUtf16Up);
+      c.op2(0xb6, mStrEq);
+      c.put({0x99, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});  // +5
+      c.put({0x19, 7});
+      c.op2(0x13, sAb);
+      c.op2(0xb6, mCsEnc);
+      c.put({0x59});
+      c.op2(0xb6, mBbRem);
+      c.put({0x07, 0xa0, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});  // +5 (4 bytes)
+      c.put({0x19, 7, 0x5f});
+      c.op2(0xb6, mCsDec);
+      c.op2(0xb6, mCbStr);
+      c.op2(0x13, sAb);
+      c.op2(0xb6, mStrEq);
+      c.put({0x99, 0x00, 0x07, 0x1a, 0x08, 0x60, 0x3b});  // +5
+      uint16_t t1 = (uint16_t)c.b.size();
+      c.op2(0x13, sBadCs);
+      c.op2(0xb8, mCsForName);
+      c.put({0x57});
+      uint16_t e1 = (uint16_t)c.b.size();
+      c.put({0xa7, 0x00, 0x08});
+      uint16_t h1 = (uint16_t)c.b.size();
+      c.put({0x57, 0x1a, 0x08, 0x60, 0x3b});  // +5
+      ex.push_back({t1, e1, h1, cUce});
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "run", "()I", 10, 9, std::move(c.b), std::move(ex));
+    }
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL StdlibMisc3Test load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    if (!runInterpAndJit(rt, rt.findClass("StdlibMisc3Test"), "run", "()I", 100))
+      return 1;
+    gHeap.freeAll();
+  }
+
+  return 0;
+}
+
 static int runSelfTest(bool bench, bool verifyIr, bool dumpIr) {
   JvmRuntime rt;
   initRuntimeStreams(rt);
@@ -5749,6 +7399,9 @@ static int runSelfTest(bool bench, bool verifyIr, bool dumpIr) {
     if (runRound2StdlibFeatureTests(verifyIr, dumpIr) != 0)
       return 1;
     printf("ROUND 2 STDLIB TESTS PASSED (crypto/HMAC/HexFormat/UUID, java.net/URI/URL/sockets, ProcessBuilder/Runtime, DataIO/RAF/ZIP/FileChannel/views, Dynamic Proxy, ThreadLocal/WeakRef/GC, Properties/ServiceLoader/Format/Collections)\n");
+    if (runCore3Tests(verifyIr, dumpIr) != 0)
+      return 1;
+    printf("CORE 3 TESTS PASSED (Dynamic Lazy JIT, Object.clone/Cloneable, JVM exception checks, MethodHandles/VarHandle atomics, ClassLoader/Reflection/Array/Modifier, ObjectSerialization cycles, NIO Selector/Pipe, HttpClient/HttpURLConnection, Comparator combinators, Regex flags/quote/named groups/append, Logger/StringBuffer/StrictMath/Date/Calendar/SimpleDateFormat/Charset)\n");
   }
   return 0;
 }
