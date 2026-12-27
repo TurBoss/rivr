@@ -1,4 +1,4 @@
-// rivr - krnl file-backed loop devices
+// rivr - krnl file-backed loop devices via loop-srv (/dev/loop.ctl, /dev/loop.ino)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -10,35 +10,91 @@ import std.string;
 import std.errno;
 import std.args;
 
-const u32 FIND = 0, ATTACH = 1, DETACH = 2, BACKING = 3;
-
 fn bool device_number(*u8 dev, *u32 number) {
     Str prefix("/dev/loop");
     Str(dev).starts_with(prefix) && parse_u32(&dev[prefix.n], number)
 }
 
-pub fn loop_list() {
-    i64 fd = open("/dev/loop-control");
+fn i64 write_loop_ctl(Str cmd) {
+    i64 fd = open("/dev/loop.ctl", O_WRONLY);
     if (fd < 0)
-        fail("/dev/loop-control: %s", strerror(fd));
+        return fd;
+    i64 r = write(fd, cmd.p, cmd.n as i64);
+    close(fd);
+    if (r < 0)
+        return r;
+    if (r != cmd.n as i64)
+        return -5;
+    0
+}
+
+pub fn loop_list() {
+    i64 fd = open("/dev/loop.ctl");
+    if (fd < 0)
+        fail("/dev/loop.ctl: %s", strerror(fd));
     defer close(fd);
     Reader rd(fd);
     Writer w(1);
     Str line;
-    while (rd.line('\n', &line))
-        w.put(line);
+    while rd.line('\n', &line) {
+        if (line.n > 0 && line.p[line.n - 1] == '\n')
+            line.n -= 1;
+        // Format from loop-srv: "/dev/loopN ro|rw SIZE PATH"
+        isize sp1 = line.find_byte(' ', 0);
+        if (sp1 <= 0)
+            continue;
+        isize sp2 = line.find_byte(' ', sp1 + 1);
+        if (sp2 <= sp1)
+            continue;
+        isize sp3 = line.find_byte(' ', sp2 + 1);
+        if (sp3 <= sp2 || sp3 + 1 >= line.n)
+            continue;
+        w.put(line.slice(0, sp1));
+        w.put(": ");
+        w.put(line.slice(sp3 + 1, line.n));
+        w.put("\n");
+    }
     w.flush();
     if (rd.err != 0 || w.err != 0)
         fail("cannot list loop devices");
 }
 
-pub fn i64 loop_find() return krnl_errno(krnl_ring_call(KRNL_OP_LOOP, 0, 0, 0, FIND));
+pub fn i64 loop_find() {
+    i64 fd = open("/dev/loop.ctl");
+    if (fd < 0)
+        return fd;
+    defer close(fd);
+    Reader rd(fd);
+    Str line;
+    u32 used = 0;
+    Str prefix("/dev/loop");
+    while rd.line('\n', &line) {
+        if (!line.starts_with(prefix))
+            continue;
+        isize sp = line.find_byte(' ', prefix.n);
+        if (sp <= prefix.n)
+            continue;
+        String num(line.slice(prefix.n, sp));
+        u32 n = 0;
+        if (parse_u32(num.c(), &n) && n < 32)
+            used |= (1 as u32) << n;
+    }
+    if (rd.err != 0)
+        return rd.err;
+    for (u32 i = 0; i < 32; i += 1)
+        if (((used >> i) & 1) == 0)
+            return i as i64;
+    -28
+}
 
 pub fn i64 loop_detach(*u8 dev) {
     u32 number;
     if (!device_number(dev, &number))
         return -22;
-    krnl_errno(krnl_ring_call(KRNL_OP_LOOP, 0, 0, 0, DETACH, 0, number as u64))
+    String cmd;
+    cmd.append("detach ");
+    cmd.append(dev);
+    write_loop_ctl(cmd.view())
 }
 
 pub fn i64 loop_attach(*u8 dev, *u8 file, i64 ffd, i64 offset, bool ro) {
@@ -49,14 +105,62 @@ pub fn i64 loop_attach(*u8 dev, *u8 file, i64 ffd, i64 offset, bool ro) {
     i64 rc = fstat(ffd, &st);
     if (rc < 0)
         return rc;
-    if (!st.is_reg())
+    if (!st.is_reg() || offset as u64 >= st.size)
         return -22;
-    krnl_errno(krnl_ring_call(KRNL_OP_LOOP, ffd as u32, 0, 0, ATTACH, offset as u64, number as u64,
-        st.size))
+    String abs;
+    if file[0] == '/' {
+        abs.append(file);
+    } else {
+        [512]u8 cwd;
+        if (getcwd(&cwd[0], countof(cwd)) < 0)
+            return -22;
+        abs.append(&cwd[0]);
+        if (abs.len() == 0 || abs.view().p[abs.len() - 1] != '/')
+            abs.push('/');
+        if (file[0] == '.' && file[1] == '/')
+            abs.append(&file[2]);
+        else
+            abs.append(file);
+    }
+    String cmd;
+    cmd.append("attach_at ");
+    cmd.append(number as i64);
+    cmd.append(if (ro) " ro " else " rw ");
+    cmd.append(offset);
+    cmd.push(' ');
+    cmd.append(abs.view());
+    write_loop_ctl(cmd.view())
 }
 
-// Only a definite negative permits repair. Paths listed by loop-control
-// are for display and may have been renamed since attachment.
+// Only a definite negative permits repair. /dev/loop.ino lists the backing
+// file inodes held open by loop-srv, independent of renames.
 pub fn bool loop_backing(i64 image) {
-    krnl_ring_call(KRNL_OP_LOOP, image as u32, 0, 0, BACKING) != 0
+    Statx fx;
+    if (fstatx(image, &fx) < 0)
+        return true;
+    i64 fd = open("/dev/loop.ino");
+    if (fd < 0)
+        return true;
+    defer close(fd);
+    Reader rd(fd);
+    Str line;
+    while rd.line('\n', &line) {
+        if (line.n > 0 && line.p[line.n - 1] == '\n')
+            line.n -= 1;
+        if (line.n == 0)
+            continue;
+        u64 ino = 0;
+        bool ok = true;
+        for (isize i = 0; i < line.n; i += 1) {
+            u8 c = line.p[i];
+            if c < '0' || c > '9' {
+                ok = false;
+                break;
+            }
+            ino = ino * 10 + (c - '0') as u64;
+        }
+        if (ok && ino == fx.ino)
+            return true;
+    }
+    rd.err != 0
 }
