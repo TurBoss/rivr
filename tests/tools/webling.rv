@@ -1,0 +1,2349 @@
+// driver: tests/tools/webling.sh
+// narrow: compile only (a narrow process's argv holds 32-bit pointers)
+// webling: high-performance async HTTP/1.1, HTTPS (TLS 1.3), CGI/1.1, and anonymous FTP server
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std;
+import std.args;
+import std.errno;
+import std.evloop;
+import std.fmt;
+import std.fs;
+import std.int;
+import std.io;
+import std.iobuf;
+import std.net;
+import std.proc;
+import std.signal;
+import std.string;
+import std.time;
+import std.tls_server;
+import std.vector;
+
+const isize CHUNK_SIZE = IO_BUF_START;
+const isize TLS_FILE_CHUNK = 16384;
+const i64 SENDFILE_BUDGET = 262144;
+const isize MAX_REQ_HDR = 64 * 1024;
+const isize MAX_CGI_HDR = 64 * 1024;
+const isize MAX_FTP_LINE = 4 * 1024;
+const isize MAX_CGI_OUT_BUF = 256 * 1024;
+
+const u64 TAG_HTTP_LISTEN = 1;
+const u64 TAG_TLS_LISTEN = 2;
+const u64 TAG_FTP_LISTEN = 3;
+const u64 TAG_CONN_BASE = 4;
+
+struct Opts {
+    *u8 ip, dir, cert, key, cgi_dir;
+    i64 port, tls_port, ftp_port, max_body;
+    bool no_ftp, no_uring, verbose;
+}
+
+Opts o = {
+    .ip = "0.0.0.0",
+    .dir = ".",
+    .port = 8000,
+    .tls_port = 0,
+    .ftp_port = 2121,
+    .max_body = 16 * 1024 * 1024,
+};
+
+const []Opt OPTS = [
+    { 'i', "ip", "IP", Kind.Str, { .str = &o.ip }, "bind IPv4 address (default 0.0.0.0)" },
+    { 'p', "port", "PORT", Kind.Int, { .int = &o.port }, "HTTP port (default 8000, 0 disables)" },
+    { 's', "tls-port", "PORT", Kind.Int, { .int = &o.tls_port },
+    "HTTPS/TLS 1.3 port (default 0, disabled)" },
+    { 'C', "cert", "FILE", Kind.Str, { .str = &o.cert }, "TLS server certificate (PEM/DER)" },
+    { 'K', "key", "FILE", Kind.Str, { .str = &o.key }, "TLS server private key (PEM/DER)" },
+    { 'f', "ftp-port", "PORT", Kind.Int, { .int = &o.ftp_port },
+    "FTP port (default 2121, 0 disables)" },
+    { 'F', "no-ftp", null, Kind.Flag, { .flag = &o.no_ftp }, "disable FTP server" },
+    { 'c', "dir", "DIR", Kind.Str, { .str = &o.dir }, "root directory to serve (default .)" },
+    { 'g', "cgi-dir", "DIR", Kind.Str, { .str = &o.cgi_dir },
+    "CGI/1.1 URL prefix (e.g. /cgi-bin)" },
+    { 'm', "max-body", "BYTES", Kind.Int, { .int = &o.max_body },
+    "max HTTP request body bytes (default 16777216)" },
+    { 0, "no-uring", null, Kind.Flag, { .flag = &o.no_uring },
+    "disable io_uring/eventset and use poll()" },
+    { 'v', "verbose", null, Kind.Flag, { .flag = &o.verbose }, "log requests to stderr" },
+];
+
+// POD growable byte buffer so Conn stays trivially movable/allocatable
+struct Buf {
+    *u8 p;
+    isize n, cap;
+
+    fn reserve(isize need) {
+        if (need <= cap)
+            return;
+        isize nc = max(cap * 2, 4096);
+        while (nc < need)
+            nc *= 2;
+        *u8 q = alloc(nc as i64);
+        if (q == null)
+            throw "webling: out of memory";
+        if (n > 0)
+            mem_copy(q, p, n);
+        free(p);
+        p = q;
+        cap = nc;
+    }
+
+    fn append(*u8 s, isize len) {
+        if (len <= 0)
+            return;
+        reserve(n + len);
+        mem_copy(&p[n], s, len);
+        n += len;
+    }
+
+    fn append_str(Str s) {
+        append(s.p, s.n);
+    }
+
+    fn append_c(*u8 s) {
+        append(s, strlen(s) as isize);
+    }
+
+    fn consume(isize k) {
+        if k >= n {
+            n = 0;
+        } else if k > 0 {
+            mem_move(p, &p[k], n - k);
+            n -= k;
+        }
+    }
+
+    fn clear() {
+        n = 0;
+    }
+
+    fn destroy() {
+        free(p);
+        p = null;
+        n = cap = 0;
+    }
+
+    fn Str view() {
+        Str s(p, n);
+        s
+    }
+}
+
+enum ConnKind { Http, FtpCtrl, FtpListen, FtpData }
+
+// HTTP per-request state machine
+const u8 HTTP_S_REQ_HDR = 0;
+const u8 HTTP_S_REQ_BODY = 1;
+const u8 HTTP_S_CGI = 2;
+const u8 HTTP_S_SENDING = 3;
+
+struct Conn {
+    u64 id;
+    ConnKind kind;
+    i64 fd, file_fd, file_off, file_left;
+    Buf inbuf, outbuf, cwd;
+    isize out_off;
+    bool is_tls, keep_alive, close_after_send, ready, dead, peer_eof;
+    *TlsServerConn tls;
+    *Conn peer;  // FtpCtrl <-> FtpListen/FtpData
+
+    // HTTP request body & CGI state
+    u8 http_state;
+    bool req_head, req_chunked, req_chunk_done;
+    i64 req_content_len, req_chunk_rem;
+    Buf req_hdr, req_body;
+
+    // Async CGI subprocess pipes
+    i64 cgi_pid, cgi_in_fd, cgi_out_fd;
+    isize cgi_in_off;
+    Buf cgi_hdr;
+    bool cgi_hdr_done, cgi_chunked, cgi_out_eof;
+}
+
+struct DirEnt {
+    *u8 name;
+    Stat st;
+}
+
+*u8 g_root;
+*u8 g_cgi_prefix;
+isize g_cgi_prefix_len;
+u32 g_bind_ip;
+i64 g_http_lfd = -1, g_tls_lfd = -1, g_ftp_lfd = -1;
+u64 g_next_conn_id = 1;
+*Vec<*Conn> g_conns;
+*EventLoop g_ev;
+*TlsServerCtx g_tls_ctx;
+
+fn u64 conn_tag(*Conn c, u64 sub) return TAG_CONN_BASE + c.id * 4 + sub;
+
+fn *Conn find_conn_by_id(u64 id) {
+    for (isize i = 0; i < g_conns.len(); i += 1) {
+        *Conn c = g_conns.data()[i];
+        if (c.id == id)
+            return c;
+    }
+    null
+}
+
+fn i64 tcp_listen_nb(u32 ip, u16 port) {
+    i64 fd = tcp_listen(ip, port);
+    if (fd < 0)
+        return fd;
+    if !set_nonblock(fd, true) {
+        close(fd);
+        return -1;
+    }
+    fd
+}
+
+fn i64 accept_nb(i64 lfd) {
+    i64 fd = tcp_accept(lfd);
+    if (fd < 0)
+        return fd;
+    if !set_nonblock(fd, true) {
+        close(fd);
+        return -1;
+    }
+    fd
+}
+
+fn i64 send_nosig(i64 fd, *u8 buf, isize len) return sock_send(fd, buf, len, MSG_NOSIGNAL);
+
+fn *Conn conn_new(ConnKind kind, i64 fd, bool is_tls) {
+    *Conn c = alloc(sizeof(Conn) as i64) as *Conn;
+    if (c == null)
+        throw "webling: out of memory";
+    mem_set(c as *u8, 0, sizeof(Conn) as isize);
+    c.id = g_next_conn_id;
+    g_next_conn_id += 1;
+    c.kind = kind;
+    c.fd = fd;
+    c.file_fd = -1;
+    c.cgi_pid = -1;
+    c.cgi_in_fd = -1;
+    c.cgi_out_fd = -1;
+    c.is_tls = is_tls;
+    if is_tls {
+        *TlsServerConn tc = alloc(sizeof(TlsServerConn) as i64) as *TlsServerConn;
+        if (tc == null)
+            throw "webling: out of memory";
+        mem_set(tc as *u8, 0, sizeof(TlsServerConn) as isize);
+        tc.init(g_tls_ctx);
+        c.tls = tc;
+    }
+    g_conns.push(c);
+    c
+}
+
+fn conn_close_file(*Conn c) {
+    if c.file_fd >= 0 {
+        close(c.file_fd);
+        c.file_fd = -1;
+        c.file_off = 0;
+        c.file_left = 0;
+    }
+}
+
+fn conn_close_cgi_in(*Conn c) {
+    if c.cgi_in_fd >= 0 {
+        g_ev.del(c.cgi_in_fd);
+        close(c.cgi_in_fd);
+        c.cgi_in_fd = -1;
+    }
+    c.cgi_in_off = 0;
+}
+
+fn conn_close_cgi_out(*Conn c) {
+    if c.cgi_out_fd >= 0 {
+        g_ev.del(c.cgi_out_fd);
+        close(c.cgi_out_fd);
+        c.cgi_out_fd = -1;
+    }
+}
+
+fn conn_reset_cgi(*Conn c) {
+    conn_close_cgi_in(c);
+    conn_close_cgi_out(c);
+    c.cgi_hdr.clear();
+    c.cgi_hdr_done = false;
+    c.cgi_chunked = false;
+    c.cgi_out_eof = false;
+    if c.cgi_pid > 0 {
+        i32 st = 0;
+        if (waitpid(c.cgi_pid, &st, WNOHANG) > 0)
+            c.cgi_pid = -1;
+    }
+}
+
+fn conn_destroy(*Conn c) {
+    if c.peer != null {
+        if (c.kind == ConnKind.FtpCtrl)
+            c.peer.dead = true;
+        c.peer.peer = null;
+        c.peer = null;
+    }
+    conn_reset_cgi(c);
+    conn_close_file(c);
+    if c.fd >= 0 {
+        g_ev.del(c.fd);
+        close(c.fd);
+        c.fd = -1;
+    }
+    if c.tls != null {
+        c.tls.destroy();
+        free(c.tls as *u8);
+        c.tls = null;
+    }
+    c.inbuf.destroy();
+    c.outbuf.destroy();
+    c.cwd.destroy();
+    c.req_hdr.destroy();
+    c.req_body.destroy();
+    c.cgi_hdr.destroy();
+    free(c as *u8);
+}
+
+fn bool conn_has_pending_out(*Conn c) {
+    if (c.out_off < c.outbuf.n || c.file_left > 0)
+        return true;
+    if (c.is_tls && c.tls != null && c.tls.has_net_out())
+        return true;
+    false
+}
+
+fn conn_sync_ev(*Conn c) {
+    if (c.dead || c.fd < 0)
+        return;
+    u16 ev = 0;
+    switch c.kind {
+    case ConnKind.Http:
+        if c.is_tls && c.tls != null && !c.tls.is_open() {
+            if (c.tls.has_net_out())
+                ev |= EV_WRITE;
+            if (!c.tls.is_closed() && !c.tls.is_error())
+                ev |= EV_READ;
+        } else if c.http_state == HTTP_S_CGI {
+            if (conn_has_pending_out(c))
+                ev |= EV_WRITE;
+        } else if c.http_state == HTTP_S_SENDING || conn_has_pending_out(c) {
+            ev |= EV_WRITE;
+        } else {
+            ev |= EV_READ;
+        }
+    case ConnKind.FtpCtrl:
+        ev = EV_READ;
+        if (c.out_off < c.outbuf.n)
+            ev |= EV_WRITE;
+    case ConnKind.FtpListen:
+        ev = EV_READ;
+    case ConnKind.FtpData:
+        if (c.ready)
+            ev = EV_WRITE;
+    }
+    g_ev.mod(c.fd, ev, conn_tag(c, 0));
+
+    if c.cgi_in_fd >= 0 {
+        u16 iev = if (c.cgi_in_off < c.req_body.n) EV_WRITE else 0;
+        g_ev.mod(c.cgi_in_fd, iev, conn_tag(c, 1));
+    }
+    if c.cgi_out_fd >= 0 {
+        // Apply backpressure when outbuf already holds plenty of buffered CGI output
+        isize queued = (c.outbuf.n - c.out_off) + (if (c.is_tls &&
+            c.tls != null) c.tls.net_out_len() else 0);
+        u16 oev = if (queued < MAX_CGI_OUT_BUF) EV_READ else 0;
+        g_ev.mod(c.cgi_out_fd, oev, conn_tag(c, 2));
+    }
+}
+
+// Queue application bytes to an HTTP or HTTPS connection
+fn bool http_queue_bytes(*Conn c, *u8 data, isize len) {
+    if (len <= 0)
+        return true;
+    if c.is_tls {
+        if (c.tls == null || !c.tls.write_app(data, len))
+            return false;
+        return true;
+    }
+    c.outbuf.append(data, len);
+    true
+}
+
+fn bool http_queue_str(*Conn c, Str s) return http_queue_bytes(c, s.p, s.n);
+
+// --- HTTP Date (RFC 7231 IMF-fixdate) & ETag Helpers ---
+
+const [7]*u8 WDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+const [12]*u8 MON_NAMES = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+fn format_http_date(i64 sec, *String out) {
+    CivilDate d = civil_from_epoch(sec);
+    out.clear();
+    fmt(out, "%s, %02d %s %04d %02d:%02d:%02d GMT", WDAY_NAMES[d.wday as isize], d.day,
+        MON_NAMES[(d.month - 1) as isize], d.year, d.hour, d.min, d.sec);
+}
+
+fn format_etag(*Stat st, *String out) {
+    out.clear();
+    fmt(out, "\"%x-%x\"", st.mtime_sec as u64, st.size);
+}
+
+fn i64 parse_month_name(Str s) {
+    if (s.n != 3)
+        return -1;
+    for (isize i = 0; i < 12; i += 1)
+        if (s.cmp_icase(Str(MON_NAMES[i])) == 0)
+            return (i + 1) as i64;
+    -1
+}
+
+fn i64, bool parse_dec_n(*u8 p, isize n) {
+    if (n <= 0)
+        return 0, false;
+    i64 v = 0;
+    for (isize i = 0; i < n; i += 1) {
+        if (p[i] < '0' || p[i] > '9')
+            return 0, false;
+        v = v * 10 + (p[i] - '0') as i64;
+    }
+    return v, true;
+}
+
+// Parse RFC 7231 IMF-fixdate ("Sun, 06 Nov 1994 08:49:37 GMT"), RFC 850, or asctime()
+fn i64, bool parse_http_date(Str raw) {
+    Str s = raw.trim();
+    if (s.n < 20)
+        return 0, false;
+    isize comma = s.find_byte(',', 0);
+    if comma >= 0 {
+        Str rest = s.from(comma + 1).trim();
+        // IMF-fixdate: "06 Nov 1994 08:49:37 GMT"
+        if rest.n >= 20 && rest.p[2] == ' ' && rest.p[6] == ' ' && rest.p[11] == ' ' &&
+                rest.p[14] == ':' && rest.p[17] == ':' {
+            i64 day, bool ok1 = parse_dec_n(rest.p, 2);
+            i64 mon = parse_month_name(rest.slice(3, 6));
+            i64 yr, bool ok2 = parse_dec_n(&rest.p[7], 4);
+            i64 hh, bool ok3 = parse_dec_n(&rest.p[12], 2);
+            i64 mm, bool ok4 = parse_dec_n(&rest.p[15], 2);
+            i64 ss, bool ok5 = parse_dec_n(&rest.p[18], 2);
+            if (ok1 && ok2 && ok3 && ok4 && ok5 && mon >= 1 && day >= 1 &&
+                    day <= days_in_month(yr, mon) && hh <= 23 && mm <= 59 && ss <= 60)
+                return epoch_from_civil(yr, mon, day, hh, mm, ss), true;
+        }
+        // RFC 850: "06-Nov-94 08:49:37 GMT"
+        if rest.n >= 18 && rest.p[2] == '-' && rest.p[6] == '-' && rest.p[9] == ' ' &&
+                rest.p[12] == ':' && rest.p[15] == ':' {
+            i64 day, bool ok1 = parse_dec_n(rest.p, 2);
+            i64 mon = parse_month_name(rest.slice(3, 6));
+            i64 yy, bool ok2 = parse_dec_n(&rest.p[7], 2);
+            i64 yr = if (yy >= 70) 1900 + yy else 2000 + yy;
+            i64 hh, bool ok3 = parse_dec_n(&rest.p[10], 2);
+            i64 mm, bool ok4 = parse_dec_n(&rest.p[13], 2);
+            i64 ss, bool ok5 = parse_dec_n(&rest.p[16], 2);
+            if (ok1 && ok2 && ok3 && ok4 && ok5 && mon >= 1 && day >= 1 &&
+                    day <= days_in_month(yr, mon) && hh <= 23 && mm <= 59 && ss <= 60)
+                return epoch_from_civil(yr, mon, day, hh, mm, ss), true;
+        }
+        return 0, false;
+    }
+    // ANSI C asctime(): "Sun Nov  6 08:49:37 1994"
+    if s.n >= 24 && s.p[3] == ' ' && s.p[7] == ' ' && s.p[10] == ' ' && s.p[13] == ':' &&
+            s.p[16] == ':' && s.p[19] == ' ' {
+        i64 mon = parse_month_name(s.slice(4, 7));
+        i64 day = 0;
+        bool ok1 = false;
+        if (s.p[8] == ' ')
+            day, ok1 = parse_dec_n(&s.p[9], 1);
+        else
+            day, ok1 = parse_dec_n(&s.p[8], 2);
+        i64 hh, bool ok2 = parse_dec_n(&s.p[11], 2);
+        i64 mm, bool ok3 = parse_dec_n(&s.p[14], 2);
+        i64 ss, bool ok4 = parse_dec_n(&s.p[17], 2);
+        i64 yr, bool ok5 = parse_dec_n(&s.p[20], 4);
+        if (ok1 && ok2 && ok3 && ok4 && ok5 && mon >= 1 && day >= 1 &&
+                day <= days_in_month(yr, mon) && hh <= 23 && mm <= 59 && ss <= 60)
+            return epoch_from_civil(yr, mon, day, hh, mm, ss), true;
+    }
+    return 0, false;
+}
+
+// Weak ETag comparison for If-None-Match (RFC 7232 Section 2.3.2 & 3.2)
+fn bool etag_matches_inm(Str inm, Str etag) {
+    Str s = inm.trim();
+    if (s.eq_c("*"))
+        return true;
+    isize pos = 0;
+    while pos < s.n {
+        while (pos < s.n && (s.p[pos] == ' ' || s.p[pos] == '\t' || s.p[pos] == ','))
+            pos += 1;
+        if (pos >= s.n)
+            break;
+        bool weak = false;
+        if pos + 2 <= s.n && s.p[pos] == 'W' && s.p[pos + 1] == '/' {
+            weak = true;
+            pos += 2;
+        }
+        if pos >= s.n || s.p[pos] != '"' {
+            isize c = s.find_byte(',', pos);
+            if (c < 0)
+                break;
+            pos = c + 1;
+            continue;
+        }
+        isize start = pos;
+        pos += 1;
+        while (pos < s.n && s.p[pos] != '"')
+            pos += 1;
+        if (pos >= s.n)
+            break;
+        pos += 1;
+        Str tag = s.slice(start, pos);
+        if (tag.eq(etag))
+            return true;
+        // Silence unused variable warning; weak tags compare identically under weak comparison
+        if (weak && tag.eq(etag))
+            return true;
+    }
+    false
+}
+
+// Strong validator check for If-Range (RFC 7233 Section 3.2)
+fn bool if_range_matches(Str if_range, Str etag, i64 mtime_sec) {
+    Str s = if_range.trim();
+    if (s.n == 0)
+        return true;
+    if (s.p[0] == '"')
+        return s.eq(etag);
+    if s.n >= 2 && s.p[0] == 'W' && s.p[1] == '/' {
+        return false;  // weak entity-tags never match If-Range
+    }
+    i64 dt, bool ok = parse_http_date(s);
+    ok && dt == mtime_sec
+}
+
+// --- URL & Path Helpers ---
+
+// URL percent-decoding; rejects malformed %XX and embedded NUL
+fn bool url_decode(Str raw, *String out) {
+    out.clear();
+    for (isize i = 0; i < raw.n; i += 1) {
+        u8 c = raw.p[i];
+        if c == '%' {
+            if (i + 2 >= raw.n)
+                return false;
+            i32 hi = hex_val(raw.p[i + 1]), lo = hex_val(raw.p[i + 2]);
+            if (hi < 0 || lo < 0)
+                return false;
+            c = ((hi << 4) | lo) as u8;
+            i += 2;
+        }
+        if (c == 0 || c == '\r' || c == '\n')
+            return false;
+        out.push(c);
+    }
+    true
+}
+
+// canonicalize a virtual path against base; when reject_escape is true, any ".."
+// above root fails (HTTP), otherwise clamps at "/" (FTP)
+fn bool canonical_path(Str base, Str req, bool reject_escape, *String out) {
+    String combined;
+    if req.n > 0 && req.p[0] == '/' {
+        combined.append(req);
+    } else {
+        combined.append(base);
+        if (combined.len() == 0 || combined.at(combined.len() - 1) != '/')
+            combined.push('/');
+        combined.append(req);
+    }
+
+    Vec<Str> segs;
+    Str s = combined.view();
+    isize i = 0;
+    while i < s.n {
+        while (i < s.n && s.p[i] == '/')
+            i += 1;
+        isize start = i;
+        while (i < s.n && s.p[i] != '/')
+            i += 1;
+        if (i == start)
+            break;
+        Str seg = s.slice(start, i);
+        if (seg.eq_c("."))
+            continue;
+        if seg.eq_c("..") {
+            if (segs.len() > 0)
+                segs.pop();
+            else if (reject_escape)
+                return false;
+        } else {
+            segs.push(seg);
+        }
+    }
+
+    out.clear();
+    if segs.len() == 0 {
+        out.push('/');
+        return true;
+    }
+    for (isize k = 0; k < segs.len(); k += 1) {
+        out.push('/');
+        out.append(segs.data()[k]);
+    }
+    true
+}
+
+// join root directory and canonical virtual path ("/...") into a host path
+fn build_fs_path(Str vpath, *String out) {
+    out.clear();
+    out.append_c(g_root);
+    while (out.len() > 1 && out.at(out.len() - 1) == '/')
+        out.set_len(out.len() - 1);
+    if (!vpath.eq_c("/"))
+        out.append(vpath);
+}
+
+fn *u8 mime_type(Str path) {
+    isize dot = path.rfind_byte('.'), slash = path.rfind_byte('/');
+    if (dot < 0 || dot < slash || dot + 1 >= path.n)
+        return "application/octet-stream";
+    String ext;
+    ext.append(path.from(dot + 1));
+    ext.lower();
+    switch ext.view() {
+    case "html", "htm":
+        "text/html; charset=utf-8"
+    case "css":
+        "text/css; charset=utf-8"
+    case "js":
+        "application/javascript; charset=utf-8"
+    case "json":
+        "application/json"
+    case "txt":
+        "text/plain; charset=utf-8"
+    case "xml":
+        "application/xml"
+    case "svg":
+        "image/svg+xml"
+    case "png":
+        "image/png"
+    case "jpg", "jpeg":
+        "image/jpeg"
+    case "gif":
+        "image/gif"
+    case "wasm":
+        "application/wasm"
+    case "pdf":
+        "application/pdf"
+    default:
+        "application/octet-stream"
+    }
+}
+
+fn bool cmp_dirent(*DirEnt a, *DirEnt b) return strcmp(a.name, b.name) < 0;
+
+fn bool read_dir_sorted(*u8 fs_path, *Vec<DirEnt> out) {
+    Dir d(fs_path);
+    if (!d.ok())
+        return false;
+    *u8 name = null;
+    u8 dtype = 0;
+    String full;
+    while d.next_entry(&name, &dtype) {
+        full.clear();
+        path_join(&full, fs_path, name);
+        Stat st;
+        if (stat(full.c(), &st) != 0)
+            continue;
+        isize nl = strlen(name) as isize;
+        *u8 copy = alloc(nl as i64 + 1);
+        if (copy == null)
+            throw "webling: out of memory";
+        mem_copy(copy, name, nl + 1);
+        DirEnt e = { .name = copy, .st = st };
+        out.push(e);
+    }
+    sort(out.data(), out.len(), cmp_dirent);
+    true
+}
+
+fn free_dirents(*Vec<DirEnt> ents) {
+    for (isize i = 0; i < ents.len(); i += 1)
+        free(ents.data()[i].name);
+}
+
+fn append_html_escaped(*String out, Str s) {
+    for (isize i = 0; i < s.n; i += 1) {
+        u8 c = s.p[i];
+        switch c {
+        case '&':
+            out.append_c("&amp;");
+        case '<':
+            out.append_c("&lt;");
+        case '>':
+            out.append_c("&gt;");
+        case '"':
+            out.append_c("&quot;");
+        default:
+            out.push(c);
+        }
+    }
+}
+
+// --- HTTP Responses & Static File Serving ---
+
+fn http_send_error(*Conn c, i64 code, *u8 reason, *u8 extra_hdr, bool head) {
+    String body, hdr;
+    fmt(&body, "%d %s\n", code, reason);
+    fmt(&hdr, "HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\n",
+        code, reason, body.len());
+    if (extra_hdr != null)
+        hdr.append_c(extra_hdr);
+    fmt(&hdr, "Connection: %s\r\n\r\n", if (c.keep_alive) "keep-alive" else "close");
+    if !c.is_tls {
+        c.outbuf.clear();
+        c.out_off = 0;
+    }
+    if !http_queue_str(c, hdr.view()) || (!head && !http_queue_str(c, body.view())) {
+        c.dead = true;
+        return;
+    }
+    c.http_state = HTTP_S_SENDING;
+}
+
+fn http_send_304(*Conn c, Str etag, Str last_mod) {
+    String hdr;
+    fmt(&hdr,
+        "HTTP/1.1 304 Not Modified\r\nETag: %s\r\nLast-Modified: %s\r\nConnection: %s\r\n\r\n",
+        etag, last_mod, if (c.keep_alive) "keep-alive" else "close");
+    if !c.is_tls {
+        c.outbuf.clear();
+        c.out_off = 0;
+    }
+    if !http_queue_str(c, hdr.view()) {
+        c.dead = true;
+        return;
+    }
+    c.http_state = HTTP_S_SENDING;
+}
+
+// parse single Range: bytes=start-end | bytes=start- | bytes=-suffix
+// returns 0 if ignored/absent, 1 if valid range in [start, end], -1 if unsatisfiable (416)
+fn i32 parse_range(Str raw, i64 size, *i64 start_out, *i64 end_out) {
+    if (!raw.starts_with(Str("bytes=")))
+        return 0;
+    Str spec = raw.from(6).trim();
+    if (spec.find_byte(',', 0) >= 0)
+        return 0;
+    isize dash = spec.find_byte('-', 0);
+    if (dash < 0)
+        return -1;
+    Str left = spec.slice(0, dash), right = spec.from(dash + 1);
+    if left.n == 0 {
+        i64 suf, bool ok = right.to_i64();
+        if (!ok || suf <= 0 || size == 0)
+            return -1;
+        *start_out = if (suf >= size) 0 else size - suf;
+        *end_out = size - 1;
+        return 1;
+    }
+    i64 s, bool ok_s = left.to_i64();
+    if (!ok_s || s < 0 || s >= size)
+        return -1;
+    i64 e = size - 1;
+    if right.n > 0 {
+        bool ok_e = false;
+        e, ok_e = right.to_i64();
+        if (!ok_e || e < s)
+            return -1;
+        if (e >= size)
+            e = size - 1;
+    }
+    *start_out = s;
+    *end_out = e;
+    1
+}
+
+fn http_serve_file(*Conn c, *u8 fs_path, Str vpath, *Stat st, Str range_hdr, Str inm_hdr,
+        Str ims_hdr, Str if_range_hdr, bool head) {
+    String etag, last_mod;
+    format_etag(st, &etag);
+    format_http_date(st.mtime_sec, &last_mod);
+
+    // Conditional request evaluation (RFC 7232 Section 6)
+    if inm_hdr.n > 0 {
+        if etag_matches_inm(inm_hdr, etag.view()) {
+            http_send_304(c, etag.view(), last_mod.view());
+            return;
+        }
+    } else if ims_hdr.n > 0 {
+        i64 ims_sec, bool ok = parse_http_date(ims_hdr);
+        if ok && st.mtime_sec <= ims_sec {
+            http_send_304(c, etag.view(), last_mod.view());
+            return;
+        }
+    }
+
+    i64 fd = open(fs_path);
+    if fd < 0 {
+        http_send_error(c, 403, "Forbidden", null, head);
+        return;
+    }
+    i64 size = st.size as i64;
+    i64 r_start = 0, r_end = 0;
+    i32 rr = 0;
+    if (range_hdr.n > 0 && if_range_matches(if_range_hdr, etag.view(), st.mtime_sec))
+        rr = parse_range(range_hdr, size, &r_start, &r_end);
+    if rr < 0 {
+        close(fd);
+        String extra;
+        fmt(&extra, "Content-Range: bytes */%d\r\n", size);
+        http_send_error(c, 416, "Range Not Satisfiable", extra.c(), head);
+        return;
+    }
+
+    String hdr;
+    i64 send_len = size;
+    i64 start_off = 0;
+    if rr == 1 {
+        send_len = r_end - r_start + 1;
+        start_off = r_start;
+        if (c.is_tls)
+            lseek(fd, r_start, SEEK_SET);
+        fmt(&hdr, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes %d-%d/%d\r\n", r_start,
+            r_end, size);
+    } else {
+        hdr.append_c("HTTP/1.1 200 OK\r\n");
+    }
+    fmt(&hdr,
+        "Content-Type: %s\r\nContent-Length: %d\r\nETag: %s\r\nLast-Modified: %s\r\nAccept-Ranges: bytes\r\nConnection: %s\r\n\r\n",
+        mime_type(vpath), send_len, etag.view(), last_mod.view(),
+        if (c.keep_alive) "keep-alive" else "close");
+
+    if !c.is_tls {
+        c.outbuf.clear();
+        c.out_off = 0;
+    }
+    if !http_queue_str(c, hdr.view()) {
+        close(fd);
+        c.dead = true;
+        return;
+    }
+    if head || send_len == 0 {
+        close(fd);
+    } else {
+        c.file_fd = fd;
+        c.file_off = start_off;
+        c.file_left = send_len;
+    }
+    c.http_state = HTTP_S_SENDING;
+}
+
+fn http_serve_dir(*Conn c, *u8 fs_path, Str vpath, Str inm_hdr, Str ims_hdr, bool head) {
+    String idx_fs, idx_vp;
+    path_join(&idx_fs, fs_path, "index.html");
+    Stat ist;
+    if stat(idx_fs.c(), &ist) == 0 && ist.is_reg() {
+        idx_vp.append(vpath);
+        if (idx_vp.len() == 0 || idx_vp.at(idx_vp.len() - 1) != '/')
+            idx_vp.push('/');
+        idx_vp.append_c("index.html");
+        Str empty;
+        http_serve_file(c, idx_fs.c(), idx_vp.view(), &ist, empty, inm_hdr, ims_hdr, empty, head);
+        return;
+    }
+
+    Vec<DirEnt> ents;
+    if !read_dir_sorted(fs_path, &ents) {
+        http_send_error(c, 403, "Forbidden", null, head);
+        return;
+    }
+    String body;
+    body.append_c("<!doctype html><html><head><title>Index of ");
+    append_html_escaped(&body, vpath);
+    body.append_c("</title></head><body><h1>Index of ");
+    append_html_escaped(&body, vpath);
+    body.append_c("</h1><ul>\n");
+    if (!vpath.eq_c("/"))
+        body.append_c("<li><a href=\"../\">../</a></li>\n");
+    for (isize i = 0; i < ents.len(); i += 1) {
+        *DirEnt e = ents.at(i);
+        Str nm(e.name);
+        *u8 suf = if (e.st.is_dir()) "/" else "";
+        body.append_c("<li><a href=\"");
+        append_html_escaped(&body, nm);
+        body.append_c(suf);
+        body.append_c("\">");
+        append_html_escaped(&body, nm);
+        body.append_c(suf);
+        body.append_c("</a>");
+        if (!e.st.is_dir())
+            fmt(&body, " (%u bytes)", e.st.size);
+        body.append_c("</li>\n");
+    }
+    body.append_c("</ul></body></html>\n");
+    free_dirents(&ents);
+
+    String hdr;
+    fmt(&hdr,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: %s\r\n\r\n",
+        body.len(), if (c.keep_alive) "keep-alive" else "close");
+    if !c.is_tls {
+        c.outbuf.clear();
+        c.out_off = 0;
+    }
+    if !http_queue_str(c, hdr.view()) || (!head && !http_queue_str(c, body.view())) {
+        c.dead = true;
+        return;
+    }
+    c.http_state = HTTP_S_SENDING;
+}
+
+// --- CGI/1.1 Execution (RFC 3875) ---
+
+fn bool is_cgi_vpath(Str cv) {
+    if (g_cgi_prefix == null || g_cgi_prefix_len <= 0)
+        return false;
+    Str pfx(g_cgi_prefix, g_cgi_prefix_len);
+    if (pfx.eq_c("/"))
+        return true;
+    cv.starts_with(pfx) && (cv.n == pfx.n || cv.p[pfx.n] == '/')
+}
+
+// Resolve CGI script inside g_root; returns 0=ok, 404=not found, 403=not executable
+fn i64 resolve_cgi_script(Str cv, *String script_name, *String path_info, *String script_fs) {
+    isize start = if (g_cgi_prefix_len == 1 && g_cgi_prefix[0] == '/') 1 else g_cgi_prefix_len + 1;
+    if (start > cv.n)
+        return 404;
+    isize pos = start;
+    while pos <= cv.n {
+        isize sl = cv.find_byte('/', pos);
+        isize end = if (sl < 0) cv.n else sl;
+        if end > start {
+            Str cand = cv.slice(0, end);
+            String fs;
+            build_fs_path(cand, &fs);
+            Stat st;
+            if stat(fs.c(), &st) == 0 && st.is_reg() {
+                if ((st.mode & 0o111) == 0)
+                    return 403;
+                script_name.clear();
+                script_name.append(cand);
+                path_info.clear();
+                if (end < cv.n)
+                    path_info.append(cv.from(end));
+                script_fs.clear();
+                script_fs.append(fs.view());
+                return 0;
+            }
+        }
+        if (sl < 0)
+            break;
+        pos = sl + 1;
+    }
+    404
+}
+
+fn env_push(*Vec<*u8> env_ptrs, *Vec<*u8> owned, Str k, Str v) {
+    isize total = k.n + 1 + v.n + 1;
+    *u8 p = alloc(total as i64);
+    if (p == null)
+        return;
+    mem_copy(p, k.p, k.n);
+    p[k.n] = '=';
+    mem_copy(&p[k.n + 1], v.p, v.n);
+    p[k.n + 1 + v.n] = 0;
+    env_ptrs.push(p);
+    owned.push(p);
+}
+
+fn env_push_c(*Vec<*u8> env_ptrs, *Vec<*u8> owned, *u8 k, Str v) {
+    env_push(env_ptrs, owned, Str(k), v);
+}
+
+fn http_start_cgi(*Conn c, Str method, Str ver, Str script_name, Str path_info, Str query,
+        *u8 script_fs, Str raw_hdr, Str content_type, Str host_hdr) {
+    [2]i32 in_p = [-1, -1], out_p = [-1, -1];
+    if pipe(&in_p[0]) < 0 {
+        http_send_error(c, 500, "Internal Server Error", null, c.req_head);
+        return;
+    }
+    if pipe(&out_p[0]) < 0 {
+        close(in_p[0] as i64);
+        close(in_p[1] as i64);
+        http_send_error(c, 500, "Internal Server Error", null, c.req_head);
+        return;
+    }
+
+    // Build RFC 3875 CGI environment before fork so child only calls dup2/close/execve
+    Vec<*u8> env_ptrs, owned;
+    env_push_c(&env_ptrs, &owned, "GATEWAY_INTERFACE", Str("CGI/1.1"));
+    env_push_c(&env_ptrs, &owned, "SERVER_SOFTWARE", Str("webling/1.0"));
+    env_push_c(&env_ptrs, &owned, "SERVER_PROTOCOL", ver);
+    env_push_c(&env_ptrs, &owned, "REQUEST_METHOD", method);
+    env_push_c(&env_ptrs, &owned, "SCRIPT_NAME", script_name);
+    env_push_c(&env_ptrs, &owned, "SCRIPT_FILENAME", Str(script_fs));
+    env_push_c(&env_ptrs, &owned, "PATH_INFO", path_info);
+    env_push_c(&env_ptrs, &owned, "QUERY_STRING", query);
+    env_push_c(&env_ptrs, &owned, "PATH", Str("/bin:/usr/bin:/sbin:/usr/sbin"));
+    if (content_type.n > 0)
+        env_push_c(&env_ptrs, &owned, "CONTENT_TYPE", content_type);
+    if c.req_body.n > 0 || method.eq_c("POST") {
+        String cl_s;
+        fmt(&cl_s, "%d", c.req_body.n);
+        env_push_c(&env_ptrs, &owned, "CONTENT_LENGTH", cl_s.view());
+    }
+    String sname;
+    if host_hdr.n > 0 {
+        isize col = host_hdr.find_byte(':', 0);
+        sname.append(if (col >= 0) host_hdr.slice(0, col) else host_hdr);
+    } else {
+        sname.append_c(o.ip);
+    }
+    env_push_c(&env_ptrs, &owned, "SERVER_NAME", sname.view());
+    String sport;
+    fmt(&sport, "%d", if (c.is_tls) o.tls_port else o.port);
+    env_push_c(&env_ptrs, &owned, "SERVER_PORT", sport.view());
+    env_push_c(&env_ptrs, &owned, "REMOTE_ADDR", Str("127.0.0.1"));
+    if (c.is_tls)
+        env_push_c(&env_ptrs, &owned, "HTTPS", Str("on"));
+
+    // Forward HTTP_* headers
+    isize nl = raw_hdr.find_byte('\n', 0);
+    isize pos = if (nl < 0) raw_hdr.n else nl + 1;
+    while pos < raw_hdr.n {
+        isize e = raw_hdr.find_byte('\n', pos);
+        Str line = (if (e >= 0) raw_hdr.slice(pos, e) else raw_hdr.from(pos)).strip_suffix('\r');
+        pos = if (e < 0) raw_hdr.n else e + 1;
+        isize col = line.find_byte(':', 0);
+        if (col <= 0)
+            continue;
+        Str hk = line.slice(0, col).trim();
+        Str hv = line.from(col + 1).trim();
+        if (hk.cmp_icase(Str("Content-Type")) == 0 || hk.cmp_icase(Str("Content-Length")) == 0)
+            continue;
+        String ek;
+        ek.append_c("HTTP_");
+        bool ok = true;
+        for (isize i = 0; i < hk.n; i += 1) {
+            u8 ch = hk.p[i];
+            if ch >= 'a' && ch <= 'z' {
+                ek.push(ch - 32);
+            } else if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+                ek.push(ch);
+            } else if ch == '-' {
+                ek.push('_');
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if (ok)
+            env_push(&env_ptrs, &owned, ek.view(), hv);
+    }
+    env_ptrs.push(null);
+
+    [2]*u8 argv = [script_fs, null];
+
+    i64 pid = fork();
+    if pid < 0 {
+        close(in_p[0] as i64);
+        close(in_p[1] as i64);
+        close(out_p[0] as i64);
+        close(out_p[1] as i64);
+        for (isize i = 0; i < owned.len(); i += 1)
+            free(owned.data()[i]);
+        http_send_error(c, 500, "Internal Server Error", null, c.req_head);
+        return;
+    }
+    if pid == 0 {
+        dup2(in_p[0] as i64, stdin);
+        dup2(out_p[1] as i64, stdout);
+        close(in_p[0] as i64);
+        close(in_p[1] as i64);
+        close(out_p[0] as i64);
+        close(out_p[1] as i64);
+        if (g_http_lfd >= 0)
+            close(g_http_lfd);
+        if (g_tls_lfd >= 0)
+            close(g_tls_lfd);
+        if (g_ftp_lfd >= 0)
+            close(g_ftp_lfd);
+        for (isize i = 0; i < g_conns.len(); i += 1) {
+            *Conn oc = g_conns.data()[i];
+            if (oc.fd >= 0)
+                close(oc.fd);
+            if (oc.file_fd >= 0)
+                close(oc.file_fd);
+            if (oc.cgi_in_fd >= 0)
+                close(oc.cgi_in_fd);
+            if (oc.cgi_out_fd >= 0)
+                close(oc.cgi_out_fd);
+        }
+        execve(script_fs, &argv[0], env_ptrs.data());
+        exit(127);
+    }
+
+    for (isize i = 0; i < owned.len(); i += 1)
+        free(owned.data()[i]);
+    close(in_p[0] as i64);
+    close(out_p[1] as i64);
+    set_nonblock(in_p[1] as i64, true);
+    set_nonblock(out_p[0] as i64, true);
+
+    c.cgi_pid = pid;
+    c.cgi_hdr.clear();
+    c.cgi_hdr_done = false;
+    c.cgi_chunked = false;
+    c.cgi_out_eof = false;
+    c.cgi_in_off = 0;
+    if c.req_body.n == 0 {
+        close(in_p[1] as i64);
+        c.cgi_in_fd = -1;
+    } else {
+        c.cgi_in_fd = in_p[1] as i64;
+        g_ev.add(c.cgi_in_fd, EV_WRITE, conn_tag(c, 1));
+    }
+    c.cgi_out_fd = out_p[0] as i64;
+    g_ev.add(c.cgi_out_fd, EV_READ, conn_tag(c, 2));
+    c.http_state = HTTP_S_CGI;
+}
+
+fn bool http_queue_chunk(*Conn c, *u8 data, isize len) {
+    if (c.req_head || len <= 0)
+        return true;
+    String pfx;
+    fmt(&pfx, "%x\r\n", len as u64);
+    if (!http_queue_str(c, pfx.view()) || !http_queue_bytes(c, data, len) ||
+            !http_queue_bytes(c, "\r\n", 2))
+        return false;
+    true
+}
+
+fn cgi_emit_headers(*Conn c, Str hdrs, *u8 body_rest, isize body_len) {
+    i64 status_code = 200;
+    String status_reason;
+    status_reason.append_c("OK");
+    bool has_status = false, has_ct = false, has_cl = false, has_loc = false;
+    String out_hdrs;
+
+    isize pos = 0;
+    while pos < hdrs.n {
+        isize nl = hdrs.find_byte('\n', pos);
+        Str line = (if (nl >= 0) hdrs.slice(pos, nl) else hdrs.from(pos)).strip_suffix('\r');
+        pos = if (nl < 0) hdrs.n else nl + 1;
+        isize col = line.find_byte(':', 0);
+        if (col <= 0)
+            continue;
+        Str k = line.slice(0, col).trim();
+        Str v = line.from(col + 1).trim();
+        if k.cmp_icase(Str("Status")) == 0 {
+            has_status = true;
+            isize sp = v.find_byte(' ', 0);
+            Str code_s = if (sp >= 0) v.slice(0, sp) else v;
+            i64 code, bool ok = code_s.to_i64();
+            if ok && code >= 100 && code <= 599 {
+                status_code = code;
+                status_reason.clear();
+                if (sp >= 0 && sp + 1 < v.n)
+                    status_reason.append(v.from(sp + 1).trim());
+                else
+                    status_reason.append_c("OK");
+            }
+            continue;
+        }
+        if (k.cmp_icase(Str("Connection")) == 0 || k.cmp_icase(Str("Transfer-Encoding")) == 0)
+            continue;
+        if (k.cmp_icase(Str("Content-Type")) == 0)
+            has_ct = true;
+        if (k.cmp_icase(Str("Content-Length")) == 0)
+            has_cl = true;
+        if (k.cmp_icase(Str("Location")) == 0)
+            has_loc = true;
+        out_hdrs.append(k);
+        out_hdrs.append_c(": ");
+        out_hdrs.append(v);
+        out_hdrs.append_c("\r\n");
+    }
+
+    if !has_status && has_loc {
+        status_code = 302;
+        status_reason.clear();
+        status_reason.append_c("Found");
+    }
+    if (!has_ct)
+        out_hdrs.append_c("Content-Type: text/plain; charset=utf-8\r\n");
+
+    c.cgi_chunked = !has_cl;
+    if (c.cgi_chunked)
+        out_hdrs.append_c("Transfer-Encoding: chunked\r\n");
+
+    String resp;
+    fmt(&resp, "HTTP/1.1 %d %s\r\n%sConnection: %s\r\n\r\n", status_code, status_reason.view(),
+        out_hdrs.view(), if (c.keep_alive) "keep-alive" else "close");
+    if !c.is_tls {
+        c.outbuf.clear();
+        c.out_off = 0;
+    }
+    if !http_queue_str(c, resp.view()) {
+        c.dead = true;
+        return;
+    }
+    c.cgi_hdr_done = true;
+
+    if body_len > 0 && !c.req_head {
+        bool ok = if (c.cgi_chunked) http_queue_chunk(c, body_rest,
+            body_len) else http_queue_bytes(c, body_rest, body_len);
+        if (!ok)
+            c.dead = true;
+    }
+}
+
+fn cgi_on_stdin_write(*Conn c) {
+    while c.cgi_in_fd >= 0 && c.cgi_in_off < c.req_body.n {
+        i64 r = write(c.cgi_in_fd, &c.req_body.p[c.cgi_in_off],
+            (c.req_body.n - c.cgi_in_off) as i64);
+        if r > 0 {
+            c.cgi_in_off += r as isize;
+        } else if r == -EAGAIN || r == -EINTR {
+            return;
+        } else {
+            // CGI closed stdin early; continue reading stdout
+            conn_close_cgi_in(c);
+            return;
+        }
+    }
+    if (c.cgi_in_fd >= 0 && c.cgi_in_off >= c.req_body.n)
+        conn_close_cgi_in(c);
+}
+
+fn cgi_on_stdout_read(*Conn c) {
+    [8192]u8 tmp;
+    bool eof = false;
+    while c.cgi_out_fd >= 0 {
+        i64 r = read(c.cgi_out_fd, &tmp[0], sizeof(tmp) as i64);
+        if r > 0 {
+            if !c.cgi_hdr_done {
+                c.cgi_hdr.append(&tmp[0], r as isize);
+                Str hv = c.cgi_hdr.view();
+                isize sep = hv.find(Str("\r\n\r\n"), 0);
+                isize sep_len = 4;
+                isize sep2 = hv.find(Str("\n\n"), 0);
+                if sep2 >= 0 && (sep < 0 || sep2 < sep) {
+                    sep = sep2;
+                    sep_len = 2;
+                }
+                if sep >= 0 {
+                    String hdrs(c.cgi_hdr.p, sep);
+                    isize boff = sep + sep_len;
+                    cgi_emit_headers(c, hdrs.view(), &c.cgi_hdr.p[boff], c.cgi_hdr.n - boff);
+                    c.cgi_hdr.clear();
+                } else if c.cgi_hdr.n >= MAX_CGI_HDR {
+                    conn_reset_cgi(c);
+                    http_send_error(c, 502, "Bad Gateway", null, c.req_head);
+                    return;
+                }
+            } else if !c.req_head {
+                bool ok = if (c.cgi_chunked) http_queue_chunk(c, &tmp[0],
+                    r as isize) else http_queue_bytes(c, &tmp[0], r as isize);
+                if !ok {
+                    c.dead = true;
+                    return;
+                }
+            }
+            isize queued = (c.outbuf.n - c.out_off) + (if (c.is_tls &&
+                c.tls != null) c.tls.net_out_len() else 0);
+            if (queued >= MAX_CGI_OUT_BUF)
+                break;
+        } else if r == 0 {
+            eof = true;
+            break;
+        } else if r == -EAGAIN || r == -EINTR {
+            break;
+        } else {
+            eof = true;
+            break;
+        }
+    }
+    if eof {
+        conn_close_cgi_out(c);
+        conn_close_cgi_in(c);
+        c.cgi_out_eof = true;
+        if !c.cgi_hdr_done {
+            if c.cgi_hdr.n > 0 {
+                // Treat headerless output as 502 Bad Gateway per RFC 3875
+                c.cgi_hdr.clear();
+            }
+            http_send_error(c, 502, "Bad Gateway", null, c.req_head);
+            return;
+        }
+        if c.cgi_chunked && !c.req_head {
+            if !http_queue_bytes(c, "0\r\n\r\n", 5) {
+                c.dead = true;
+                return;
+            }
+        }
+        c.http_state = HTTP_S_SENDING;
+    }
+}
+
+// --- HTTP Request Parsing (Headers + Content-Length / Chunked Body) ---
+
+fn http_execute_request(*Conn c) {
+    Str raw = c.req_hdr.view();
+    isize nl = raw.find_byte('\n', 0);
+    Str req_line = (if (nl >= 0) raw.slice(0, nl) else raw).strip_suffix('\r');
+    isize sp1 = req_line.find_byte(' ', 0);
+    isize sp2 = if (sp1 < 0) -1 else req_line.find_byte(' ', sp1 + 1);
+    Str method = req_line.slice(0, sp1);
+    Str target = req_line.slice(sp1 + 1, sp2);
+    Str ver = req_line.from(sp2 + 1);
+
+    Str range_hdr, inm_hdr, ims_hdr, if_range_hdr, ct_hdr, host_hdr;
+    isize pos = if (nl < 0) raw.n else nl + 1;
+    while pos < raw.n {
+        isize e = raw.find_byte('\n', pos);
+        Str line = (if (e >= 0) raw.slice(pos, e) else raw.from(pos)).strip_suffix('\r');
+        pos = if (e < 0) raw.n else e + 1;
+        isize col = line.find_byte(':', 0);
+        if (col <= 0)
+            continue;
+        Str k = line.slice(0, col).trim();
+        Str v = line.from(col + 1).trim();
+        if (k.cmp_icase(Str("Range")) == 0)
+            range_hdr = v;
+        else if (k.cmp_icase(Str("If-None-Match")) == 0)
+            inm_hdr = v;
+        else if (k.cmp_icase(Str("If-Modified-Since")) == 0)
+            ims_hdr = v;
+        else if (k.cmp_icase(Str("If-Range")) == 0)
+            if_range_hdr = v;
+        else if (k.cmp_icase(Str("Content-Type")) == 0)
+            ct_hdr = v;
+        else if (k.cmp_icase(Str("Host")) == 0)
+            host_hdr = v;
+    }
+
+    if (o.verbose)
+        fprintf(stderr, "%s %.*s %.*s\n", if (c.is_tls) "https" else "http", method.n, method.p,
+            target.n, target.p);
+
+    bool head = method.eq_c("HEAD");
+    bool is_post = method.eq_c("POST");
+    c.req_head = head;
+
+    isize qm = target.find_byte('?', 0);
+    Str path_part = if (qm >= 0) target.slice(0, qm) else target;
+    Str query_part = if (qm >= 0) target.from(qm + 1) else Str("");
+    if path_part.n == 0 || path_part.p[0] != '/' {
+        c.keep_alive = false;
+        http_send_error(c, 400, "Bad Request", null, head);
+        return;
+    }
+
+    String decoded, canon, fs_path;
+    if !url_decode(path_part, &decoded) {
+        c.keep_alive = false;
+        http_send_error(c, 400, "Bad Request", null, head);
+        return;
+    }
+    bool trailing_slash = decoded.len() > 0 && decoded.at(decoded.len() - 1) == '/';
+    if !canonical_path(Str("/"), decoded.view(), true, &canon) {
+        http_send_error(c, 403, "Forbidden", null, head);
+        return;
+    }
+    Str cv = canon.view();
+
+    // CGI/1.1 dispatch when under --cgi-dir
+    if is_cgi_vpath(cv) {
+        String sname, pinfo, sfs;
+        i64 rc = resolve_cgi_script(cv, &sname, &pinfo, &sfs);
+        if rc == 403 {
+            http_send_error(c, 403, "Forbidden", null, head);
+            return;
+        }
+        if rc == 0 {
+            http_start_cgi(c, method, ver, sname.view(), pinfo.view(), query_part, sfs.c(), raw,
+                ct_hdr, host_hdr);
+            return;
+        }
+        if is_post {
+            http_send_error(c, 404, "Not Found", null, head);
+            return;
+        }
+    }
+
+    if is_post {
+        http_send_error(c, 405, "Method Not Allowed", "Allow: GET, HEAD\r\n", false);
+        return;
+    }
+
+    build_fs_path(cv, &fs_path);
+    Stat st;
+    if stat(fs_path.c(), &st) != 0 {
+        http_send_error(c, 404, "Not Found", null, head);
+        return;
+    }
+    if st.is_dir() {
+        if !trailing_slash && !cv.eq_c("/") {
+            String extra;
+            fmt(&extra, "Location: %s/\r\n", cv);
+            http_send_error(c, 301, "Moved Permanently", extra.c(), head);
+            return;
+        }
+        String disp;
+        disp.append(cv);
+        if (disp.len() == 0 || disp.at(disp.len() - 1) != '/')
+            disp.push('/');
+        http_serve_dir(c, fs_path.c(), disp.view(), inm_hdr, ims_hdr, head);
+        return;
+    }
+    if !st.is_reg() {
+        http_send_error(c, 403, "Forbidden", null, head);
+        return;
+    }
+    http_serve_file(c, fs_path.c(), cv, &st, range_hdr, inm_hdr, ims_hdr, if_range_hdr, head);
+}
+
+// Parse hex chunk size (stopping at ';' extension if present)
+fn i64, bool parse_hex_size(Str line) {
+    isize semi = line.find_byte(';', 0);
+    Str s = (if (semi >= 0) line.slice(0, semi) else line).trim();
+    if (s.n == 0 || s.n > 15)
+        return 0, false;
+    i64 v = 0;
+    for (isize i = 0; i < s.n; i += 1) {
+        i32 d = hex_val(s.p[i]);
+        if (d < 0)
+            return 0, false;
+        v = (v << 4) | (d as i64);
+    }
+    return v, true;
+}
+
+// Drain request body bytes from c.inbuf; returns 1=complete, 0=need more data, -1=error queued
+fn i32 http_pump_req_body(*Conn c) {
+    if !c.req_chunked {
+        i64 need = c.req_content_len - c.req_body.n as i64;
+        if need > 0 && c.inbuf.n > 0 {
+            isize take = if (c.inbuf.n as i64 <= need) c.inbuf.n else need as isize;
+            c.req_body.append(c.inbuf.p, take);
+            c.inbuf.consume(take);
+        }
+        return if (c.req_body.n as i64 >= c.req_content_len) 1 else 0;
+    }
+
+    // Incremental Transfer-Encoding: chunked decoder
+    while true {
+        if c.req_chunk_done {
+            // Consume trailer lines until empty line
+            if c.inbuf.n >= 2 && c.inbuf.p[0] == '\r' && c.inbuf.p[1] == '\n' {
+                c.inbuf.consume(2);
+                return 1;
+            }
+            isize end = c.inbuf.view().find(Str("\r\n\r\n"), 0);
+            if end >= 0 {
+                c.inbuf.consume(end + 4);
+                return 1;
+            }
+            if c.inbuf.n >= MAX_REQ_HDR {
+                c.keep_alive = false;
+                http_send_error(c, 400, "Bad Request", null, false);
+                return -1;
+            }
+            return 0;
+        }
+        if c.req_chunk_rem < 0 {
+            // Waiting for chunk size line
+            isize crlf = c.inbuf.view().find(Str("\r\n"), 0);
+            if crlf < 0 {
+                if c.inbuf.n >= 256 {
+                    c.keep_alive = false;
+                    http_send_error(c, 400, "Bad Request", null, false);
+                    return -1;
+                }
+                return 0;
+            }
+            i64 sz, bool ok = parse_hex_size(c.inbuf.view().slice(0, crlf));
+            c.inbuf.consume(crlf + 2);
+            if !ok {
+                c.keep_alive = false;
+                http_send_error(c, 400, "Bad Request", null, false);
+                return -1;
+            }
+            if sz == 0 {
+                c.req_chunk_done = true;
+                continue;
+            }
+            if c.req_body.n as i64 + sz > o.max_body {
+                c.keep_alive = false;
+                http_send_error(c, 413, "Payload Too Large", null, false);
+                return -1;
+            }
+            c.req_chunk_rem = sz;
+        }
+        // Reading chunk data + trailing CRLF
+        if c.inbuf.n as i64 < c.req_chunk_rem + 2 {
+            if c.inbuf.n > 0 && c.req_chunk_rem > 0 {
+                isize take = if (c.inbuf.n as i64 <=
+                    c.req_chunk_rem) c.inbuf.n else c.req_chunk_rem as isize;
+                c.req_body.append(c.inbuf.p, take);
+                c.inbuf.consume(take);
+                c.req_chunk_rem -= take as i64;
+            }
+            if (c.req_chunk_rem > 0 || c.inbuf.n < 2)
+                return 0;
+        }
+        if c.req_chunk_rem > 0 {
+            c.req_body.append(c.inbuf.p, c.req_chunk_rem as isize);
+            c.inbuf.consume(c.req_chunk_rem as isize);
+            c.req_chunk_rem = 0;
+        }
+        if (c.inbuf.n < 2)
+            return 0;
+        if c.inbuf.p[0] != '\r' || c.inbuf.p[1] != '\n' {
+            c.keep_alive = false;
+            http_send_error(c, 400, "Bad Request", null, false);
+            return -1;
+        }
+        c.inbuf.consume(2);
+        c.req_chunk_rem = -1;
+    }
+    0
+}
+
+fn bool http_dispatch_one(*Conn c) {
+    if c.http_state == HTTP_S_REQ_BODY {
+        i32 br = http_pump_req_body(c);
+        if (br == 0)
+            return false;
+        if (br > 0)
+            http_execute_request(c);
+        return true;
+    }
+
+    isize idx = c.inbuf.view().find(Str("\r\n\r\n"), 0);
+    if idx < 0 {
+        if c.inbuf.n >= MAX_REQ_HDR {
+            c.keep_alive = false;
+            http_send_error(c, 400, "Bad Request", null, false);
+            return true;
+        }
+        return false;
+    }
+
+    c.req_hdr.clear();
+    c.req_hdr.append(c.inbuf.p, idx);
+    c.inbuf.consume(idx + 4);
+    c.req_body.clear();
+    c.req_content_len = 0;
+    c.req_chunked = false;
+    c.req_chunk_done = false;
+    c.req_chunk_rem = -1;
+
+    Str raw = c.req_hdr.view();
+    isize nl = raw.find_byte('\n', 0);
+    Str req_line = (if (nl >= 0) raw.slice(0, nl) else raw).strip_suffix('\r');
+    isize sp1 = req_line.find_byte(' ', 0);
+    isize sp2 = if (sp1 < 0) -1 else req_line.find_byte(' ', sp1 + 1);
+    if sp1 <= 0 || sp2 <= sp1 + 1 {
+        c.keep_alive = false;
+        http_send_error(c, 400, "Bad Request", null, false);
+        return true;
+    }
+    Str method = req_line.slice(0, sp1);
+    Str ver = req_line.from(sp2 + 1);
+    if !ver.eq_c("HTTP/1.1") && !ver.eq_c("HTTP/1.0") {
+        c.keep_alive = false;
+        http_send_error(c, 400, "Bad Request", null, false);
+        return true;
+    }
+    c.keep_alive = ver.eq_c("HTTP/1.1");
+
+    bool has_cl = false;
+    isize pos = if (nl < 0) raw.n else nl + 1;
+    while pos < raw.n {
+        isize e = raw.find_byte('\n', pos);
+        Str line = (if (e >= 0) raw.slice(pos, e) else raw.from(pos)).strip_suffix('\r');
+        pos = if (e < 0) raw.n else e + 1;
+        isize col = line.find_byte(':', 0);
+        if (col <= 0)
+            continue;
+        Str k = line.slice(0, col).trim();
+        Str v = line.from(col + 1).trim();
+        if k.cmp_icase(Str("Connection")) == 0 {
+            if (v.cmp_icase(Str("close")) == 0)
+                c.keep_alive = false;
+            else if (v.cmp_icase(Str("keep-alive")) == 0)
+                c.keep_alive = true;
+        } else if k.cmp_icase(Str("Content-Length")) == 0 {
+            i64 cl, bool ok = v.to_i64();
+            if !ok || cl < 0 {
+                c.keep_alive = false;
+                http_send_error(c, 400, "Bad Request", null, false);
+                return true;
+            }
+            if cl > o.max_body {
+                c.keep_alive = false;
+                http_send_error(c, 413, "Payload Too Large", null, false);
+                return true;
+            }
+            c.req_content_len = cl;
+            has_cl = true;
+        } else if k.cmp_icase(Str("Transfer-Encoding")) == 0 {
+            if (v.cmp_icase(Str("chunked")) == 0)
+                c.req_chunked = true;
+        }
+    }
+
+    if !method.eq_c("GET") && !method.eq_c("HEAD") && !method.eq_c("POST") {
+        http_send_error(c, 405, "Method Not Allowed", "Allow: GET, HEAD, POST\r\n", false);
+        return true;
+    }
+
+    if c.req_chunked || (has_cl && c.req_content_len > 0) {
+        c.http_state = HTTP_S_REQ_BODY;
+        i32 br = http_pump_req_body(c);
+        if (br == 0)
+            return false;
+        if (br > 0)
+            http_execute_request(c);
+        return true;
+    }
+
+    http_execute_request(c);
+    true
+}
+
+// --- Stream Flushing (Zero-Copy sendfile for Plaintext, TLS 1.3 Records for HTTPS) ---
+
+fn bool flush_tls_net(*Conn c) {
+    if (c.tls == null)
+        return false;
+    while c.tls.has_net_out() {
+        i64 r = send_nosig(c.fd, c.tls.net_out_ptr(), c.tls.net_out_len());
+        if (r > 0)
+            c.tls.consume_net_out(r as isize);
+        else if (r == -EAGAIN || r == -EINTR)
+            return true;
+        else
+            return false;
+    }
+    true
+}
+
+fn bool flush_stream(*Conn c) {
+    if c.is_tls {
+        if (!flush_tls_net(c))
+            return false;
+        if (c.tls.has_net_out())
+            return true;
+        // Feed encrypted file chunks (16 KiB = 1 TLS 1.3 record) up to fairness budget
+        i64 budget = SENDFILE_BUDGET;
+        [TLS_FILE_CHUNK]u8 fbuf;
+        while c.file_fd >= 0 && c.file_left > 0 && budget > 0 {
+            isize want = if (c.file_left <
+                TLS_FILE_CHUNK as i64) c.file_left as isize else TLS_FILE_CHUNK;
+            i64 nr = read(c.file_fd, &fbuf[0], want as i64);
+            if (nr <= 0)
+                return false;
+            c.file_left -= nr;
+            budget -= nr;
+            if (!c.tls.write_app(&fbuf[0], nr as isize))
+                return false;
+            if (!flush_tls_net(c))
+                return false;
+            if (c.tls.has_net_out())
+                return true;
+        }
+        return true;
+    }
+
+    // Plaintext HTTP or FTP: drain buffered headers/listing first
+    while c.out_off < c.outbuf.n {
+        i64 r = send_nosig(c.fd, &c.outbuf.p[c.out_off], c.outbuf.n - c.out_off);
+        if (r > 0)
+            c.out_off += r as isize;
+        else if (r == -EAGAIN || r == -EINTR)
+            return true;
+        else
+            return false;
+    }
+    c.outbuf.clear();
+    c.out_off = 0;
+
+    // Zero-copy sendfile() for file payloads (Linux kernel sendfile / krnl zero-copy SHM)
+    i64 budget = SENDFILE_BUDGET;
+    while c.file_fd >= 0 && c.file_left > 0 && budget > 0 {
+        i64 want = if (c.file_left < budget) c.file_left else budget;
+        i64 s = sendfile(c.fd, c.file_fd, &c.file_off, want);
+        if s > 0 {
+            c.file_left -= s;
+            budget -= s;
+        } else if s == -EAGAIN || s == -EINTR {
+            return true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn http_on_write(*Conn c) {
+    while !c.dead {
+        if !flush_stream(c) {
+            c.dead = true;
+            return;
+        }
+        if c.is_tls && c.tls != null && !c.tls.is_open() {
+            if ((c.tls.is_closed() || c.tls.is_error()) && !c.tls.has_net_out())
+                c.dead = true;
+            return;
+        }
+        if (conn_has_pending_out(c))
+            return;
+        if (c.http_state == HTTP_S_CGI)
+            return;
+        conn_close_file(c);
+        c.http_state = HTTP_S_REQ_HDR;
+        if !c.keep_alive {
+            if c.is_tls && c.tls != null && c.tls.is_open() {
+                c.tls.send_close_notify();
+                flush_tls_net(c);
+                if (c.tls.has_net_out())
+                    return;
+            }
+            c.dead = true;
+            return;
+        }
+        if (c.inbuf.n == 0 || !http_dispatch_one(c))
+            return;
+    }
+}
+
+fn http_try_dispatch(*Conn c) {
+    if (c.http_state == HTTP_S_CGI || c.http_state == HTTP_S_SENDING)
+        return;
+    if http_dispatch_one(c) {
+        if (c.http_state == HTTP_S_CGI && c.cgi_in_fd >= 0)
+            cgi_on_stdin_write(c);
+        http_on_write(c);
+    }
+}
+
+fn http_on_read(*Conn c) {
+    [4096]u8 tmp;
+    bool eof = false;
+
+    if c.is_tls {
+        if c.tls == null {
+            c.dead = true;
+            return;
+        }
+        while !c.dead {
+            i64 r = read(c.fd, &tmp[0], sizeof(tmp) as i64);
+            if r > 0 {
+                if !c.tls.feed_net(&tmp[0], r as isize) {
+                    flush_tls_net(c);
+                    c.dead = true;
+                    return;
+                }
+            } else if r == 0 {
+                eof = true;
+                break;
+            } else if r == -EAGAIN || r == -EINTR {
+                break;
+            } else {
+                c.dead = true;
+                return;
+            }
+            if c.tls.has_net_out() {
+                if !flush_tls_net(c) {
+                    c.dead = true;
+                    return;
+                }
+            }
+            if c.tls.app_in_len() > 0 {
+                c.inbuf.append(c.tls.app_in_ptr(), c.tls.app_in_len());
+                c.tls.consume_app_in(c.tls.app_in_len());
+            }
+            if (c.inbuf.n >= MAX_REQ_HDR && c.http_state == HTTP_S_REQ_HDR)
+                break;
+            if (c.tls.is_closed() || c.tls.is_error())
+                break;
+        }
+        if c.tls.is_open() {
+            http_try_dispatch(c);
+        } else if c.tls.has_net_out() {
+            if !flush_tls_net(c) {
+                c.dead = true;
+                return;
+            }
+        }
+        if eof || c.tls.is_closed() || c.tls.is_error() {
+            c.keep_alive = false;
+            if (c.http_state == HTTP_S_REQ_HDR && !conn_has_pending_out(c))
+                c.dead = true;
+            else if (!c.tls.is_open() && !c.tls.has_net_out())
+                c.dead = true;
+        }
+        return;
+    }
+
+    isize limit = if (c.http_state == HTTP_S_REQ_BODY) (o.max_body as isize +
+        4096) else MAX_REQ_HDR;
+    while c.inbuf.n < limit {
+        i64 r = read(c.fd, &tmp[0], sizeof(tmp) as i64);
+        if r > 0 {
+            c.inbuf.append(&tmp[0], r as isize);
+        } else if r == 0 {
+            eof = true;
+            break;
+        } else if r == -EAGAIN || r == -EINTR {
+            break;
+        } else {
+            c.dead = true;
+            return;
+        }
+    }
+    http_try_dispatch(c);
+    if eof {
+        c.keep_alive = false;
+        if (c.http_state == HTTP_S_REQ_HDR && !conn_has_pending_out(c))
+            c.dead = true;
+        else if (c.http_state == HTTP_S_REQ_BODY)
+            c.dead = true;
+    }
+}
+
+// --- Anonymous FTP Server ---
+
+fn ftp_reply(*Conn c, *u8 msg) {
+    c.outbuf.append_c(msg);
+}
+
+fn ftp_close_data(*Conn c) {
+    if c.peer != null {
+        c.peer.peer = null;
+        c.peer.dead = true;
+        c.peer = null;
+    }
+}
+
+fn ftp_open_pasv(*Conn c, bool extended) {
+    ftp_close_data(c);
+    u32 lip = g_bind_ip;
+    u16 lport = 0;
+    sock_local_addr(c.fd, &lip, &lport);
+    i64 lfd = tcp_listen_nb(lip, 0);
+    if lfd < 0 {
+        ftp_reply(c, "425 Cannot open passive connection.\r\n");
+        return;
+    }
+    u32 dip = lip;
+    u16 dport = 0;
+    if !sock_local_addr(lfd, &dip, &dport) {
+        close(lfd);
+        ftp_reply(c, "425 Cannot query passive address.\r\n");
+        return;
+    }
+    *Conn d = conn_new(ConnKind.FtpListen, lfd, false);
+    d.peer = c;
+    c.peer = d;
+    g_ev.add(d.fd, EV_READ, conn_tag(d, 0));
+
+    String msg;
+    if (extended)
+        fmt(&msg, "229 Entering Extended Passive Mode (|||%u|).\r\n", dport);
+    else
+        fmt(&msg, "227 Entering Passive Mode (%u,%u,%u,%u,%u,%u).\r\n", (dip >> 24) & 0xff,
+            (dip >> 16) & 0xff, (dip >> 8) & 0xff, dip & 0xff, (dport >> 8) & 0xff, dport & 0xff);
+    c.outbuf.append_str(msg.view());
+}
+
+fn ftp_cmd_list(*Conn c, Str arg) {
+    if c.peer == null {
+        ftp_reply(c, "425 Use PASV or EPSV first.\r\n");
+        return;
+    }
+    Str target = arg;
+    Str empty;
+    if (target.n > 0 && target.p[0] == '-')
+        target = empty;
+    String vpath, fs_path;
+    canonical_path(c.cwd.view(), target, false, &vpath);
+    build_fs_path(vpath.view(), &fs_path);
+
+    Stat st;
+    if stat(fs_path.c(), &st) != 0 {
+        ftp_reply(c, "550 Failed to open path.\r\n");
+        ftp_close_data(c);
+        return;
+    }
+
+    String list;
+    [11]u8 mbuf;
+    if st.is_dir() {
+        Vec<DirEnt> ents;
+        if !read_dir_sorted(fs_path.c(), &ents) {
+            ftp_reply(c, "550 Failed to list directory.\r\n");
+            ftp_close_data(c);
+            return;
+        }
+        for (isize i = 0; i < ents.len(); i += 1) {
+            *DirEnt e = ents.at(i);
+            format_mode(e.st.mode, &mbuf[0]);
+            fmt(&list, "%s 1 ftp ftp %u Jan 01 00:00 %s\r\n", &mbuf[0], e.st.size, e.name);
+        }
+        free_dirents(&ents);
+    } else {
+        format_mode(st.mode, &mbuf[0]);
+        Str vv = vpath.view();
+        isize sl = vv.rfind_byte('/');
+        Str base = vv;
+        if (sl >= 0)
+            base = vv.from(sl + 1);
+        fmt(&list, "%s 1 ftp ftp %u Jan 01 00:00 %s\r\n", &mbuf[0], st.size, base);
+    }
+
+    *Conn d = c.peer;
+    d.outbuf.clear();
+    d.out_off = 0;
+    d.outbuf.append_str(list.view());
+    d.ready = true;
+    conn_sync_ev(d);
+    ftp_reply(c, "150 Here comes the directory listing.\r\n");
+}
+
+fn ftp_cmd_retr(*Conn c, Str arg) {
+    if c.peer == null {
+        ftp_reply(c, "425 Use PASV or EPSV first.\r\n");
+        return;
+    }
+    String vpath, fs_path;
+    canonical_path(c.cwd.view(), arg, false, &vpath);
+    build_fs_path(vpath.view(), &fs_path);
+
+    Stat st;
+    if stat(fs_path.c(), &st) != 0 || !st.is_reg() {
+        ftp_reply(c, "550 Failed to open file.\r\n");
+        ftp_close_data(c);
+        return;
+    }
+    i64 fd = open(fs_path.c(), O_RDONLY, 0);
+    if fd < 0 {
+        ftp_reply(c, "550 Failed to open file.\r\n");
+        ftp_close_data(c);
+        return;
+    }
+    *Conn d = c.peer;
+    conn_close_file(d);
+    d.outbuf.clear();
+    d.out_off = 0;
+    d.file_fd = fd;
+    d.file_off = 0;
+    d.file_left = st.size as i64;
+    d.ready = true;
+    conn_sync_ev(d);
+    ftp_reply(c, "150 Opening data connection.\r\n");
+}
+
+fn ftp_handle_line(*Conn c, Str line) {
+    Str trimmed = line.strip_suffix('\r');
+    isize sp = trimmed.find_byte(' ', 0);
+    Str raw_cmd = trimmed;
+    Str arg;
+    if sp >= 0 {
+        raw_cmd = trimmed.slice(0, sp);
+        Str araw = trimmed.from(sp + 1);
+        arg = araw.trim();
+    }
+
+    String ucmd;
+    ucmd.append(raw_cmd);
+    ucmd.upper();
+    Str cmd = ucmd.view();
+
+    if (o.verbose)
+        fprintf(stderr, "ftp %.*s %.*s\n", cmd.n, cmd.p, arg.n, arg.p);
+
+    switch cmd {
+    case "USER":
+        ftp_reply(c, "331 Password required.\r\n");
+    case "PASS":
+        ftp_reply(c, "230 Login successful.\r\n");
+    case "SYST":
+        ftp_reply(c, "215 UNIX Type: L8\r\n");
+    case "FEAT":
+        ftp_reply(c, "211-Features:\r\n PASV\r\n EPSV\r\n SIZE\r\n211 End\r\n");
+    case "NOOP":
+        ftp_reply(c, "200 OK\r\n");
+    case "QUIT":
+        ftp_reply(c, "221 Goodbye.\r\n");
+        c.close_after_send = true;
+    case "PWD", "XPWD":
+        String msg;
+        fmt(&msg, "257 \"%s\"\r\n", c.cwd.view());
+        c.outbuf.append_str(msg.view());
+    case "CWD":
+        String vpath, fs_path;
+        canonical_path(c.cwd.view(), arg, false, &vpath);
+        build_fs_path(vpath.view(), &fs_path);
+        Stat st;
+        if stat(fs_path.c(), &st) == 0 && st.is_dir() {
+            c.cwd.clear();
+            c.cwd.append_str(vpath.view());
+            ftp_reply(c, "250 Directory successfully changed.\r\n");
+        } else {
+            ftp_reply(c, "550 Failed to change directory.\r\n");
+        }
+    case "CDUP":
+        String vpath, fs_path;
+        Str dotdot("..");
+        canonical_path(c.cwd.view(), dotdot, false, &vpath);
+        build_fs_path(vpath.view(), &fs_path);
+        c.cwd.clear();
+        c.cwd.append_str(vpath.view());
+        ftp_reply(c, "250 Directory successfully changed.\r\n");
+    case "TYPE":
+        if (arg.n > 0 && (arg.p[0] == 'I' || arg.p[0] == 'i' || arg.p[0] == 'A' || arg.p[0] == 'a'))
+            ftp_reply(c, "200 Type set.\r\n");
+        else
+            ftp_reply(c, "504 Command not implemented for that parameter.\r\n");
+    case "SIZE":
+        String vpath, fs_path;
+        canonical_path(c.cwd.view(), arg, false, &vpath);
+        build_fs_path(vpath.view(), &fs_path);
+        Stat st;
+        if stat(fs_path.c(), &st) == 0 && st.is_reg() {
+            String msg;
+            fmt(&msg, "213 %u\r\n", st.size);
+            c.outbuf.append_str(msg.view());
+        } else {
+            ftp_reply(c, "550 Could not get file size.\r\n");
+        }
+    case "PASV":
+        ftp_open_pasv(c, false);
+    case "EPSV":
+        ftp_open_pasv(c, true);
+    case "LIST":
+        ftp_cmd_list(c, arg);
+    case "RETR":
+        ftp_cmd_retr(c, arg);
+    default:
+        ftp_reply(c, "502 Command not implemented.\r\n");
+    }
+}
+
+fn ftp_ctrl_on_write(*Conn c) {
+    while c.out_off < c.outbuf.n {
+        i64 r = send_nosig(c.fd, &c.outbuf.p[c.out_off], c.outbuf.n - c.out_off);
+        if r > 0 {
+            c.out_off += r as isize;
+        } else if r == -EAGAIN || r == -EINTR {
+            return;
+        } else {
+            c.dead = true;
+            return;
+        }
+    }
+    c.outbuf.clear();
+    c.out_off = 0;
+    if (c.close_after_send)
+        c.dead = true;
+}
+
+fn ftp_ctrl_on_read(*Conn c) {
+    [1024]u8 tmp;
+    bool eof = false;
+    while c.inbuf.n < MAX_FTP_LINE {
+        i64 r = read(c.fd, &tmp[0], sizeof(tmp) as i64);
+        if r > 0 {
+            c.inbuf.append(&tmp[0], r as isize);
+        } else if r == 0 {
+            eof = true;
+            break;
+        } else if r == -EAGAIN || r == -EINTR {
+            break;
+        } else {
+            c.dead = true;
+            return;
+        }
+    }
+    while !c.dead && !c.close_after_send {
+        Str iv = c.inbuf.view();
+        isize nl = iv.find_byte('\n', 0);
+        if (nl < 0)
+            break;
+        String line(c.inbuf.p, nl);
+        c.inbuf.consume(nl + 1);
+        ftp_handle_line(c, line.view());
+    }
+    if (eof)
+        c.close_after_send = true;
+    if (c.inbuf.n >= MAX_FTP_LINE)
+        c.dead = true;
+    if (!c.dead && c.out_off < c.outbuf.n)
+        ftp_ctrl_on_write(c);
+    if (eof && !c.dead && c.out_off == c.outbuf.n)
+        c.dead = true;
+}
+
+fn ftp_listen_on_read(*Conn d) {
+    i64 cfd = accept_nb(d.fd);
+    if (cfd < 0)
+        return;
+    g_ev.del(d.fd);
+    close(d.fd);
+    d.fd = cfd;
+    d.kind = ConnKind.FtpData;
+    g_ev.add(d.fd, if (d.ready) EV_WRITE else 0, conn_tag(d, 0));
+}
+
+fn ftp_data_on_write(*Conn d) {
+    if !flush_stream(d) {
+        if d.peer != null {
+            ftp_reply(d.peer, "426 Failure writing network stream.\r\n");
+            conn_sync_ev(d.peer);
+            d.peer.peer = null;
+            d.peer = null;
+        }
+        d.dead = true;
+        return;
+    }
+    if d.out_off == d.outbuf.n && d.file_left == 0 {
+        conn_close_file(d);
+        if d.peer != null {
+            ftp_reply(d.peer, "226 Transfer complete.\r\n");
+            conn_sync_ev(d.peer);
+            d.peer.peer = null;
+            d.peer = null;
+        }
+        d.dead = true;
+    }
+}
+
+fn accept_all(i64 lfd, ConnKind kind, bool is_tls) {
+    while true {
+        i64 cfd = accept_nb(lfd);
+        if (cfd < 0)
+            break;
+        *Conn c = conn_new(kind, cfd, is_tls);
+        if kind == ConnKind.FtpCtrl {
+            c.cwd.append_c("/");
+            ftp_reply(c, "220 webling FTP ready\r\n");
+        }
+        g_ev.add(c.fd, EV_READ, conn_tag(c, 0));
+        conn_sync_ev(c);
+    }
+}
+
+fn reap_children() {
+    while true {
+        i32 st = 0;
+        i64 pid = waitpid(-1, &st, WNOHANG);
+        if (pid <= 0)
+            break;
+        for (isize i = 0; i < g_conns.len(); i += 1) {
+            *Conn c = g_conns.data()[i];
+            if (c.cgi_pid == pid)
+                c.cgi_pid = -1;
+        }
+    }
+}
+
+fn reap_dead() {
+    isize i = 0;
+    while i < g_conns.len() {
+        *Conn c = g_conns.data()[i];
+        if c.dead {
+            conn_destroy(c);
+            *Conn last = g_conns.pop();
+            if (i < g_conns.len())
+                g_conns.data()[i] = last;
+        } else {
+            conn_sync_ev(c);
+            i += 1;
+        }
+    }
+}
+
+pub fn isize main(isize argc, **u8 argv) {
+    Args a("webling", "[OPTION]... [DIR]",
+        "Async HTTP/1.1, HTTPS (TLS 1.3), CGI/1.1, and anonymous FTP server.", &OPTS[0],
+        countof(OPTS));
+    a.parse(argc, argv);
+
+    if (a.operands > 1)
+        usage_error("too many operands");
+    if (a.operands == 1)
+        o.dir = a.operand(0);
+    if (o.no_ftp)
+        o.ftp_port = 0;
+    if (o.port < 0 || o.port > 65535)
+        usage_error("invalid HTTP port: %d", o.port);
+    if (o.tls_port < 0 || o.tls_port > 65535)
+        usage_error("invalid TLS port: %d", o.tls_port);
+    if (o.ftp_port < 0 || o.ftp_port > 65535)
+        usage_error("invalid FTP port: %d", o.ftp_port);
+    if (o.max_body < 0)
+        usage_error("invalid max body size: %d", o.max_body);
+    if (o.port == 0 && o.tls_port == 0 && o.ftp_port == 0)
+        usage_error("nothing to serve (HTTP, HTTPS, and FTP all disabled)");
+    if ((o.cert != null) != (o.key != null))
+        usage_error("--cert and --key must be specified together");
+    if (!is_dir(o.dir))
+        fail("cannot open directory '%s'", o.dir);
+    Str ip_str(o.ip);
+    if (!resolve_ipv4(ip_str, &g_bind_ip))
+        fail("invalid bind address '%s'", o.ip);
+    g_root = o.dir;
+
+    String cgi_canon;
+    if o.cgi_dir != null && o.cgi_dir[0] != 0 {
+        if (!canonical_path(Str("/"), Str(o.cgi_dir), true, &cgi_canon))
+            usage_error("invalid --cgi-dir '%s'", o.cgi_dir);
+        g_cgi_prefix = cgi_canon.c();
+        g_cgi_prefix_len = cgi_canon.len();
+    }
+
+    TlsServerCtx tls_ctx;
+    if o.tls_port > 0 {
+        if o.cert != null {
+            if (!tls_ctx.load_pem_files(o.cert, o.key))
+                fail("cannot load TLS certificate/key '%s' / '%s'", o.cert, o.key);
+        } else if !tls_ctx.generate_self_signed("localhost") {
+            fail("cannot generate ephemeral TLS certificate");
+        }
+        g_tls_ctx = &tls_ctx;
+    }
+
+    Vec<*Conn> conns;
+    g_conns = &conns;
+    EventLoop ev(!o.no_uring);
+    g_ev = &ev;
+
+    signal_ignore(SIGPIPE);
+
+    if o.port > 0 {
+        g_http_lfd = tcp_listen_nb(g_bind_ip, o.port as u16);
+        if (g_http_lfd < 0)
+            fail("cannot listen on %s:%d: %s", o.ip, o.port, strerror(g_http_lfd));
+        g_ev.add(g_http_lfd, EV_READ, TAG_HTTP_LISTEN);
+    }
+    if o.tls_port > 0 {
+        g_tls_lfd = tcp_listen_nb(g_bind_ip, o.tls_port as u16);
+        if (g_tls_lfd < 0)
+            fail("cannot listen on %s:%d: %s", o.ip, o.tls_port, strerror(g_tls_lfd));
+        g_ev.add(g_tls_lfd, EV_READ, TAG_TLS_LISTEN);
+    }
+    if o.ftp_port > 0 {
+        g_ftp_lfd = tcp_listen_nb(g_bind_ip, o.ftp_port as u16);
+        if (g_ftp_lfd < 0)
+            fail("cannot listen on %s:%d: %s", o.ip, o.ftp_port, strerror(g_ftp_lfd));
+        g_ev.add(g_ftp_lfd, EV_READ, TAG_FTP_LISTEN);
+    }
+
+    if (o.verbose)
+        fprintf(stderr, "webling: backend=%s root=%s\n", g_ev.backend_name(), g_root);
+
+    [128]EvReady ready;
+    while true {
+        bool has_cgi = false;
+        for (isize i = 0; i < g_conns.len(); i += 1) {
+            if g_conns.data()[i].cgi_pid > 0 {
+                has_cgi = true;
+                break;
+            }
+        }
+        i64 timeout_ms = if (has_cgi) 50 else -1;
+        i64 nr = g_ev.wait(&ready[0], countof(ready), timeout_ms);
+        if nr < 0 {
+            if nr == -EINTR {
+                reap_children();
+                continue;
+            }
+            break;
+        }
+
+        for (isize i = 0; i < nr as isize; i += 1) {
+            u64 tag = ready[i].tag;
+            u16 rev = ready[i].events;
+            if tag == TAG_HTTP_LISTEN {
+                if ((rev & EV_READ) != 0)
+                    accept_all(g_http_lfd, ConnKind.Http, false);
+                continue;
+            }
+            if tag == TAG_TLS_LISTEN {
+                if ((rev & EV_READ) != 0)
+                    accept_all(g_tls_lfd, ConnKind.Http, true);
+                continue;
+            }
+            if tag == TAG_FTP_LISTEN {
+                if ((rev & EV_READ) != 0)
+                    accept_all(g_ftp_lfd, ConnKind.FtpCtrl, false);
+                continue;
+            }
+            if (tag < TAG_CONN_BASE)
+                continue;
+            u64 rel = tag - TAG_CONN_BASE;
+            u64 cid = rel / 4;
+            u64 sub = rel & 3;
+            *Conn c = find_conn_by_id(cid);
+            if (c == null || c.dead)
+                continue;
+
+            if sub == 1 {
+                // CGI stdin pipe writable
+                if ((rev & (EV_ERR | EV_HUP)) != 0)
+                    conn_close_cgi_in(c);
+                else if ((rev & EV_WRITE) != 0)
+                    cgi_on_stdin_write(c);
+                continue;
+            }
+            if sub == 2 {
+                // CGI stdout pipe readable/HUP
+                if (rev & (EV_READ | EV_HUP | EV_ERR)) != 0 {
+                    cgi_on_stdout_read(c);
+                    if (!c.dead && conn_has_pending_out(c))
+                        http_on_write(c);
+                }
+                continue;
+            }
+
+            if (rev & EV_ERR) != 0 {
+                c.dead = true;
+                continue;
+            }
+            switch c.kind {
+            case ConnKind.Http:
+                if ((rev & EV_READ) != 0 || ((rev & EV_HUP) != 0 && !conn_has_pending_out(c)))
+                    http_on_read(c);
+                if (!c.dead && (rev & EV_WRITE) != 0)
+                    http_on_write(c);
+            case ConnKind.FtpCtrl:
+                if ((rev & (EV_READ | EV_HUP)) != 0)
+                    ftp_ctrl_on_read(c);
+                if (!c.dead && (rev & EV_WRITE) != 0)
+                    ftp_ctrl_on_write(c);
+            case ConnKind.FtpListen:
+                if ((rev & EV_READ) != 0)
+                    ftp_listen_on_read(c);
+            case ConnKind.FtpData:
+                if ((rev & EV_HUP) != 0)
+                    c.dead = true;
+                else if ((rev & EV_WRITE) != 0)
+                    ftp_data_on_write(c);
+            }
+        }
+        reap_children();
+        reap_dead();
+    }
+
+    0
+}

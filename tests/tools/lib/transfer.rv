@@ -1202,26 +1202,40 @@ fn isize run_http(*Url url, *Config cfg) {
             return 7;
         }
 
-        TlsConn tls_conn;
+        TlsConn tls_conn, tls13_conn;
         *TlsConn tls = null;
         if is_tls {
             tls_conn.alpn_h2 = !cfg.http11;
             tls_conn.insecure = cfg.insecure;
-            if !tls_connect(sock, url.host.view(), &tls_conn) {
-                if (!cfg.quiet())
-                    fprintf(stderr, "rurl: TLS handshake failed: %s\n",
-                        if (tls_conn.err != null) tls_conn.err else "unknown error");
+            if tls_connect(sock, url.host.view(), &tls_conn) {
+                tls = &tls_conn;
+            } else {
                 close(sock);
-                return 35;
+                sock = tcp_connect(ip, url.port);
+                if sock < 0 {
+                    if (!cfg.quiet())
+                        fprintf(stderr, "rurl: TLS handshake failed: %s\n",
+                            if (tls_conn.err != null) tls_conn.err else "unknown error");
+                    return 35;
+                }
+                tls13_conn.alpn_h2 = !cfg.http11;
+                tls13_conn.insecure = cfg.insecure;
+                if !tls13_connect(sock, url.host.view(), &tls13_conn) {
+                    if (!cfg.quiet())
+                        fprintf(stderr, "rurl: TLS handshake failed: %s\n",
+                            if (tls13_conn.err != null) tls13_conn.err else "unknown error");
+                    close(sock);
+                    return 35;
+                }
+                tls = &tls13_conn;
             }
-            tls = &tls_conn;
-            if cfg.verbose && tls_conn.alpn_len > 0 {
-                Str alpn = tls_conn.alpn();
+            if cfg.verbose && tls.alpn_len > 0 {
+                Str alpn = tls.alpn();
                 fprintf(stderr, "* ALPN: server accepted %.*s\n", alpn.n, alpn.p);
             }
         }
 
-        bool use_h2 = !cfg.http11 && (cfg.http2_prior || (is_tls && tls_conn.is_h2()));
+        bool use_h2 = !cfg.http11 && (cfg.http2_prior || (is_tls && tls.is_h2()));
         if use_h2 {
             bool default_port = (is_tls && url.port == 443) || (!is_tls && url.port == 80);
             String auth, cl_hdr, range_hdr;

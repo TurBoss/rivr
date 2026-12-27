@@ -572,7 +572,7 @@ writable directory on each filesystem in turn.
   `losetup -d /dev/loop0` to detach it after closing the device.
   `-o` sets a byte offset. The file size must fit the 32-bit krnl
   file metadata interface.
-- `gatling` uses nonblocking TCP through `kFileStatus`. A nonblocking
+- `webling` uses nonblocking TCP through `kFileStatus`. A nonblocking
   listener returns `EAGAIN` when no connection is queued, so the same
   event loop can continue serving open connections.
 
