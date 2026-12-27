@@ -132,6 +132,38 @@ pub fn i64 loop_attach(*u8 dev, *u8 file, i64 ffd, i64 offset, bool ro) {
     write_loop_ctl(cmd.view())
 }
 
+// Mount a regular file via loop-srv: when no explicit loop_dev is requested, hand off to
+// init's volume mount so umount automatically detaches the loop device.
+pub fn i64 mount_loop(*u8 src, *u8 tgt, *u8 fstype, u64 flags, *u8 data, *u8 loop_dev, i64 offset) {
+    if (offset < 0)
+        return -22;
+    if loop_dev == null {
+        String opts;
+        opts.append("loop");
+        if offset > 0 {
+            opts.append(",offset=");
+            opts.append(offset);
+        }
+        if data != null && data[0] != 0 {
+            opts.push(',');
+            opts.append(data);
+        }
+        return mount(src, tgt, fstype, flags, opts.c());
+    }
+    bool ro = (flags & MS_RDONLY) != 0;
+    i64 ffd = open(src, if (ro) O_RDONLY else O_RDWR);
+    if (ffd < 0)
+        return ffd;
+    i64 r = loop_attach(loop_dev, src, ffd, offset, ro);
+    close(ffd);
+    if (r < 0)
+        return r;
+    r = mount(loop_dev, tgt, fstype, flags, data);
+    if (r < 0)
+        loop_detach(loop_dev);
+    r
+}
+
 // Only a definite negative permits repair. /dev/loop.ino lists the backing
 // file inodes held open by loop-srv, independent of renames.
 pub fn bool loop_backing(i64 image) {

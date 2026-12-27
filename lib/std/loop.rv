@@ -14,6 +14,7 @@ const u64 LOOP_CLR_FD = 0x4c01;
 const u64 LOOP_SET_STATUS64 = 0x4c04;
 const u64 LOOP_CTL_GET_FREE = 0x4c82;
 const u32 LO_FLAGS_READ_ONLY = 1;
+const u32 LO_FLAGS_AUTOCLEAR = 4;
 
 struct LoopInfo64 {
     u64 lo_device, lo_inode, lo_rdevice, lo_offset, lo_sizelimit;
@@ -91,6 +92,63 @@ pub fn i64 loop_attach(*u8 dev, *u8 file, i64 ffd, i64 offset, bool ro) {
         }
     }
     0
+}
+
+// Attach file to a free (or specified) loop device with LO_FLAGS_AUTOCLEAR and mount it.
+pub fn i64 mount_loop(*u8 src, *u8 tgt, *u8 fstype, u64 flags, *u8 data, *u8 loop_dev, i64 offset) {
+    if (offset < 0)
+        return -EINVAL;
+    bool ro = (flags & MS_RDONLY) != 0;
+    i64 ffd = open(src, if (ro) O_RDONLY else O_RDWR);
+    if ffd < 0 && !ro && (ffd == -EACCES || ffd == -EROFS) {
+        ro = true;
+        flags |= MS_RDONLY;
+        ffd = open(src, O_RDONLY);
+    }
+    if (ffd < 0)
+        return ffd;
+    defer close(ffd);
+
+    [32]u8 dev_buf;
+    *u8 dev = loop_dev;
+    if dev == null {
+        i64 ctl = open("/dev/loop-control", O_RDWR);
+        if (ctl < 0)
+            return ctl;
+        i64 n = ioctl(ctl, LOOP_CTL_GET_FREE, null);
+        close(ctl);
+        if (n < 0)
+            return n;
+        snprintf(&dev_buf[0], sizeof(dev_buf), "/dev/loop%d", n);
+        dev = &dev_buf[0];
+    }
+
+    i64 lfd = open(dev, if (ro) O_RDONLY else O_RDWR);
+    if (lfd < 0)
+        return lfd;
+    defer close(lfd);
+    i64 r = ioctl(lfd, LOOP_SET_FD, ffd as usize as *u8);
+    if (r < 0)
+        return r;
+
+    LoopInfo64 info;
+    mem_set(&info as *u8, 0, sizeof(info));
+    info.lo_offset = offset as u64;
+    info.lo_flags = LO_FLAGS_AUTOCLEAR | (if (ro) LO_FLAGS_READ_ONLY else 0);
+    isize nlen = strlen(src) as isize;
+    if (nlen > 63)
+        nlen = 63;
+    mem_copy(&info.lo_file_name[0], src, nlen);
+    r = ioctl(lfd, LOOP_SET_STATUS64, &info as *u8);
+    if r < 0 {
+        ioctl(lfd, LOOP_CLR_FD, null);
+        return r;
+    }
+
+    r = mount(dev, tgt, fstype, flags, data);
+    if (r < 0)
+        ioctl(lfd, LOOP_CLR_FD, null);
+    r
 }
 
 // O_EXCL protects block devices. For regular images check visible loop associations too.

@@ -213,7 +213,8 @@ fn bool service_word(*u8 word) {
 }
 
 // init owns filesystem services. Send a single command and wait for its reply.
-fn i64 volume_command(*u8 src, *u8 tgt, *u8 fstype, bool rw) {
+fn i64 volume_command(*u8 src, *u8 tgt, *u8 fstype, bool rw, bool want_loop = false,
+        i64 offset = 0) {
     String path, cmd;
     i64 r = resolve_path(tgt, &path, true);
     if (r < 0)
@@ -233,6 +234,14 @@ fn i64 volume_command(*u8 src, *u8 tgt, *u8 fstype, bool rw) {
             cmd.append(fstype);
             cmd.push(' ');
         }
+        if want_loop || offset > 0 {
+            cmd.append("-o loop");
+            if offset > 0 {
+                cmd.append(",offset=");
+                cmd.append(offset);
+            }
+            cmd.push(' ');
+        }
         cmd.append(src);
         cmd.push(' ');
     } else {
@@ -250,6 +259,35 @@ fn i64 volume_command(*u8 src, *u8 tgt, *u8 fstype, bool rw) {
     defer krnl_close(fd);
     r = krnl_write(fd, cmd.c(), cmd.len() as i64);
     if (r < 0) r else if (r == cmd.len() as i64) 0 else -5
+}
+
+fn bool parse_loop_data(*u8 data, *bool want_loop, *i64 offset) {
+    if (data == null || data[0] == 0)
+        return true;
+    Str s(data);
+    isize pos = 0;
+    while pos <= s.n {
+        isize sep = s.find_byte(',', pos);
+        isize end = if (sep < 0) s.n else sep;
+        Str t = s.slice(pos, end);
+        if t.n > 0 {
+            if t.eq(Str("loop")) {
+                *want_loop = true;
+            } else if t.starts_with(Str("offset=")) {
+                i64 v, bool ok = t.from(7).to_i64();
+                if (!ok || v < 0)
+                    return false;
+                *want_loop = true;
+                *offset = v;
+            } else {
+                return false;
+            }
+        }
+        if (sep < 0)
+            break;
+        pos = sep + 1;
+    }
+    true
 }
 
 pub fn i64 mount(*u8 src, *u8 tgt, *u8 fstype, u64 flags, *u8 data) {
@@ -323,16 +361,37 @@ pub fn i64 mount(*u8 src, *u8 tgt, *u8 fstype, u64 flags, *u8 data) {
     }
     if (src == null || src[0] == 0 || tgt[0] == 0)
         return -22;
-    if (data != null)
+    bool want_loop = false;
+    i64 loop_offset = 0;
+    if (!parse_loop_data(data, &want_loop, &loop_offset))
         return -ENOSYS;
-    if (flags == MS_BIND && fstype == null)
+    if (flags == MS_BIND && fstype == null && !want_loop)
         return bind_mount(src, tgt);
     if ((flags & ~MS_RDONLY) != 0)
         return -ENOSYS;
     Str device(src);
-    if (device.starts_with(Str("/dev/")) || device.starts_with(Str("UUID=")) ||
-            device.starts_with(Str("PARTUUID=")) || device.starts_with(Str("LABEL=")))
+    if (!want_loop && (device.starts_with(Str("/dev/")) || device.starts_with(Str("UUID=")) ||
+            device.starts_with(Str("PARTUUID=")) || device.starts_with(Str("LABEL="))))
         return volume_command(src, tgt, fstype, (flags & MS_RDONLY) == 0);
+
+    // Regular image file: auto-attach via init/loop-srv (and auto-detach on umount).
+    KrnlStatInfo st;
+    i64 sr = KRNL_ERR_AGAIN;
+    while (sr == KRNL_ERR_AGAIN)
+        sr = krnl_ring_call(KRNL_OP_STAT, 0, src as usize as u64, krnl_cstrlen(src), 0, 0,
+            (&st) as usize as u64);
+    if want_loop || (sr == 0 && st.kind == 1) {
+        if (sr < 0)
+            return krnl_errno(sr);
+        if (st.kind != 1)
+            return -22;
+        String src_abs;
+        i64 rr = resolve_path(src, &src_abs, false);
+        if (rr < 0)
+            return rr;
+        return volume_command(src_abs.c(), tgt, fstype, (flags & MS_RDONLY) == 0, true,
+            loop_offset);
+    }
     if (fstype == null && flags == 0) bind_mount(src, tgt) else -ENOSYS
 }
 

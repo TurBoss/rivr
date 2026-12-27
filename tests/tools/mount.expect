@@ -11,6 +11,13 @@ E: Try 'mount --help' for more information.
 == unpriv mount
 -- exit 1
 err_ok
+== bad offset
+-- exit 1
+E: mount: invalid mount options: loop,offset=nope
+E: Try 'mount --help' for more information.
+== unpriv auto-loop
+-- exit 1
+err_ok
 == -x
 -- exit 1
 E: mount: invalid option -- 'x'

@@ -33,6 +33,17 @@ $PROG -t tmpfs -o ro,noexec,nosuid,nodev,size=1m none $d/mnt > $d/out 2> $d/err
 echo "-- exit $?"
 grep -q '^mount: mounting none on .* failed: ' $d/err && echo "err_ok"
 
+printf '== bad offset\n'
+$PROG -o loop,offset=nope /dev/null $d/mnt > $d/out 2> $d/err
+echo "-- exit $?"
+sed 's/^/E: /' $d/err
+
+printf '== unpriv auto-loop\n'
+printf 'dummy' > $d/img
+$PROG -o ro,offset=1M $d/img $d/mnt > $d/out 2> $d/err
+echo "-- exit $?"
+grep -q '^mount: mounting .*img on .* failed: ' $d/err && echo "err_ok"
+
 printf '== -x\n'
 $PROG -x > $d/out 2> $d/err
 echo "-- exit $?"
