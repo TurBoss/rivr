@@ -530,8 +530,9 @@ struct GcHeap {
   std::vector<NativeHandle> nativeHandles;
   std::vector<JHeader*> weakRefs;
   std::unordered_map<std::string, JHeader*> internedStrings;
+  static constexpr size_t kMinGcThreshold = 8 * 1024 * 1024;
   size_t bytesSinceGc = 0;
-  size_t gcThreshold = 32 * 1024 * 1024;
+  size_t gcThreshold = kMinGcThreshold;
   size_t totalAllocBytes = 0;
   size_t gcRuns = 0;
   bool gcEnabled = true;
@@ -581,6 +582,7 @@ struct GcHeap {
 
   SlabHeader* acquireSlab(uint32_t sc) {
     SlabHeader* sh = nullptr;
+    bool fresh = false;
     if (!emptySlabs.empty()) {
       sh = emptySlabs.back();
       emptySlabs.pop_back();
@@ -591,14 +593,17 @@ struct GcHeap {
       sh = (SlabHeader*)mem;
       auto it = std::lower_bound(slabs.begin(), slabs.end(), sh);
       slabs.insert(it, sh);
+      fresh = true;
     }
     sh->sizeClass = sc;
     sh->slotSize = sc << 4;
     sh->capacity = (uint32_t)((kSlabSize - kSlabDataOff) / sh->slotSize);
     sh->bump = 0;
     sh->invSlotMul = (0x100000000ULL + sh->slotSize - 1) / sh->slotSize;
-    memset(sh->allocBits, 0, sizeof(sh->allocBits));
-    memset(sh->markBits, 0, sizeof(sh->markBits));
+    if (fresh) {
+      memset(sh->allocBits, 0, sizeof(sh->allocBits));
+      memset(sh->markBits, 0, sizeof(sh->markBits));
+    }
     return sh;
   }
 
@@ -653,9 +658,10 @@ struct GcHeap {
       if (gcEnabled && bytesSinceGc >= gcThreshold)
         collect();
       SizeClass& c = classes[sc];
+      size_t slabBudget = std::max<size_t>(128, (gcThreshold / kSlabSize) * 3 / 2);
       if (c.activeSlab && c.activeSlab->bump < c.activeSlab->capacity) {
         installBumpSlab(sc, c.activeSlab);
-      } else if (!emptySlabs.empty() || slabs.size() < 768 || !c.freeHead) {
+      } else if (!emptySlabs.empty() || slabs.size() < slabBudget || !c.freeHead) {
         installBumpSlab(sc, acquireSlab(sc));
       } else {
         FreeNode* fn = c.freeHead;
@@ -790,7 +796,7 @@ struct GcHeap {
     }
     internedStrings.clear();
     bytesSinceGc = 0;
-    gcThreshold = 32 * 1024 * 1024;
+    gcThreshold = kMinGcThreshold;
     totalAllocBytes = 0;
     gcRuns = 0;
     gSystemOut = nullptr;
@@ -3770,7 +3776,7 @@ __attribute__((noinline)) void GcHeap::collect() {
   }
   emptySlabs.clear();
 
-  size_t maxCachedEmpty = std::max<size_t>(512, gcThreshold / kSlabSize + 64);
+  size_t maxCachedEmpty = std::max<size_t>(64, gcThreshold / kSlabSize + 16);
   std::vector<SlabHeader*> keptSlabs;
   keptSlabs.reserve(slabs.size());
   for (SlabHeader* sh : slabs) {
@@ -3840,7 +3846,7 @@ __attribute__((noinline)) void GcHeap::collect() {
       free(largeObjs[i].ptr);
   largeObjs.resize(writeIdx);
 
-  gcThreshold = std::max<size_t>(32 * 1024 * 1024, liveBytes * 3);
+  gcThreshold = std::max<size_t>(kMinGcThreshold, liveBytes * 4);
 }
 
 // --- Allocation & Runtime Object Helpers ---
@@ -5746,13 +5752,53 @@ static void* jvmArraysCopyOf(void* arr, int32_t newLen) {
     memcpy(dst + 1, h + 1, (size_t)copyN * esz);
   return dst;
 }
+static void radixSortI32(int32_t* p, size_t n) {
+  if (n < 256) {
+    std::sort(p, p + n);
+    return;
+  }
+  uint32_t hist[4][256] = {};
+  for (size_t i = 0; i < n; i++) {
+    uint32_t u = (uint32_t)p[i];
+    hist[0][u & 0xffu]++;
+    hist[1][(u >> 8) & 0xffu]++;
+    hist[2][(u >> 16) & 0xffu]++;
+    hist[3][(u >> 24) ^ 0x80u]++;
+  }
+  std::vector<int32_t> tmp(n);
+  int32_t *src = p, *dst = tmp.data();
+  for (int pass = 0; pass < 4; pass++) {
+    uint32_t* h = hist[pass];
+    uint32_t shift = (uint32_t)pass * 8u;
+    uint32_t xorM = pass == 3 ? 0x80u : 0u;
+    uint32_t b0 = (((uint32_t)src[0] >> shift) & 0xffu) ^ xorM;
+    if (h[b0] == n)
+      continue;
+    uint32_t sum = 0;
+    for (int b = 0; b < 256; b++) {
+      uint32_t c = h[b];
+      h[b] = sum;
+      sum += c;
+    }
+    for (size_t i = 0; i < n; i++) {
+      uint32_t idx = (((uint32_t)src[i] >> shift) & 0xffu) ^ xorM;
+      dst[h[idx]++] = src[i];
+    }
+    std::swap(src, dst);
+  }
+  if (src != p)
+    memcpy(p, src, n * sizeof(int32_t));
+}
 template <typename T>
 static void jvmArraysSort(void* arr) {
   if (!arr)
     jvmThrowNew("java/lang/NullPointerException", "");
   JHeader* h = (JHeader*)arr;
   T* p = (T*)(h + 1);
-  std::sort(p, p + h->len);
+  if constexpr (std::is_same_v<T, int32_t>)
+    radixSortI32(p, (size_t)h->len);
+  else
+    std::sort(p, p + h->len);
 }
 template <typename T>
 static void jvmArraysSortRange(void* arr, int32_t from, int32_t to) {
@@ -5762,7 +5808,10 @@ static void jvmArraysSortRange(void* arr, int32_t from, int32_t to) {
   if (from < 0 || to > h->len || from > to)
     jvmThrowNew("java/lang/ArrayIndexOutOfBoundsException", "sort");
   T* p = (T*)(h + 1);
-  std::sort(p + from, p + to);
+  if constexpr (std::is_same_v<T, int32_t>)
+    radixSortI32(p + from, (size_t)(to - from));
+  else
+    std::sort(p + from, p + to);
 }
 static int32_t jvmArraysEquals(void* a, void* b) {
   if (a == b)
@@ -27209,7 +27258,14 @@ struct JvmJit {
   static constexpr u8 kTcHmSize = 15;
   static constexpr u8 kTcItrArr = 16;
   static constexpr u8 kTcItrLen = 17;
+  static constexpr u8 kTcHmUsed = 18;
+  static constexpr u8 kTcBbHb = 19;
+  static constexpr u8 kTcBbPos = 20;
+  static constexpr u8 kTcBbLim = 21;
+  static constexpr u8 kTcBbOff = 22;
+  static constexpr u8 kTcBbBe = 23;
   static constexpr u8 kTcBump = 33;
+  u32 nUserFuncs = 0;
   static constexpr u8 kTcArrLen = 34;
   static constexpr u8 kTcCls = 35;
   static constexpr u8 kTcAlData = 36;
@@ -29344,9 +29400,13 @@ struct JvmJit {
       }
     }
 
-    // 3e. Forward CFG/Dominator-Tree Non-Null Propagation per basic block (sound across branches, loops, & try/catch).
+    // 3e. Forward CFG/Dominator-Tree Non-Null & Exact-Class Propagation per basic block (sound across branches, loops, & try/catch).
     size_t nLocSlots = (size_t)m.maxLocals + 2;
+    JClass* const kClsBot = (JClass*)(uintptr_t)1;
     std::vector<std::vector<uint8_t>> blkEntryNN(nBlk, locAlwaysNonNull);
+    std::vector<std::vector<JClass*>> blkEntryCls(nBlk, std::vector<JClass*>(nLocSlots, kClsBot));
+    if (!m.isStatic && !cls.isInterface && !cls.isAbstract && !rt.hasConcreteSubclass(&cls))
+      blkEntryCls[0][0] = &cls;
     if (!cfgSucc.empty()) {
       std::vector<uint8_t> isCatchTarget(nBlk, 0);
       if (hasTry)
@@ -29366,17 +29426,21 @@ struct JvmJit {
         size_t bi = q.back();
         q.pop_back();
         std::vector<uint8_t> curNN = blkEntryNN[bi];
+        std::vector<JClass*> curCls = blkEntryCls[bi];
         struct StkNN {
           uint8_t nn = 0;
           int32_t loc = -1;
           bool cat2 = false;
+          JClass* cls = nullptr;
         };
         std::vector<StkNN> sstk(entryStk[bi].size());
-        for (size_t si = 0; si < entryStk[bi].size(); si++)
+        for (size_t si = 0; si < entryStk[bi].size(); si++) {
           sstk[si].cat2 = isCat2(entryStk[bi][si]);
+          sstk[si].cls = kClsBot;
+        }
         auto sPop = [&]() -> StkNN {
           if (sstk.empty())
-            return {};
+            return {0, -1, false, kClsBot};
           StkNN v = sstk.back();
           sstk.pop_back();
           return v;
@@ -29395,43 +29459,51 @@ struct JvmJit {
           if (op == 0x19 || (op >= 0x2a && op <= 0x2d) || (op == 0xc4 && code[pc + 1] == 0x19)) {
             size_t loc = op == 0x19 ? code[pc + 1] : (op == 0xc4 ? rdU2(code, pc + 2) : (size_t)(op - 0x2a));
             uint8_t nn = loc < curNN.size() ? curNN[loc] : 0;
-            sstk.push_back({nn, (int32_t)loc, false});
+            JClass* ec = loc < curCls.size() ? curCls[loc] : kClsBot;
+            sstk.push_back({nn, (int32_t)loc, false, ec});
           } else if (op == 0x3a || (op >= 0x4b && op <= 0x4e) || (op == 0xc4 && code[pc + 1] == 0x3a)) {
             size_t dst = op == 0x3a ? code[pc + 1] : (op == 0xc4 ? rdU2(code, pc + 2) : (size_t)(op - 0x4b));
             StkNN v = sPop();
             for (StkNN& e : sstk)
               if (e.loc == (int32_t)dst)
                 e.loc = -1;
-            if (dst < curNN.size())
+            if (dst < curNN.size()) {
               curNN[dst] = v.nn;
-          } else if (op == 0xbb || op == 0xbc || op == 0xbd || op == 0xc5) {
+              curCls[dst] = v.cls ? v.cls : kClsBot;
+            }
+          } else if (op == 0xbb) {
+            JClass* tc = rt.resolveClass(cls.className(rdU2(code, pc + 1)));
+            sstk.push_back({1, -1, false, tc ? tc : kClsBot});
+          } else if (op == 0xbc || op == 0xbd || op == 0xc5) {
             if (op == 0xbc || op == 0xbd)
               sPop();
-            else if (op == 0xc5)
+            else
               for (uint8_t k = code[pc + 3]; k--;)
                 sPop();
-            sstk.push_back({1, -1, false});
+            sstk.push_back({1, -1, false, kClsBot});
           } else if (op == 0x12 || op == 0x13 || op == 0x14) {
             uint16_t ci = op == 0x12 ? code[pc + 1] : rdU2(code, pc + 1);
-            bool nn = ci < cls.cp.size() && (cls.cp[ci].tag == CP_String || cls.cp[ci].tag == CP_Class);
-            sstk.push_back({(uint8_t)(nn ? 1 : 0), -1, op == 0x14});
+            bool isS = ci < cls.cp.size() && cls.cp[ci].tag == CP_String;
+            bool isC = ci < cls.cp.size() && cls.cp[ci].tag == CP_Class;
+            sstk.push_back({(uint8_t)(isS || isC ? 1 : 0), -1, op == 0x14, isS ? rt.clsString : isC ? rt.clsClass
+                                                                                                    : kClsBot});
           } else if (op >= 0x2e && op <= 0x35) {
             sPop();
             markLocNN(sPop());
-            sstk.push_back({0, -1, isCat2(kArrElem[op - 0x2e].ty)});
+            sstk.push_back({0, -1, isCat2(kArrElem[op - 0x2e].ty), kClsBot});
           } else if (op >= 0x4f && op <= 0x56) {
             sPop();
             sPop();
             markLocNN(sPop());
           } else if (op == 0xbe) {
             markLocNN(sPop());
-            sstk.push_back({0, -1, false});
+            sstk.push_back({0, -1, false, kClsBot});
           } else if (op == 0xb4) {
             markLocNN(sPop());
             std::string cn, fn, fd;
             cls.memberRef(rdU2(code, pc + 1), cn, fn, fd);
             size_t fp = 0;
-            sstk.push_back({0, -1, isCat2(parseFieldType(fd, fp))});
+            sstk.push_back({0, -1, isCat2(parseFieldType(fd, fp)), kClsBot});
           } else if (op == 0xb5) {
             sPop();
             markLocNN(sPop());
@@ -29445,11 +29517,37 @@ struct JvmJit {
             parseMethodDesc(md, pty, rty);
             for (size_t k = pty.size(); k--;)
               sPop();
+            StkNN recv = (op != 0xb8) ? sPop() : StkNN{0, -1, false, kClsBot};
             if (op != 0xb8)
-              markLocNN(sPop());
+              markLocNN(recv);
             if (rty != JT_VOID) {
-              uint8_t retNN = (mn == "iterator" && (cn == "java/util/ArrayList" || cn == "java/util/HashSet")) ? 1 : 0;
-              sstk.push_back({retNN, -1, isCat2(rty)});
+              uint8_t retNN = 0;
+              JClass* retCls = kClsBot;
+              if (mn == "iterator" && (cn == "java/util/ArrayList" || cn == "java/util/HashSet" ||
+                                       recv.cls == rt.clsArrayList || recv.cls == rt.clsHashSet)) {
+                retNN = 1;
+                retCls = rt.clsItr;
+              } else if ((mn == "keySet" || mn == "values") &&
+                         (cn == "java/util/HashMap" || recv.cls == rt.clsHashMap)) {
+                retNN = 1;
+                retCls = rt.clsArrayList;
+              } else if ((cn == "java/lang/StringBuilder" || cn == "java/lang/StringBuffer") && mn == "toString") {
+                retNN = 1;
+                retCls = rt.clsString;
+              } else if (cn == "java/lang/Integer" && mn == "valueOf") {
+                retNN = 1;
+                retCls = rt.clsInteger;
+              } else if (cn == "java/lang/String" && md.size() >= 19 && md.compare(md.size() - 18, 18, "Ljava/lang/String;") == 0) {
+                retNN = 1;
+                retCls = rt.clsString;
+              } else if (mn == "name" && md == "()Ljava/lang/String;") {
+                JClass* etc = rt.findClass(cn);
+                if (etc && rt.isAssignableFrom(rt.clsEnum, etc)) {
+                  retNN = 1;
+                  retCls = rt.clsString;
+                }
+              }
+              sstk.push_back({retNN, -1, isCat2(rty), retCls});
             }
           } else if (op == 0xba) {
             uint16_t cpIdx = rdU2(code, pc + 1);
@@ -29460,8 +29558,26 @@ struct JvmJit {
             parseMethodDesc(md, pty, rty);
             for (size_t k = pty.size(); k--;)
               sPop();
+            JClass* retCls = kClsBot;
+            if (cls.cp[cpIdx].u1 < cls.bootstrapMethods.size()) {
+              const BootstrapMethod& bm = cls.bootstrapMethods[cls.cp[cpIdx].u1];
+              if (bm.methodHandleIdx < cls.cp.size() && cls.cp[bm.methodHandleIdx].tag == CP_MethodHandle) {
+                std::string bCls, bNm, bDesc;
+                cls.memberRef((uint16_t)cls.cp[bm.methodHandleIdx].u2, bCls, bNm, bDesc);
+                if (bCls == "java/lang/invoke/LambdaMetafactory") {
+                  if (JLambdaInfo* li = rt.getOrCreateLambdaInfo(cls, cpIdx))
+                    retCls = li->synthCls;
+                } else if (bCls == "java/lang/invoke/StringConcatFactory") {
+                  retCls = rt.clsString;
+                }
+              }
+            }
             if (rty != JT_VOID)
-              sstk.push_back({1, -1, isCat2(rty)});
+              sstk.push_back({1, -1, isCat2(rty), retCls});
+          } else if (op == 0xc0) {
+            JClass* tc = rt.resolveClass(cls.className(rdU2(code, pc + 1)));
+            if (!sstk.empty() && tc && !tc->isInterface && !tc->isArray && !rt.hasConcreteSubclass(tc))
+              sstk.back().cls = tc;
           } else if (op == 0xc6 || op == 0xc7) {
             StkNN v = sPop();
             takenBlk = (size_t)pcToBlk[(size_t)((intptr_t)pc + rdS2(code, pc + 1))];
@@ -29490,7 +29606,7 @@ struct JvmJit {
               size_t fp = 0;
               c2 = isCat2(parseFieldType(fd, fp));
             }
-            sstk.push_back({0, -1, c2});
+            sstk.push_back({0, -1, c2, kClsBot});
           } else if ((op >= 0x36 && op <= 0x4e) || (op == 0xc4 && code[pc + 1] >= 0x36 && code[pc + 1] <= 0x3a) || op == 0xb3) {
             sPop();
           } else if ((op >= 0x60 && op <= 0x73) || (op >= 0x78 && op <= 0x83) || (op >= 0x94 && op <= 0x98)) {
@@ -29499,13 +29615,13 @@ struct JvmJit {
             bool c2 = (op >= 0x60 && op <= 0x73)   ? (((op - 0x60) & 3) == 1 || ((op - 0x60) & 3) == 3)
                       : (op >= 0x78 && op <= 0x83) ? ((op & 1) != 0)
                                                    : false;
-            sstk.push_back({0, -1, c2});
+            sstk.push_back({0, -1, c2, kClsBot});
           } else if (op == 0xc1 || (op >= 0x85 && op <= 0x93)) {
             sPop();
-            sstk.push_back({0, -1, (op >= 0x85 && op <= 0x93) && isCat2(kConvTy[op - 0x85])});
+            sstk.push_back({0, -1, (op >= 0x85 && op <= 0x93) && isCat2(kConvTy[op - 0x85]), kClsBot});
           } else if ((op >= 0x99 && op <= 0xa7) || op == 0xaa || op == 0xab || (op >= 0xac && op <= 0xb1) || op == 0xbf || op == 0xc8) {
             break;
-          } else if (op == 0x00 || (op >= 0x74 && op <= 0x77) || op == 0x84 || op == 0xc0 || (op == 0xc4 && code[pc + 1] == 0x84)) {
+          } else if (op == 0x00 || (op >= 0x74 && op <= 0x77) || op == 0x84 || (op == 0xc4 && code[pc + 1] == 0x84)) {
           } else {
             sstk.clear();
           }
@@ -29524,6 +29640,7 @@ struct JvmJit {
           if (!inited[s]) {
             inited[s] = 1;
             blkEntryNN[s] = std::move(edgeNN);
+            blkEntryCls[s] = curCls;
             for (size_t li = 0; li < nLocSlots; li++)
               blkEntryNN[s][li] |= locAlwaysNonNull[li];
             q.push_back(s);
@@ -29533,6 +29650,10 @@ struct JvmJit {
               uint8_t nv = (uint8_t)((blkEntryNN[s][li] & edgeNN[li]) | locAlwaysNonNull[li]);
               if (nv != blkEntryNN[s][li]) {
                 blkEntryNN[s][li] = nv;
+                ch = true;
+              }
+              if (blkEntryCls[s][li] != curCls[li] && blkEntryCls[s][li] != kClsBot) {
+                blkEntryCls[s][li] = kClsBot;
                 ch = true;
               }
             }
@@ -29714,10 +29835,51 @@ struct JvmJit {
       }
       return sbIntBufSlot;
     };
-    auto lowerOneBlock = [&](size_t bi, Block* startBlk, const std::vector<Block*>& tgtMap,
-                             const std::vector<uint8_t>& bcePc, const std::vector<uint8_t>& nullFreePc,
-                             const std::vector<uint8_t>& noSextPc) -> bool {
-      bool hotInline = blkInLoop[bi] || nBlk <= 4;
+    uint32_t selfCallCount = 0;
+    for (size_t pc = 0; pc < len; pc += instrLen(code, pc)) {
+      uint8_t op = code[pc];
+      if (op == 0xb6 || op == 0xb7 || op == 0xb8) {
+        std::string cn, mn, md;
+        cls.memberRef(rdU2(code, pc + 1), cn, mn, md);
+        if (cn == cls.name && mn == m.name && md == m.desc)
+          selfCallCount++;
+      }
+    }
+    bool isSelfRec = selfCallCount > 0;
+    bool anyLoopMethod = false;
+    for (uint8_t fl : blkInLoop)
+      if (fl) {
+        anyLoopMethod = true;
+        break;
+      }
+    bool canSelfPeel = isSelfRec && selfCallCount <= 2 && !anyLoopMethod && !hasTry && !m.isSynchronized &&
+                       m.exHandlers.empty() && m.code.size() <= 48 && nBlk <= 5 && m.maxLocals <= 8 && m.maxStack <= 8;
+    Block* sharedTrap[4] = {};
+    struct SelfPeelCtx {
+      const std::vector<Inst*>* locSlot = nullptr;
+      const std::vector<Inst*>* stkSlot = nullptr;
+      Block* retBlk = nullptr;
+      Inst* retSlot = nullptr;
+    };
+    auto isPureLeafMethod = [](const JMethod* tm) -> bool {
+      if (!tm || tm->code.empty() || tm->isSynchronized || !tm->exHandlers.empty())
+        return false;
+      const uint8_t* mc = tm->code.data();
+      for (size_t p = 0, ml = tm->code.size(); p < ml; p += instrLen(mc, p)) {
+        uint8_t o = mc[p];
+        if ((o >= 0x4f && o <= 0x56) || o == 0xb3 || o == 0xb5 || (o >= 0xb6 && o <= 0xba) ||
+            o == 0xc2 || o == 0xc3 || o == 0xbf)
+          return false;
+      }
+      return true;
+    };
+    auto lowerOneBlockImpl = [&](auto&& selfLower, size_t bi, Block* startBlk, const std::vector<Block*>& tgtMap,
+                                 const std::vector<uint8_t>& bcePc, const std::vector<uint8_t>& nullFreePc,
+                                 const std::vector<uint8_t>& noSextPc, bool isSlowCopy, const SelfPeelCtx* peel) -> bool {
+      bool hotInline = !isSlowCopy && (blkInLoop[bi] || nBlk <= 4);
+      bool hotAlloc = !isSlowCopy && (blkInLoop[bi] || isSelfRec);
+      const std::vector<Inst*>& curLocSlot = peel ? *peel->locSlot : locSlot;
+      const std::vector<Inst*>& curStkSlot = peel ? *peel->stkSlot : stkSlot;
       Block* cur = startBlk;
       Block* blkCatch = hasTry ? getCatchDispatch(blkHandlers[bi]) : nullptr;
       bool blkCatchAcceptsRt = false;
@@ -29752,18 +29914,26 @@ struct JvmJit {
       std::unordered_map<Inst*, int64_t> instConstLen;
       std::unordered_map<Inst*, Inst*> blkArrLen;
       std::vector<uint8_t> curLocNN = blkEntryNN[bi];
-      std::vector<Inst*> bbLocVal(locSlot.size(), nullptr);
+      std::vector<JClass*> curLocCls = blkEntryCls[bi];
+      struct BlkHmProbe {
+        Inst* map = nullptr;
+        Inst* key = nullptr;
+        Inst* stateSlot = nullptr;
+        Inst* hashSlot = nullptr;
+      };
+      BlkHmProbe blkHmProbe;
+      std::vector<Inst*> bbLocVal(curLocSlot.size(), nullptr);
       auto getLoc = [&](size_t idx, u8 ty) -> Inst* {
         size_t key = idx * 3 + (size_t)irKind(ty);
         if (bbLocVal[key])
           return bbLocVal[key];
-        Inst* lv = loadFrom(cur, locSlot[key], ty);
+        Inst* lv = loadFrom(cur, curLocSlot[key], ty);
         bbLocVal[key] = lv;
         return lv;
       };
       auto setLoc = [&](size_t idx, Inst* v) {
         size_t k = (size_t)irKind(v->ty);
-        storeTo(cur, locSlot[idx * 3 + k], v);
+        storeTo(cur, curLocSlot[idx * 3 + k], v);
         bbLocVal[idx * 3 + 0] = nullptr;
         bbLocVal[idx * 3 + 1] = nullptr;
         bbLocVal[idx * 3 + 2] = nullptr;
@@ -29773,7 +29943,7 @@ struct JvmJit {
       for (size_t s = 0; s < entryStk[bi].size(); s++) {
         JType t = entryStk[bi][s];
         u8 ty = toIRType(t);
-        stk.push_back({loadFrom(cur, stkSlot[s * 3 + (size_t)irKind(ty)], ty), t});
+        stk.push_back({loadFrom(cur, curStkSlot[s * 3 + (size_t)irKind(ty)], ty), t});
       }
       auto pop = [&]() {
         SVal v = stk.back();
@@ -29782,7 +29952,7 @@ struct JvmJit {
       };
       auto spill = [&](Block* b) {
         for (size_t s = 0; s < stk.size(); s++)
-          storeTo(b, stkSlot[s * 3 + (size_t)irKind(stk[s].v->ty)], stk[s].v);
+          storeTo(b, curStkSlot[s * 3 + (size_t)irKind(stk[s].v->ty)], stk[s].v);
       };
       auto emitCheckPendExc = [&](Block*& b) {
         if (!blkCatch)
@@ -29852,6 +30022,8 @@ struct JvmJit {
         return emitHostCallPtr(b, nm, rty, args.begin(), args.size());
       };
       auto emitTrap = [&](int32_t kind, Inst* idx, Inst* lenV) -> Block* {
+        if (!blkCatch && !idx && !lenV && kind >= 0 && kind < 4 && sharedTrap[kind])
+          return sharedTrap[kind];
         Block* tb = f->newBlock(nullptr);
         if (blkCatch) {
           emitRawHostCall(tb, "jvm_set_oob", IT_VOID,
@@ -29869,6 +30041,8 @@ struct JvmJit {
                          idx ? idx : f->emitConstEnd(tb, 0, IT_W),
                          lenV ? lenV : f->emitConstEnd(tb, 0, IT_W)});
         f->emitEnd(tb, Op::Ret, IT_VOID)->imm = RET_NEVER;
+        if (!idx && !lenV && kind >= 0 && kind < 4)
+          sharedTrap[kind] = tb;
         return tb;
       };
       auto emitNullCheck = [&](Inst* ref) {
@@ -30083,8 +30257,11 @@ struct JvmJit {
             if (idx < curLocNN.size() && curLocNN[idx])
               blkNonNull.insert(lv);
             instFromLoc[lv] = idx;
-            if (idx < locExactCls.size() && locExactCls[idx])
-              instExactCls[lv] = locExactCls[idx];
+            JClass* ec = (idx < curLocCls.size() && curLocCls[idx] && curLocCls[idx] != kClsBot)
+                             ? curLocCls[idx]
+                             : (idx < locExactCls.size() ? locExactCls[idx] : nullptr);
+            if (ec)
+              instExactCls[lv] = ec;
           }
           stk.push_back({lv, t});
         } else if (op >= 0x36 && op <= 0x4e) {
@@ -30093,6 +30270,8 @@ struct JvmJit {
           setLoc(idx, v.v);
           if (v.ty == JT_REF && idx < curLocNN.size()) {
             curLocNN[idx] = blkNonNull.count(v.v) ? 1 : 0;
+            if (idx < curLocCls.size())
+              curLocCls[idx] = instExactCls.count(v.v) ? instExactCls[v.v] : kClsBot;
             for (auto it = instFromLoc.begin(); it != instFromLoc.end();)
               it = (it->second == idx) ? instFromLoc.erase(it) : std::next(it);
             instFromLoc[v.v] = idx;
@@ -30108,6 +30287,7 @@ struct JvmJit {
           ld->tc = (u8)(kTcArrBase + (op - 0x2e));
           stk.push_back({ld, e.ty});
         } else if (op >= 0x4f && op <= 0x56) {
+          blkHmProbe.map = nullptr;
           const ElemDesc& e = kArrElem[op - 0x4f];
           SVal val = pop();
           Inst *idx = pop().v, *arr = pop().v;
@@ -30132,12 +30312,14 @@ struct JvmJit {
               stk.push_back({f->emitEnd(cur, kFltOps[k], sub == 2 ? IT_F32 : IT_F64, IRFunc::zeroLoc, a, b), sub == 2 ? JT_FLOAT : JT_DOUBLE});
           } else {
             if (k >= 3) {
-              Block* ok = f->newBlock(nullptr);
-              Inst* br = irEmitCondBr(f, cur, f->emitEnd(cur, Op::Eq, IT_W, IRFunc::zeroLoc, b, f->emitConstEnd(cur, 0, IT_W)),
-                                      emitTrap(2, nullptr, nullptr), ok, IRFunc::zeroLoc);
-              br->aux = 2;
-              cur = ok;
-              if (sub == 1) {
+              if (!(b->op == Op::Const && b->imm != 0)) {
+                Block* ok = f->newBlock(nullptr);
+                Inst* br = irEmitCondBr(f, cur, f->emitEnd(cur, Op::Eq, IT_W, IRFunc::zeroLoc, b, f->emitConstEnd(cur, 0, IT_W)),
+                                        emitTrap(2, nullptr, nullptr), ok, IRFunc::zeroLoc);
+                br->aux = 2;
+                cur = ok;
+              }
+              if (sub == 1 && !(b->op == Op::Const && b->imm != -1)) {
                 // Guard INT64_MIN / -1 and INT64_MIN % -1 against hardware SIGFPE.
                 Inst* isMin = f->emitEnd(cur, Op::Eq, IT_W, IRFunc::zeroLoc, a, f->emitConstEnd(cur, INT64_MIN, IT_W));
                 Inst* isM1 = f->emitEnd(cur, Op::Eq, IT_W, IRFunc::zeroLoc, b, f->emitConstEnd(cur, -1, IT_W));
@@ -30202,8 +30384,11 @@ struct JvmJit {
               if ((size_t)idx < curLocNN.size() && curLocNN[(size_t)idx])
                 blkNonNull.insert(lv);
               instFromLoc[lv] = (size_t)idx;
-              if ((size_t)idx < locExactCls.size() && locExactCls[(size_t)idx])
-                instExactCls[lv] = locExactCls[(size_t)idx];
+              JClass* ec = ((size_t)idx < curLocCls.size() && curLocCls[(size_t)idx] && curLocCls[(size_t)idx] != kClsBot)
+                               ? curLocCls[(size_t)idx]
+                               : ((size_t)idx < locExactCls.size() ? locExactCls[(size_t)idx] : nullptr);
+              if (ec)
+                instExactCls[lv] = ec;
             }
             stk.push_back({lv, t});
           } else if (sub >= 0x36 && sub <= 0x3a) {
@@ -30211,6 +30396,8 @@ struct JvmJit {
             setLoc((size_t)idx, v.v);
             if (v.ty == JT_REF && (size_t)idx < curLocNN.size()) {
               curLocNN[(size_t)idx] = blkNonNull.count(v.v) ? 1 : 0;
+              if ((size_t)idx < curLocCls.size())
+                curLocCls[(size_t)idx] = instExactCls.count(v.v) ? instExactCls[v.v] : kClsBot;
               for (auto it = instFromLoc.begin(); it != instFromLoc.end();)
                 it = (it->second == (size_t)idx) ? instFromLoc.erase(it) : std::next(it);
               instFromLoc[v.v] = (size_t)idx;
@@ -30362,12 +30549,18 @@ struct JvmJit {
           term = true;
         } else if (op >= 0xac && op <= 0xb1) {
           Inst* rv = op == 0xb1 ? nullptr : pop().v;
-          if (m.isSynchronized)
-            emitRawHostCall(cur, "jvm_sync_exit", IT_VOID, {loadFrom(cur, syncSlot, IT_W)});
-          if (rv)
-            f->emitEnd(cur, Op::Ret, IT_VOID, IRFunc::zeroLoc, rv);
-          else
-            f->emitEnd(cur, Op::Ret, IT_VOID);
+          if (peel) {
+            if (rv && peel->retSlot)
+              storeTo(cur, peel->retSlot, m.ret == JT_INT ? ext(cur, Op::SExt, rv, 32) : rv);
+            irEmitBr(f, cur, peel->retBlk, IRFunc::zeroLoc);
+          } else {
+            if (m.isSynchronized)
+              emitRawHostCall(cur, "jvm_sync_exit", IT_VOID, {loadFrom(cur, syncSlot, IT_W)});
+            if (rv)
+              f->emitEnd(cur, Op::Ret, IT_VOID, IRFunc::zeroLoc, rv);
+            else
+              f->emitEnd(cur, Op::Ret, IT_VOID);
+          }
           term = true;
         } else if (op == 0xbf) {
           Inst* excVal = pop().v;
@@ -30411,6 +30604,7 @@ struct JvmJit {
               ld->tc = stc;
               stk.push_back({jf->ty == JT_INT ? ext(cur, Op::SExt, ld, 32) : ld, jf->ty});
             } else {
+              blkHmProbe.map = nullptr;
               Inst* st = f->emitEnd(cur, Op::Store, IT_VOID, IRFunc::zeroLoc, addr, pop().v);
               st->size = sz;
               st->tc = stc;
@@ -30436,6 +30630,7 @@ struct JvmJit {
             ld->tc = tcCls;
             stk.push_back({ld, jf->ty});
           } else {
+            blkHmProbe.map = nullptr;
             Inst* st = f->emitEnd(cur, Op::Store, IT_VOID, IRFunc::zeroLoc, addr, val);
             st->size = jf->size;
             st->tc = tcCls;
@@ -31031,56 +31226,94 @@ struct JvmJit {
               const i64 kHmValsOff = (i64)(sizeof(JHeader) + offsetof(JHashMapFields, vals));
               const i64 kHmHashesOff = (i64)(sizeof(JHeader) + offsetof(JHashMapFields, hashes));
               const i64 kHmSizeOff = (i64)(sizeof(JHeader) + offsetof(JHashMapFields, size));
+              const i64 kHmUsedOff = (i64)(sizeof(JHeader) + offsetof(JHashMapFields, used));
               const i64 kHsMapOff = (i64)(sizeof(JHeader) + offsetof(JHashSetFields, map));
               const i64 kStrHashOff = (i64)(sizeof(JHeader) + offsetof(JStringBody, hash));
-              // Shared compact probe-0 inline fast path for HashMap.get/getOrDefault/containsKey/put and HashSet.contains.
-              auto emitHmProbe0 = [&](Block* mapCur, Inst* mapObj, Inst* keyObj, Block* emptyTgt, Block* slowB,
-                                      auto&& emitHit) {
-                Inst* hashSlot = mkValSlot(0);
-                Block *chkKeyB = f->newBlock(nullptr), *chkClsB = f->newBlock(nullptr),
-                      *strHashB = f->newBlock(nullptr), *strCalcB = f->newBlock(nullptr),
-                      *chkIntB = f->newBlock(nullptr), *intHashB = f->newBlock(nullptr),
-                      *probeB = f->newBlock(nullptr), *chkMatchB = f->newBlock(nullptr), *chkKeyEqB = f->newBlock(nullptr),
-                      *cmpValB = f->newBlock(nullptr), *hitB = f->newBlock(nullptr);
+              // Shared compact probe-0 inline fast path with exact-key specialization, inline Integer key-eq, and empty-slot callback.
+              auto emitHmProbe0 = [&](Block* mapCur, Inst* mapObj, Inst* keyObj, Block* nullKeysTgt, Block* slowB,
+                                      auto&& emitEmpty, auto&& emitHit) {
+                JClass* keyExact = instExactCls.count(keyObj) ? instExactCls[keyObj] : nullptr;
+                bool keyIsStr = (keyExact == rt.clsString);
+                bool keyIsInt = (keyExact == rt.clsInteger);
+                bool keyNN = blkNonNull.count(keyObj) != 0;
                 Inst* keys = f->emitEnd(mapCur, Op::Load, IT_W, IRFunc::zeroLoc,
                                         f->emitEnd(mapCur, Op::Add, IT_W, IRFunc::zeroLoc, mapObj, f->emitConstEnd(mapCur, kHmKeysOff, IT_W)));
                 keys->size = 8;
                 keys->tc = kTcHmKeys;
+                Block* afterKeysB = f->newBlock(nullptr);
                 Inst* hasK = f->emitEnd(mapCur, Op::Ne, IT_W, IRFunc::zeroLoc, keys, f->emitConstEnd(mapCur, 0, IT_W));
                 hasK->ptr = true;
-                vmEmitCondBrProb(f, mapCur, hasK, chkKeyB, emptyTgt, VM_PROB_LIKELY);
-                Inst* kNN = f->emitEnd(chkKeyB, Op::Ne, IT_W, IRFunc::zeroLoc, keyObj, f->emitConstEnd(chkKeyB, 0, IT_W));
-                kNN->ptr = true;
-                vmEmitCondBrProb(f, chkKeyB, kNN, chkClsB, slowB, VM_PROB_LIKELY);
-                Inst* kCls = f->emitEnd(chkClsB, Op::Load, IT_W, IRFunc::zeroLoc,
-                                        f->emitEnd(chkClsB, Op::Add, IT_W, IRFunc::zeroLoc, keyObj, f->emitConstEnd(chkClsB, (i64)offsetof(JHeader, cls), IT_W)));
-                kCls->size = 8;
-                kCls->tc = kTcCls;
-                Inst* isStrK = f->emitEnd(chkClsB, Op::Eq, IT_W, IRFunc::zeroLoc, kCls, f->emitConstEnd(chkClsB, (intptr_t)rt.clsString, IT_W));
-                isStrK->ptr = true;
-                irEmitCondBr(f, chkClsB, isStrK, strHashB, chkIntB, IRFunc::zeroLoc);
-                Inst* sh = f->emitEnd(strHashB, Op::Load, IT_W, IRFunc::zeroLoc,
-                                      f->emitEnd(strHashB, Op::Add, IT_W, IRFunc::zeroLoc, keyObj, f->emitConstEnd(strHashB, kStrHashOff, IT_W)));
-                sh->size = 4;
-                sh->sign = false;
-                sh->tc = kTcStrHash;
-                storeTo(strHashB, hashSlot, sh);
-                vmEmitCondBrProb(f, strHashB, f->emitEnd(strHashB, Op::Ne, IT_W, IRFunc::zeroLoc, sh, f->emitConstEnd(strHashB, 0, IT_W)),
-                                 probeB, strCalcB, VM_PROB_LIKELY);
-                Inst* shC = emitRawHostCall(strCalcB, "jvm_str_hash", IT_W, {keyObj});
-                storeTo(strCalcB, hashSlot, ext(strCalcB, Op::ZExt, shC, 32));
-                irEmitBr(f, strCalcB, probeB, IRFunc::zeroLoc);
-                Inst* isIntK = f->emitEnd(chkIntB, Op::Eq, IT_W, IRFunc::zeroLoc, kCls, f->emitConstEnd(chkIntB, (intptr_t)rt.clsInteger, IT_W));
-                isIntK->ptr = true;
-                irEmitCondBr(f, chkIntB, isIntK, intHashB, slowB, IRFunc::zeroLoc);
-                Inst* ih = f->emitEnd(intHashB, Op::Load, IT_W, IRFunc::zeroLoc,
-                                      f->emitEnd(intHashB, Op::Add, IT_W, IRFunc::zeroLoc, keyObj, f->emitConstEnd(intHashB, rt.clsInteger->fields[0].offset, IT_W)));
-                ih->size = 4;
-                ih->sign = false;
-                ih->tc = kTcBoxVal;
-                storeTo(intHashB, hashSlot, ih);
-                irEmitBr(f, intHashB, probeB, IRFunc::zeroLoc);
-                Inst* rawH = loadFrom(probeB, hashSlot, IT_W);
+                vmEmitCondBrProb(f, mapCur, hasK, afterKeysB, nullKeysTgt, VM_PROB_LIKELY);
+                Block* kCur = afterKeysB;
+                if (!keyNN) {
+                  Block* okNNB = f->newBlock(nullptr);
+                  Inst* kNN = f->emitEnd(kCur, Op::Ne, IT_W, IRFunc::zeroLoc, keyObj, f->emitConstEnd(kCur, 0, IT_W));
+                  kNN->ptr = true;
+                  vmEmitCondBrProb(f, kCur, kNN, okNNB, slowB, VM_PROB_LIKELY);
+                  kCur = okNNB;
+                }
+                Block* probeB = nullptr;
+                Inst* rawH = nullptr;
+                if (keyIsInt) {
+                  rawH = f->emitEnd(kCur, Op::Load, IT_W, IRFunc::zeroLoc,
+                                    f->emitEnd(kCur, Op::Add, IT_W, IRFunc::zeroLoc, keyObj, f->emitConstEnd(kCur, rt.clsInteger->fields[0].offset, IT_W)));
+                  rawH->size = 4;
+                  rawH->sign = false;
+                  rawH->tc = kTcBoxVal;
+                  probeB = kCur;
+                } else if (keyIsStr) {
+                  Inst* hashSlot = mkValSlot(0);
+                  Block* strCalcB = f->newBlock(nullptr);
+                  probeB = f->newBlock(nullptr);
+                  Inst* sh = f->emitEnd(kCur, Op::Load, IT_W, IRFunc::zeroLoc,
+                                        f->emitEnd(kCur, Op::Add, IT_W, IRFunc::zeroLoc, keyObj, f->emitConstEnd(kCur, kStrHashOff, IT_W)));
+                  sh->size = 4;
+                  sh->sign = false;
+                  sh->tc = kTcStrHash;
+                  storeTo(kCur, hashSlot, sh);
+                  vmEmitCondBrProb(f, kCur, f->emitEnd(kCur, Op::Ne, IT_W, IRFunc::zeroLoc, sh, f->emitConstEnd(kCur, 0, IT_W)),
+                                   probeB, strCalcB, VM_PROB_LIKELY);
+                  Inst* shC = emitRawHostCall(strCalcB, "jvm_str_hash", IT_W, {keyObj});
+                  storeTo(strCalcB, hashSlot, ext(strCalcB, Op::ZExt, shC, 32));
+                  irEmitBr(f, strCalcB, probeB, IRFunc::zeroLoc);
+                  rawH = loadFrom(probeB, hashSlot, IT_W);
+                } else {
+                  Inst* hashSlot = mkValSlot(0);
+                  Block *strHashB = f->newBlock(nullptr), *strCalcB = f->newBlock(nullptr),
+                        *chkIntB = f->newBlock(nullptr), *intHashB = f->newBlock(nullptr);
+                  probeB = f->newBlock(nullptr);
+                  Inst* kCls = f->emitEnd(kCur, Op::Load, IT_W, IRFunc::zeroLoc,
+                                          f->emitEnd(kCur, Op::Add, IT_W, IRFunc::zeroLoc, keyObj, f->emitConstEnd(kCur, (i64)offsetof(JHeader, cls), IT_W)));
+                  kCls->size = 8;
+                  kCls->tc = kTcCls;
+                  Inst* isStrK = f->emitEnd(kCur, Op::Eq, IT_W, IRFunc::zeroLoc, kCls, f->emitConstEnd(kCur, (intptr_t)rt.clsString, IT_W));
+                  isStrK->ptr = true;
+                  irEmitCondBr(f, kCur, isStrK, strHashB, chkIntB, IRFunc::zeroLoc);
+                  Inst* sh = f->emitEnd(strHashB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                        f->emitEnd(strHashB, Op::Add, IT_W, IRFunc::zeroLoc, keyObj, f->emitConstEnd(strHashB, kStrHashOff, IT_W)));
+                  sh->size = 4;
+                  sh->sign = false;
+                  sh->tc = kTcStrHash;
+                  storeTo(strHashB, hashSlot, sh);
+                  vmEmitCondBrProb(f, strHashB, f->emitEnd(strHashB, Op::Ne, IT_W, IRFunc::zeroLoc, sh, f->emitConstEnd(strHashB, 0, IT_W)),
+                                   probeB, strCalcB, VM_PROB_LIKELY);
+                  Inst* shC = emitRawHostCall(strCalcB, "jvm_str_hash", IT_W, {keyObj});
+                  storeTo(strCalcB, hashSlot, ext(strCalcB, Op::ZExt, shC, 32));
+                  irEmitBr(f, strCalcB, probeB, IRFunc::zeroLoc);
+                  Inst* isIntK = f->emitEnd(chkIntB, Op::Eq, IT_W, IRFunc::zeroLoc, kCls, f->emitConstEnd(chkIntB, (intptr_t)rt.clsInteger, IT_W));
+                  isIntK->ptr = true;
+                  irEmitCondBr(f, chkIntB, isIntK, intHashB, slowB, IRFunc::zeroLoc);
+                  Inst* ih = f->emitEnd(intHashB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                        f->emitEnd(intHashB, Op::Add, IT_W, IRFunc::zeroLoc, keyObj, f->emitConstEnd(intHashB, rt.clsInteger->fields[0].offset, IT_W)));
+                  ih->size = 4;
+                  ih->sign = false;
+                  ih->tc = kTcBoxVal;
+                  storeTo(intHashB, hashSlot, ih);
+                  irEmitBr(f, intHashB, probeB, IRFunc::zeroLoc);
+                  rawH = loadFrom(probeB, hashSlot, IT_W);
+                }
+                Block *emptySlotB = f->newBlock(nullptr), *chkMatchB = f->newBlock(nullptr),
+                      *chkKeyEqB = f->newBlock(nullptr), *cmpValB = f->newBlock(nullptr), *hitB = f->newBlock(nullptr);
                 Inst* h = f->emitEnd(probeB, Op::Or, IT_W, IRFunc::zeroLoc,
                                      f->emitEnd(probeB, Op::Xor, IT_W, IRFunc::zeroLoc, rawH,
                                                 f->emitEnd(probeB, Op::ShrL, IT_W, IRFunc::zeroLoc, rawH, f->emitConstEnd(probeB, 16, IT_W))),
@@ -31096,15 +31329,15 @@ struct JvmJit {
                                           f->emitEnd(probeB, Op::Add, IT_W, IRFunc::zeroLoc, mapObj, f->emitConstEnd(probeB, kHmHashesOff, IT_W)));
                 hashes->size = 8;
                 hashes->tc = kTcHmHashes;
-                Inst* eh = f->emitEnd(probeB, Op::Load, IT_W, IRFunc::zeroLoc,
-                                      f->emitEnd(probeB, Op::Add, IT_W, IRFunc::zeroLoc,
-                                                 f->emitEnd(probeB, Op::Add, IT_W, IRFunc::zeroLoc, hashes, f->emitConstEnd(probeB, (i64)sizeof(JHeader), IT_W)),
-                                                 f->emitEnd(probeB, Op::Shl, IT_W, IRFunc::zeroLoc, slot, f->emitConstEnd(probeB, 2, IT_W))));
+                Inst* ehPtr = f->emitEnd(probeB, Op::Add, IT_W, IRFunc::zeroLoc,
+                                         f->emitEnd(probeB, Op::Add, IT_W, IRFunc::zeroLoc, hashes, f->emitConstEnd(probeB, (i64)sizeof(JHeader), IT_W)),
+                                         f->emitEnd(probeB, Op::Shl, IT_W, IRFunc::zeroLoc, slot, f->emitConstEnd(probeB, 2, IT_W)));
+                Inst* eh = f->emitEnd(probeB, Op::Load, IT_W, IRFunc::zeroLoc, ehPtr);
                 eh->size = 4;
                 eh->sign = false;
                 eh->tc = (u8)(kTcArrBase + 0);
                 irEmitCondBr(f, probeB, f->emitEnd(probeB, Op::Eq, IT_W, IRFunc::zeroLoc, eh, f->emitConstEnd(probeB, 0, IT_W)),
-                             emptyTgt, chkMatchB, IRFunc::zeroLoc);
+                             emptySlotB, chkMatchB, IRFunc::zeroLoc);
                 vmEmitCondBrProb(f, chkMatchB, f->emitEnd(chkMatchB, Op::Eq, IT_W, IRFunc::zeroLoc, eh, h),
                                  chkKeyEqB, slowB, VM_PROB_LIKELY);
                 Inst* ek = f->emitEnd(chkKeyEqB, Op::Load, IT_W, IRFunc::zeroLoc,
@@ -31116,10 +31349,83 @@ struct JvmJit {
                 Inst* sameK = f->emitEnd(chkKeyEqB, Op::Eq, IT_W, IRFunc::zeroLoc, ek, keyObj);
                 sameK->ptr = true;
                 irEmitCondBr(f, chkKeyEqB, sameK, hitB, cmpValB, IRFunc::zeroLoc);
-                Inst* eqV = emitRawHostCall(cmpValB, "jvm_hm_keyeq", IT_W, {ek, keyObj});
-                vmEmitCondBrProb(f, cmpValB, f->emitEnd(cmpValB, Op::Ne, IT_W, IRFunc::zeroLoc, eqV, f->emitConstEnd(cmpValB, 0, IT_W)),
-                                 hitB, slowB, VM_PROB_LIKELY);
+                if (keyIsInt) {
+                  // Inline Integer key equality: avoids host call when boxed Integer instances differ.
+                  Block *ekClsB = f->newBlock(nullptr), *ekValB = f->newBlock(nullptr);
+                  Inst* ekNN = f->emitEnd(cmpValB, Op::Ne, IT_W, IRFunc::zeroLoc, ek, f->emitConstEnd(cmpValB, 0, IT_W));
+                  ekNN->ptr = true;
+                  vmEmitCondBrProb(f, cmpValB, ekNN, ekClsB, slowB, VM_PROB_LIKELY);
+                  Inst* ekCls = f->emitEnd(ekClsB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                           f->emitEnd(ekClsB, Op::Add, IT_W, IRFunc::zeroLoc, ek, f->emitConstEnd(ekClsB, (i64)offsetof(JHeader, cls), IT_W)));
+                  ekCls->size = 8;
+                  ekCls->tc = kTcCls;
+                  Inst* isEInt = f->emitEnd(ekClsB, Op::Eq, IT_W, IRFunc::zeroLoc, ekCls, f->emitConstEnd(ekClsB, (intptr_t)rt.clsInteger, IT_W));
+                  isEInt->ptr = true;
+                  vmEmitCondBrProb(f, ekClsB, isEInt, ekValB, slowB, VM_PROB_LIKELY);
+                  Inst* ekV = f->emitEnd(ekValB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                         f->emitEnd(ekValB, Op::Add, IT_W, IRFunc::zeroLoc, ek, f->emitConstEnd(ekValB, rt.clsInteger->fields[0].offset, IT_W)));
+                  ekV->size = 4;
+                  ekV->sign = false;
+                  ekV->tc = kTcBoxVal;
+                  vmEmitCondBrProb(f, ekValB, f->emitEnd(ekValB, Op::Eq, IT_W, IRFunc::zeroLoc, ekV, rawH),
+                                   hitB, slowB, VM_PROB_LIKELY);
+                } else {
+                  Inst* eqV = emitRawHostCall(cmpValB, "jvm_hm_keyeq", IT_W, {ek, keyObj});
+                  vmEmitCondBrProb(f, cmpValB, f->emitEnd(cmpValB, Op::Ne, IT_W, IRFunc::zeroLoc, eqV, f->emitConstEnd(cmpValB, 0, IT_W)),
+                                   hitB, slowB, VM_PROB_LIKELY);
+                }
+                emitEmpty(emptySlotB, slot, h, keys, cap, hashes);
                 emitHit(hitB, slot);
+              };
+              auto emitHmEmptyInsert = [&](Block* insB, Inst* mapObj, Inst* keyObj, Inst* valObj, Inst* slot, Inst* h,
+                                           Inst* keys, Inst* cap, Inst* hashes, Inst* resSlot, i64 insRetVal,
+                                           Block* slowB, Block* joinB) {
+                Inst* usedAddr = f->emitEnd(insB, Op::Add, IT_W, IRFunc::zeroLoc, mapObj, f->emitConstEnd(insB, kHmUsedOff, IT_W));
+                Inst* used = f->emitEnd(insB, Op::Load, IT_W, IRFunc::zeroLoc, usedAddr);
+                used->size = 4;
+                used->sign = true;
+                used->tc = kTcHmUsed;
+                Inst* u1 = f->emitEnd(insB, Op::Add, IT_W, IRFunc::zeroLoc, used, f->emitConstEnd(insB, 1, IT_W));
+                Inst* lhs = f->emitEnd(insB, Op::Shl, IT_W, IRFunc::zeroLoc, u1, f->emitConstEnd(insB, 2, IT_W));
+                Inst* rhs = f->emitEnd(insB, Op::Add, IT_W, IRFunc::zeroLoc,
+                                       f->emitEnd(insB, Op::Shl, IT_W, IRFunc::zeroLoc, cap, f->emitConstEnd(insB, 1, IT_W)), cap);
+                Block* doInsB = f->newBlock(nullptr);
+                vmEmitCondBrProb(f, insB, f->emitEnd(insB, Op::LtS, IT_W, IRFunc::zeroLoc, lhs, rhs), doInsB, slowB, VM_PROB_LIKELY);
+                Inst* s3 = f->emitEnd(doInsB, Op::Shl, IT_W, IRFunc::zeroLoc, slot, f->emitConstEnd(doInsB, 3, IT_W));
+                Inst* kp = f->emitEnd(doInsB, Op::Add, IT_W, IRFunc::zeroLoc,
+                                      f->emitEnd(doInsB, Op::Add, IT_W, IRFunc::zeroLoc, keys, f->emitConstEnd(doInsB, (i64)sizeof(JHeader), IT_W)), s3);
+                Inst* stK = f->emitEnd(doInsB, Op::Store, IT_VOID, IRFunc::zeroLoc, kp, keyObj);
+                stK->size = 8;
+                stK->tc = (u8)(kTcArrBase + 4);
+                Inst* vals = f->emitEnd(doInsB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                        f->emitEnd(doInsB, Op::Add, IT_W, IRFunc::zeroLoc, mapObj, f->emitConstEnd(doInsB, kHmValsOff, IT_W)));
+                vals->size = 8;
+                vals->tc = kTcHmVals;
+                Inst* vp = f->emitEnd(doInsB, Op::Add, IT_W, IRFunc::zeroLoc,
+                                      f->emitEnd(doInsB, Op::Add, IT_W, IRFunc::zeroLoc, vals, f->emitConstEnd(doInsB, (i64)sizeof(JHeader), IT_W)), s3);
+                Inst* stV = f->emitEnd(doInsB, Op::Store, IT_VOID, IRFunc::zeroLoc, vp, valObj);
+                stV->size = 8;
+                stV->tc = (u8)(kTcArrBase + 4);
+                Inst* hp = f->emitEnd(doInsB, Op::Add, IT_W, IRFunc::zeroLoc,
+                                      f->emitEnd(doInsB, Op::Add, IT_W, IRFunc::zeroLoc, hashes, f->emitConstEnd(doInsB, (i64)sizeof(JHeader), IT_W)),
+                                      f->emitEnd(doInsB, Op::Shl, IT_W, IRFunc::zeroLoc, slot, f->emitConstEnd(doInsB, 2, IT_W)));
+                Inst* stH = f->emitEnd(doInsB, Op::Store, IT_VOID, IRFunc::zeroLoc, hp, h);
+                stH->size = 4;
+                stH->tc = (u8)(kTcArrBase + 0);
+                Inst* szAddr = f->emitEnd(doInsB, Op::Add, IT_W, IRFunc::zeroLoc, mapObj, f->emitConstEnd(doInsB, kHmSizeOff, IT_W));
+                Inst* sz = f->emitEnd(doInsB, Op::Load, IT_W, IRFunc::zeroLoc, szAddr);
+                sz->size = 4;
+                sz->sign = true;
+                sz->tc = kTcHmSize;
+                Inst* stSz = f->emitEnd(doInsB, Op::Store, IT_VOID, IRFunc::zeroLoc, szAddr,
+                                        f->emitEnd(doInsB, Op::Add, IT_W, IRFunc::zeroLoc, sz, f->emitConstEnd(doInsB, 1, IT_W)));
+                stSz->size = 4;
+                stSz->tc = kTcHmSize;
+                Inst* stU = f->emitEnd(doInsB, Op::Store, IT_VOID, IRFunc::zeroLoc, usedAddr, u1);
+                stU->size = 4;
+                stU->tc = kTcHmUsed;
+                storeTo(doInsB, resSlot, f->emitConstEnd(doInsB, insRetVal, IT_W));
+                irEmitBr(f, doInsB, joinB, IRFunc::zeroLoc);
               };
               if (isSetCls) {
                 bool isExactHs = (cn == "java/util/HashSet" && !rt.hasConcreteSubclass(rt.clsHashSet)) ||
@@ -31169,6 +31475,8 @@ struct JvmJit {
                 }
                 if ((mn == "contains" || mn == "add") && hotInline && pRaw.size() == 1) {
                   bool isAdd = (mn == "add");
+                  if (isAdd)
+                    blkHmProbe.map = nullptr;
                   Inst* resSlot = mkValSlot(0);
                   Block *hasMB = f->newBlock(nullptr), *missB = isAdd ? nullptr : f->newBlock(nullptr),
                         *slowB = f->newBlock(nullptr), *joinB = f->newBlock(nullptr);
@@ -31179,11 +31487,19 @@ struct JvmJit {
                   Inst* hasM = f->emitEnd(cur, Op::Ne, IT_W, IRFunc::zeroLoc, mp, f->emitConstEnd(cur, 0, IT_W));
                   hasM->ptr = true;
                   vmEmitCondBrProb(f, cur, hasM, hasMB, isAdd ? slowB : missB, VM_PROB_LIKELY);
-                  emitHmProbe0(hasMB, mp, ca[1], isAdd ? slowB : missB, slowB, [&](Block* hitB, Inst*) {
-                    // For HashSet.contains -> 1; for HashSet.add -> 0 (already present, no mutation!).
-                    storeTo(hitB, resSlot, f->emitConstEnd(hitB, isAdd ? 0 : 1, IT_W));
-                    irEmitBr(f, hitB, joinB, IRFunc::zeroLoc);
-                  });
+                  emitHmProbe0(
+                      hasMB, mp, ca[1], isAdd ? slowB : missB, slowB,
+                      [&](Block* emptySlotB, Inst* slot, Inst* h, Inst* keys, Inst* cap, Inst* hashes) {
+                        if (isAdd)
+                          emitHmEmptyInsert(emptySlotB, mp, ca[1], mp, slot, h, keys, cap, hashes, resSlot, 1, slowB, joinB);
+                        else
+                          irEmitBr(f, emptySlotB, missB, IRFunc::zeroLoc);
+                      },
+                      [&](Block* hitB, Inst*) {
+                        // For HashSet.contains -> 1; for HashSet.add -> 0 (already present, no mutation!).
+                        storeTo(hitB, resSlot, f->emitConstEnd(hitB, isAdd ? 0 : 1, IT_W));
+                        irEmitBr(f, hitB, joinB, IRFunc::zeroLoc);
+                      });
                   if (missB) {
                     storeTo(missB, resSlot, f->emitConstEnd(missB, 0, IT_W));
                     irEmitBr(f, missB, joinB, IRFunc::zeroLoc);
@@ -31246,37 +31562,110 @@ struct JvmJit {
                   bool isGetDef = (mn == "getOrDefault");
                   bool isHasKey = (mn == "containsKey");
                   bool isPut = (mn == "put");
+                  if (isPut && blkHmProbe.map == ca[0] && blkHmProbe.key == ca[1]) {
+                    // Reuse probe-0 slot & hash from preceding get/getOrDefault/containsKey on the same (map, key)!
+                    Inst* stSlot = blkHmProbe.stateSlot;
+                    Inst* hSlot = blkHmProbe.hashSlot;
+                    blkHmProbe.map = nullptr;
+                    Inst* resSlot = mkValSlot(0);
+                    Block *validB = f->newBlock(nullptr), *hitB = f->newBlock(nullptr),
+                          *insB = f->newBlock(nullptr), *slowB = f->newBlock(nullptr), *joinB = f->newBlock(nullptr);
+                    Inst* st = loadFrom(cur, stSlot, IT_W);
+                    vmEmitCondBrProb(f, cur, f->emitEnd(cur, Op::LeS, IT_W, IRFunc::zeroLoc, f->emitConstEnd(cur, 0, IT_W), st),
+                                     validB, slowB, VM_PROB_LIKELY);
+                    Inst* isEmptyTag = f->emitEnd(validB, Op::ShrL, IT_W, IRFunc::zeroLoc, st, f->emitConstEnd(validB, 32, IT_W));
+                    irEmitCondBr(f, validB, f->emitEnd(validB, Op::Eq, IT_W, IRFunc::zeroLoc, isEmptyTag, f->emitConstEnd(validB, 0, IT_W)),
+                                 hitB, insB, IRFunc::zeroLoc);
+                    // Hit update: overwrite vals[st] directly in 4 ops!
+                    Inst* vals = f->emitEnd(hitB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                            f->emitEnd(hitB, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(hitB, kHmValsOff, IT_W)));
+                    vals->size = 8;
+                    vals->tc = kTcHmVals;
+                    Inst* vp = f->emitEnd(hitB, Op::Add, IT_W, IRFunc::zeroLoc,
+                                          f->emitEnd(hitB, Op::Add, IT_W, IRFunc::zeroLoc, vals, f->emitConstEnd(hitB, (i64)sizeof(JHeader), IT_W)),
+                                          f->emitEnd(hitB, Op::Shl, IT_W, IRFunc::zeroLoc, st, f->emitConstEnd(hitB, 3, IT_W)));
+                    Inst* oldV = f->emitEnd(hitB, Op::Load, IT_W, IRFunc::zeroLoc, vp);
+                    oldV->size = 8;
+                    oldV->tc = (u8)(kTcArrBase + 4);
+                    Inst* stV = f->emitEnd(hitB, Op::Store, IT_VOID, IRFunc::zeroLoc, vp, ca[2]);
+                    stV->size = 8;
+                    stV->tc = (u8)(kTcArrBase + 4);
+                    storeTo(hitB, resSlot, oldV);
+                    irEmitBr(f, hitB, joinB, IRFunc::zeroLoc);
+                    // Empty-slot insert directly at cached probe-0 slot!
+                    Inst* slot = f->emitEnd(insB, Op::And, IT_W, IRFunc::zeroLoc, st, f->emitConstEnd(insB, 0xffffffffLL, IT_W));
+                    Inst* keys = f->emitEnd(insB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                            f->emitEnd(insB, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(insB, kHmKeysOff, IT_W)));
+                    keys->size = 8;
+                    keys->tc = kTcHmKeys;
+                    Inst* cap = f->emitEnd(insB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                           f->emitEnd(insB, Op::Add, IT_W, IRFunc::zeroLoc, keys, f->emitConstEnd(insB, (i64)offsetof(JHeader, len), IT_W)));
+                    cap->size = 4;
+                    cap->sign = false;
+                    cap->tc = kTcArrLen;
+                    Inst* hashes = f->emitEnd(insB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                              f->emitEnd(insB, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(insB, kHmHashesOff, IT_W)));
+                    hashes->size = 8;
+                    hashes->tc = kTcHmHashes;
+                    Inst* h = loadFrom(insB, hSlot, IT_W);
+                    emitHmEmptyInsert(insB, ca[0], ca[1], ca[2], slot, h, keys, cap, hashes, resSlot, 0, slowB, joinB);
+                    Inst* sr = emitHostCall(slowB, isExactHm ? "jvm_hm_put" : "jvm_map_put", IT_W, {ca[0], ca[1], ca[2]});
+                    storeTo(slowB, resSlot, sr);
+                    irEmitBr(f, slowB, joinB, IRFunc::zeroLoc);
+                    cur = joinB;
+                    return stk.push_back({loadFrom(cur, resSlot, IT_W), JT_REF}), true;
+                  }
                   Inst* resSlot = mkValSlot(0);
-                  Block *emptyB = isPut ? nullptr : f->newBlock(nullptr),
+                  Inst* probeStateSlot = isPut ? nullptr : mkValSlot(0);
+                  Inst* probeHashSlot = isPut ? nullptr : mkValSlot(0);
+                  Block *nullKeysB = isPut ? nullptr : f->newBlock(nullptr),
                         *slowB = f->newBlock(nullptr), *joinB = f->newBlock(nullptr);
                   emitHmGuard(slowB);
-                  emitHmProbe0(cur, ca[0], ca[1], isPut ? slowB : emptyB, slowB, [&](Block* hitB, Inst* slot) {
-                    if (isHasKey) {
-                      storeTo(hitB, resSlot, f->emitConstEnd(hitB, 1, IT_W));
-                    } else {
-                      Inst* vals = f->emitEnd(hitB, Op::Load, IT_W, IRFunc::zeroLoc,
-                                              f->emitEnd(hitB, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(hitB, kHmValsOff, IT_W)));
-                      vals->size = 8;
-                      vals->tc = kTcHmVals;
-                      Inst* vp = f->emitEnd(hitB, Op::Add, IT_W, IRFunc::zeroLoc,
-                                            f->emitEnd(hitB, Op::Add, IT_W, IRFunc::zeroLoc, vals, f->emitConstEnd(hitB, (i64)sizeof(JHeader), IT_W)),
-                                            f->emitEnd(hitB, Op::Shl, IT_W, IRFunc::zeroLoc, slot, f->emitConstEnd(hitB, 3, IT_W)));
-                      Inst* v = f->emitEnd(hitB, Op::Load, IT_W, IRFunc::zeroLoc, vp);
-                      v->size = 8;
-                      v->tc = (u8)(kTcArrBase + 4);
-                      if (isPut) {
-                        Inst* stV = f->emitEnd(hitB, Op::Store, IT_VOID, IRFunc::zeroLoc, vp, ca[2]);
-                        stV->size = 8;
-                        stV->tc = (u8)(kTcArrBase + 4);
-                      }
-                      storeTo(hitB, resSlot, v);
-                    }
-                    irEmitBr(f, hitB, joinB, IRFunc::zeroLoc);
-                  });
+                  emitHmProbe0(
+                      cur, ca[0], ca[1], isPut ? slowB : nullKeysB, slowB,
+                      [&](Block* emptySlotB, Inst* slot, Inst* h, Inst* keys, Inst* cap, Inst* hashes) {
+                        if (isPut) {
+                          emitHmEmptyInsert(emptySlotB, ca[0], ca[1], ca[2], slot, h, keys, cap, hashes, resSlot, 0, slowB, joinB);
+                        } else {
+                          storeTo(emptySlotB, probeStateSlot,
+                                  f->emitEnd(emptySlotB, Op::Or, IT_W, IRFunc::zeroLoc, slot, f->emitConstEnd(emptySlotB, 1LL << 32, IT_W)));
+                          storeTo(emptySlotB, probeHashSlot, h);
+                          storeTo(emptySlotB, resSlot, isGetDef ? ca[2] : f->emitConstEnd(emptySlotB, 0, IT_W));
+                          irEmitBr(f, emptySlotB, joinB, IRFunc::zeroLoc);
+                        }
+                      },
+                      [&](Block* hitB, Inst* slot) {
+                        if (probeStateSlot)
+                          storeTo(hitB, probeStateSlot, slot);
+                        if (isHasKey) {
+                          storeTo(hitB, resSlot, f->emitConstEnd(hitB, 1, IT_W));
+                        } else {
+                          Inst* vals = f->emitEnd(hitB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                                  f->emitEnd(hitB, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(hitB, kHmValsOff, IT_W)));
+                          vals->size = 8;
+                          vals->tc = kTcHmVals;
+                          Inst* vp = f->emitEnd(hitB, Op::Add, IT_W, IRFunc::zeroLoc,
+                                                f->emitEnd(hitB, Op::Add, IT_W, IRFunc::zeroLoc, vals, f->emitConstEnd(hitB, (i64)sizeof(JHeader), IT_W)),
+                                                f->emitEnd(hitB, Op::Shl, IT_W, IRFunc::zeroLoc, slot, f->emitConstEnd(hitB, 3, IT_W)));
+                          Inst* v = f->emitEnd(hitB, Op::Load, IT_W, IRFunc::zeroLoc, vp);
+                          v->size = 8;
+                          v->tc = (u8)(kTcArrBase + 4);
+                          if (isPut) {
+                            Inst* stV = f->emitEnd(hitB, Op::Store, IT_VOID, IRFunc::zeroLoc, vp, ca[2]);
+                            stV->size = 8;
+                            stV->tc = (u8)(kTcArrBase + 4);
+                          }
+                          storeTo(hitB, resSlot, v);
+                        }
+                        irEmitBr(f, hitB, joinB, IRFunc::zeroLoc);
+                      });
                   if (!isPut) {
-                    storeTo(emptyB, resSlot, isGetDef ? ca[2] : f->emitConstEnd(emptyB, 0, IT_W));
-                    irEmitBr(f, emptyB, joinB, IRFunc::zeroLoc);
+                    storeTo(nullKeysB, probeStateSlot, f->emitConstEnd(nullKeysB, -1, IT_W));
+                    storeTo(nullKeysB, resSlot, isGetDef ? ca[2] : f->emitConstEnd(nullKeysB, 0, IT_W));
+                    irEmitBr(f, nullKeysB, joinB, IRFunc::zeroLoc);
                   }
+                  if (probeStateSlot)
+                    storeTo(slowB, probeStateSlot, f->emitConstEnd(slowB, -1, IT_W));
                   if (isPut) {
                     Inst* sr = emitHostCall(slowB, isExactHm ? "jvm_hm_put" : "jvm_map_put", IT_W, {ca[0], ca[1], ca[2]});
                     storeTo(slowB, resSlot, sr);
@@ -31292,10 +31681,14 @@ struct JvmJit {
                   }
                   irEmitBr(f, slowB, joinB, IRFunc::zeroLoc);
                   cur = joinB;
+                  if (isPut)
+                    blkHmProbe.map = nullptr;
+                  else
+                    blkHmProbe = {ca[0], ca[1], probeStateSlot, probeHashSlot};
                   return stk.push_back({loadFrom(cur, resSlot, IT_W), isHasKey ? JT_INT : JT_REF}), true;
                 }
               }
-            } else if (cn == "java/util/ArrayList" || cn == "java/util/List") {
+            } else if (hotInline && (cn == "java/util/ArrayList" || cn == "java/util/List")) {
               bool isExactAl = (cn == "java/util/ArrayList" && !rt.hasConcreteSubclass(rt.clsArrayList)) ||
                                (instExactCls.count(ca[0]) && instExactCls[ca[0]] == rt.clsArrayList);
               auto emitAlGuard = [&](Block* slowB) {
@@ -31471,7 +31864,7 @@ struct JvmJit {
                 cur = joinB;
                 return stk.push_back({loadFrom(cur, resSlot, IT_W), JT_INT}), true;
               }
-            } else if (cn == "java/util/ArrayList$Itr" || cn == "java/util/Iterator") {
+            } else if (hotInline && (cn == "java/util/ArrayList$Itr" || cn == "java/util/Iterator")) {
               bool isExactItr = (cn == "java/util/ArrayList$Itr") ||
                                 (instExactCls.count(ca[0]) && instExactCls[ca[0]] == rt.clsItr);
               const i64 kItrArrOff = (i64)(sizeof(JHeader) + offsetof(JItrFields, arr));
@@ -31567,7 +31960,7 @@ struct JvmJit {
                 cur = joinB;
                 return stk.push_back({loadFrom(cur, resSlot, IT_W), JT_REF}), true;
               }
-            } else if (cn == "java/util/Random" && mn == "nextInt" && rt.clsRandom && !rt.clsRandom->fields.empty()) {
+            } else if (hotInline && cn == "java/util/Random" && mn == "nextInt" && rt.clsRandom && !rt.clsRandom->fields.empty()) {
               emitNullCheck(ca[0]);
               const u8 kSeedTc = fieldTbaa(rt.clsRandom, rt.clsRandom->fields[0].offset, false);
               Inst* seedAddr = f->emitEnd(cur, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(cur, rt.clsRandom->fields[0].offset, IT_W));
@@ -31619,9 +32012,114 @@ struct JvmJit {
               irEmitBr(f, slowB, joinB, IRFunc::zeroLoc);
               cur = joinB;
               return stk.push_back({loadFrom(cur, resSlot, IT_W), JT_INT}), true;
+            } else if (cn == "java/nio/ByteBuffer" &&
+                       (mn == "getInt" || mn == "putInt" || mn == "getLong" || mn == "putLong" ||
+                        mn == "getFloat" || mn == "putFloat" || mn == "getDouble" || mn == "putDouble")) {
+              bool isPut = (mn[0] == 'p');
+              bool is64 = (mn == "getLong" || mn == "putLong" || mn == "getDouble" || mn == "putDouble");
+              bool isFp = (mn == "getFloat" || mn == "putFloat" || mn == "getDouble" || mn == "putDouble");
+              bool isIdx = isPut ? (pRaw.size() == 2 && pRaw[0] == 'I') : (pRaw.size() == 1 && pRaw[0] == 'I');
+              if ((!isPut && (pRaw.empty() || isIdx)) || (isPut && (pRaw.size() == 1 || isIdx))) {
+                blkHmProbe.map = nullptr;
+                emitNullCheck(ca[0]);
+                const u8 sz = is64 ? 8 : 4;
+                const i64 kBbHbOff = (i64)(sizeof(JHeader) + offsetof(JByteBufFields, hb));
+                const i64 kBbPosOff = (i64)(sizeof(JHeader) + offsetof(JByteBufFields, pos));
+                const i64 kBbLimOff = (i64)(sizeof(JHeader) + offsetof(JByteBufFields, lim));
+                const i64 kBbOffOff = (i64)(sizeof(JHeader) + offsetof(JByteBufFields, offset));
+                const i64 kBbBeOff = (i64)(sizeof(JHeader) + offsetof(JByteBufFields, bigEndian));
+                Inst* posAddr = isIdx ? nullptr : f->emitEnd(cur, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(cur, kBbPosOff, IT_W));
+                Inst* at = isIdx ? ca[1] : f->emitEnd(cur, Op::Load, IT_W, IRFunc::zeroLoc, posAddr);
+                if (!isIdx) {
+                  at->size = 4;
+                  at->sign = true;
+                  at->tc = kTcBbPos;
+                }
+                Inst* lim = f->emitEnd(cur, Op::Load, IT_W, IRFunc::zeroLoc,
+                                       f->emitEnd(cur, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(cur, kBbLimOff, IT_W)));
+                lim->size = 4;
+                lim->sign = true;
+                lim->tc = kTcBbLim;
+                Inst* endAt = f->emitEnd(cur, Op::Add, IT_W, IRFunc::zeroLoc, at, f->emitConstEnd(cur, (i64)sz, IT_W));
+                Inst* geZ = f->emitEnd(cur, Op::LeS, IT_W, IRFunc::zeroLoc, f->emitConstEnd(cur, 0, IT_W), at);
+                Inst* leLim = f->emitEnd(cur, Op::LeS, IT_W, IRFunc::zeroLoc, endAt, lim);
+                Block *fastB = f->newBlock(nullptr), *slowB = f->newBlock(nullptr), *joinB = f->newBlock(nullptr);
+                Inst* resSlot = mkValSlot(irKind(toIRType(rty)));
+                vmEmitCondBrProb(f, cur, f->emitEnd(cur, Op::And, IT_W, IRFunc::zeroLoc, geZ, leLim), fastB, slowB, VM_PROB_LIKELY);
+                Inst* hb = f->emitEnd(fastB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                      f->emitEnd(fastB, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(fastB, kBbHbOff, IT_W)));
+                hb->size = 8;
+                hb->tc = kTcBbHb;
+                Inst* off = f->emitEnd(fastB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                       f->emitEnd(fastB, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(fastB, kBbOffOff, IT_W)));
+                off->size = 4;
+                off->sign = true;
+                off->tc = kTcBbOff;
+                Inst* be = f->emitEnd(fastB, Op::Load, IT_W, IRFunc::zeroLoc,
+                                      f->emitEnd(fastB, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(fastB, kBbBeOff, IT_W)));
+                be->size = 1;
+                be->sign = false;
+                be->tc = kTcBbBe;
+                Inst* needSwap = f->emitEnd(fastB, M.bigEndian ? Op::Eq : Op::Ne, IT_W, IRFunc::zeroLoc, be, f->emitConstEnd(fastB, 0, IT_W));
+                Inst* ptr = f->emitEnd(fastB, Op::Add, IT_W, IRFunc::zeroLoc,
+                                       f->emitEnd(fastB, Op::Add, IT_W, IRFunc::zeroLoc, hb, f->emitConstEnd(fastB, (i64)sizeof(JHeader), IT_W)),
+                                       f->emitEnd(fastB, Op::Add, IT_W, IRFunc::zeroLoc, off, at));
+                if (!isPut) {
+                  Inst* raw = f->emitEnd(fastB, Op::Load, IT_W, IRFunc::zeroLoc, ptr);
+                  raw->size = sz;
+                  raw->sign = false;
+                  raw->aux = 1;
+                  raw->tc = 0;
+                  Inst* sw = f->emitEnd(fastB, Op::Bswap, IT_W, IRFunc::zeroLoc, raw);
+                  sw->imm = sz * 8;
+                  Inst* bits = f->emitEnd(fastB, Op::Select, IT_W, IRFunc::zeroLoc, needSwap, sw, raw);
+                  if (!isIdx) {
+                    Inst* stP = f->emitEnd(fastB, Op::Store, IT_VOID, IRFunc::zeroLoc, posAddr, endAt);
+                    stP->size = 4;
+                    stP->tc = kTcBbPos;
+                  }
+                  Inst* val = isFp ? f->emitEnd(fastB, Op::Bitcast, is64 ? IT_F64 : IT_F32, IRFunc::zeroLoc, bits)
+                                   : (is64 ? bits : ext(fastB, Op::SExt, bits, 32));
+                  storeTo(fastB, resSlot, val);
+                } else {
+                  Inst* valArg = isIdx ? ca[2] : ca[1];
+                  Inst* bits = isFp ? f->emitEnd(fastB, Op::Bitcast, IT_W, IRFunc::zeroLoc, valArg) : valArg;
+                  Inst* sw = f->emitEnd(fastB, Op::Bswap, IT_W, IRFunc::zeroLoc, bits);
+                  sw->imm = sz * 8;
+                  Inst* outBits = f->emitEnd(fastB, Op::Select, IT_W, IRFunc::zeroLoc, needSwap, sw, bits);
+                  Inst* st = f->emitEnd(fastB, Op::Store, IT_VOID, IRFunc::zeroLoc, ptr, outBits);
+                  st->size = sz;
+                  st->aux = 1;
+                  st->tc = 0;
+                  if (!isIdx) {
+                    Inst* stP = f->emitEnd(fastB, Op::Store, IT_VOID, IRFunc::zeroLoc, posAddr, endAt);
+                    stP->size = 4;
+                    stP->tc = kTcBbPos;
+                  }
+                  storeTo(fastB, resSlot, ca[0]);
+                }
+                irEmitBr(f, fastB, joinB, IRFunc::zeroLoc);
+                Inst* buf = packArgsToSlot(slowB, ca);
+                Inst* sraw = emitRawHostCall(slowB, blkCatch ? "jvm_try_builtin_call" : "jvm_builtin_call", IT_W,
+                                             {f->emitConstEnd(slowB, (intptr_t)pinStr(cn), IT_W),
+                                              f->emitConstEnd(slowB, (intptr_t)pinStr(mn), IT_W),
+                                              f->emitConstEnd(slowB, (intptr_t)pinStr(md), IT_W),
+                                              buf, f->emitConstEnd(slowB, (i64)ca.size(), IT_W)});
+                emitCheckPendExc(slowB);
+                storeTo(slowB, resSlot, unpackRet(slowB, sraw, rty));
+                irEmitBr(f, slowB, joinB, IRFunc::zeroLoc);
+                cur = joinB;
+                return stk.push_back({loadFrom(cur, resSlot, toIRType(rty)), rty}), true;
+              }
             } else if (cn == "java/lang/Integer") {
               if (mn == "valueOf") {
                 Inst* iv = pRaw[0] == 'I' ? ca[0] : emitHostCall(cur, "jvm_parse_i", IT_W, {ca[0]});
+                if (iv->op == Op::Const && iv->imm >= -128 && iv->imm <= 127) {
+                  Inst* res = f->emitConstEnd(cur, (intptr_t)jvmBoxInt((int32_t)iv->imm), IT_W);
+                  blkNonNull.insert(res);
+                  instExactCls[res] = rt.clsInteger;
+                  return stk.push_back({res, JT_REF}), true;
+                }
                 if (hotInline && rt.clsInteger && rt.clsInteger->instSize <= kMaxSmallBytes) {
                   Inst* resSlot = mkValSlot(0);
                   Block *cacheB = f->newBlock(nullptr), *allocB = f->newBlock(nullptr), *hitB = f->newBlock(nullptr), *missB = f->newBlock(nullptr), *joinB = f->newBlock(nullptr);
@@ -31662,9 +32160,13 @@ struct JvmJit {
                   cur = joinB;
                   Inst* res = loadFrom(cur, resSlot, IT_W);
                   blkNonNull.insert(res);
+                  instExactCls[res] = rt.clsInteger;
                   return stk.push_back({res, JT_REF}), true;
                 }
-                return pushRes(emitHostCall(cur, "jvm_box_i", IT_W, {iv})), true;
+                Inst* res = emitHostCall(cur, "jvm_box_i", IT_W, {iv});
+                blkNonNull.insert(res);
+                instExactCls[res] = rt.clsInteger;
+                return stk.push_back({res, JT_REF}), true;
               }
               if (mn == "intValue")
                 return emitUnboxLoad(rt.clsInteger, IT_W, 4, true, JT_INT);
@@ -31715,6 +32217,8 @@ struct JvmJit {
                                       f->emitEnd(cur, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(cur, rt.clsEnum->fields[0].offset, IT_W)));
                 ld->size = 8;
                 ld->tc = TC_RO;
+                blkNonNull.insert(ld);
+                instExactCls[ld] = rt.clsString;
                 return stk.push_back({ld, JT_REF}), true;
               }
               if (mn == "ordinal") {
@@ -31767,17 +32271,77 @@ struct JvmJit {
             }
             // Generic unified descriptor-table host call for all remaining built-in JDK methods.
             if (const BuiltinDesc* bd = findBuiltinDesc(cn, mn, md, pRaw)) {
+              blkHmProbe.map = nullptr;
               std::vector<Inst*> args = ca;
               if (bd->hasDefArg)
                 args.push_back(f->emitConstEnd(cur, bd->defArg, IT_W));
               Inst* res = emitHostCallVec(cur, bd->host, sigCharToIR(bd->sig[0]), args);
+              if (rty == JT_REF) {
+                if ((cn == "java/util/HashMap" || cn == "java/util/Map") && (mn == "keySet" || mn == "values")) {
+                  bool isExHm = (cn == "java/util/HashMap") || (instExactCls.count(ca[0]) && instExactCls[ca[0]] == rt.clsHashMap);
+                  if (isExHm) {
+                    blkNonNull.insert(res);
+                    instExactCls[res] = rt.clsArrayList;
+                  }
+                } else if (mn == "iterator" &&
+                           (cn == "java/util/HashSet" || cn == "java/util/ArrayList" ||
+                            (instExactCls.count(ca[0]) && (instExactCls[ca[0]] == rt.clsHashSet || instExactCls[ca[0]] == rt.clsArrayList)))) {
+                  blkNonNull.insert(res);
+                  instExactCls[res] = rt.clsItr;
+                }
+              }
               pushRes(res);
               return true;
             }
             return false;
           };
 
-          if (!lowerBuiltin()) {
+          auto emitPeelSelfCall = [&](const std::vector<Inst*>& args) -> bool {
+            std::vector<Inst*> pLoc(locSlot.size(), nullptr), pStk(stkSlot.size(), nullptr);
+            for (size_t k = 0; k < locSlot.size(); k++)
+              if (locSlot[k])
+                pLoc[k] = mkValSlot((u32)(k % 3));
+            for (size_t k = 0; k < stkSlot.size(); k++)
+              if (stkSlot[k])
+                pStk[k] = mkValSlot((u32)(k % 3));
+            size_t sl = 0, ai = 0;
+            if (!m.isStatic) {
+              storeTo(cur, pLoc[0], args[ai++]);
+              sl = 1;
+            }
+            for (JType pt : m.params) {
+              u8 k = irKind(toIRType(pt));
+              Inst* av = args[ai++];
+              storeTo(cur, pLoc[sl * 3 + k], pt == JT_INT ? ext(cur, Op::SExt, av, 32) : av);
+              sl += isCat2(pt) ? 2 : 1;
+            }
+            Block* pRetBlk = f->newBlock(nullptr);
+            Inst* pRetSlot = m.ret != JT_VOID ? mkValSlot(irKind(toIRType(m.ret))) : nullptr;
+            std::vector<Block*> pBlks(nBlk, nullptr);
+            for (size_t pb = 0; pb < nBlk; pb++)
+              if (visited[pb])
+                pBlks[pb] = f->newBlock(nullptr);
+            irEmitBr(f, cur, pBlks[0], IRFunc::zeroLoc);
+            SelfPeelCtx subCtx{&pLoc, &pStk, pRetBlk, pRetSlot};
+            for (size_t pb = 0; pb < nBlk; pb++)
+              if (visited[pb] && !selfLower(selfLower, pb, pBlks[pb], pBlks, bcePc, nullFreePc, noSextPc, false, &subCtx))
+                return false;
+            cur = pRetBlk;
+            if (pRetSlot)
+              stk.push_back({loadFrom(cur, pRetSlot, toIRType(m.ret)), m.ret});
+            return true;
+          };
+          bool keepHmProbe = ((cn == "java/lang/Integer" || cn == "java/lang/Long" || cn == "java/lang/Double" ||
+                               cn == "java/lang/Float" || cn == "java/lang/Boolean" || cn == "java/lang/Character" ||
+                               cn == "java/lang/Byte" || cn == "java/lang/Short") &&
+                              (mn == "valueOf" || mn == "compare" || mn.find("Value") != std::string::npos)) ||
+                             cn == "java/lang/Math" || cn == "java/lang/StrictMath" ||
+                             ((cn == "java/util/HashMap" || cn == "java/util/Map") &&
+                              (mn == "get" || mn == "getOrDefault" || mn == "containsKey" || mn == "put"));
+          if (lowerBuiltin()) {
+            if (!keepHmProbe)
+              blkHmProbe.map = nullptr;
+          } else {
             JClass* tc = rt.resolveClass(cn);
             if (!tc)
               return false;
@@ -31791,6 +32355,7 @@ struct JvmJit {
               if ((!tm || tm->isAbstract) && op == 0xb7)
                 tm = rt.findIfaceDefaultMethod(tc, mn, md);
               if (!tm && tc->isBuiltin) {
+                blkHmProbe.map = nullptr;
                 Inst* buf = packArgsToSlot(cur, ca);
                 Inst* raw = emitRawHostCall(cur, blkCatch ? "jvm_try_builtin_call" : "jvm_builtin_call", IT_W,
                                             {f->emitConstEnd(cur, (intptr_t)pinStr(cn), IT_W),
@@ -31803,12 +32368,20 @@ struct JvmJit {
               } else if (!tm) {
                 return false;
               } else if (tm->irFuncIdx != ~0u && canDirectCallInTry(tm)) {
-                Inst* c = f->emitEnd(cur, Op::Call, toIRType(rty));
-                c->imm = tm->irFuncIdx;
-                for (Inst* a : ca)
-                  addArg(c, a);
-                pushRes(c);
+                if (!isPureLeafMethod(tm))
+                  blkHmProbe.map = nullptr;
+                if (canSelfPeel && !peel && tm == &m) {
+                  if (!emitPeelSelfCall(ca))
+                    return false;
+                } else {
+                  Inst* c = f->emitEnd(cur, Op::Call, toIRType(rty));
+                  c->imm = tm->irFuncIdx;
+                  for (Inst* a : ca)
+                    addArg(c, a);
+                  pushRes(c);
+                }
               } else {
+                blkHmProbe.map = nullptr;
                 // Callee fell back to interpreter or call may throw a caught exception: invoke via bridge.
                 Inst* buf = packArgsToSlot(cur, ca);
                 Inst* raw = emitRawHostCall(cur, blkCatch ? "jvm_try_invoke_method" : "jvm_invoke_method", IT_W,
@@ -31827,6 +32400,16 @@ struct JvmJit {
                   vidx = baseM->vtableIdx;
               std::vector<JvmRuntime::ChaTarget> targets;
               rt.collectChaTargets(tc, mn, md, targets);
+              if (instExactCls.count(ca[0])) {
+                JClass* exactRecv = instExactCls[ca[0]];
+                for (const auto& t : targets)
+                  if (t.cls == exactRecv) {
+                    JvmRuntime::ChaTarget only = t;
+                    targets.clear();
+                    targets.push_back(only);
+                    break;
+                  }
+              }
 
               auto emitTargetCall = [&](Block* b, const JvmRuntime::ChaTarget& t) -> Inst* {
                 if (t.lambda) {
@@ -31878,10 +32461,18 @@ struct JvmJit {
 
               bool guardIface = rt.usesDynamicProxy && (op == 0xb9 || tc == rt.clsObject);
               if (allSame && allJitted && uniqueM && !guardIface) {
+                if (!isPureLeafMethod(uniqueM))
+                  blkHmProbe.map = nullptr;
                 // Monomorphic CHA devirtualization (regular method OR direct lambda!).
-                Inst* c = emitTargetCall(cur, targets[0]);
-                pushRes(c);
+                if (canSelfPeel && !peel && uniqueM == &m && !targets[0].lambda) {
+                  if (!emitPeelSelfCall(ca))
+                    return false;
+                } else {
+                  Inst* c = emitTargetCall(cur, targets[0]);
+                  pushRes(c);
+                }
               } else if (allJitted && targets.size() >= 1 && targets.size() <= 4) {
+                blkHmProbe.map = nullptr;
                 // Polymorphic inline dispatch (PIC): guarded direct calls so RIR can inline subclasses & lambdas!
                 Inst* clsPtrAddr = f->emitEnd(cur, Op::Add, IT_W, IRFunc::zeroLoc, ca[0], f->emitConstEnd(cur, (i64)offsetof(JHeader, cls), IT_W));
                 Inst* dynCls = f->emitEnd(cur, Op::Load, IT_W, IRFunc::zeroLoc, clsPtrAddr);
@@ -31911,6 +32502,7 @@ struct JvmJit {
                 if (resSlot)
                   stk.push_back({loadFrom(cur, resSlot, toIRType(rty)), rty});
               } else {
+                blkHmProbe.map = nullptr;
                 Inst* r = emitRawVirtualCall(cur, mn, md, ca, rty, vidx);
                 if (rty != JT_VOID)
                   stk.push_back({r, rty});
@@ -31918,6 +32510,7 @@ struct JvmJit {
             }
           }
         } else if (op == 0xba) {
+          blkHmProbe.map = nullptr;
           // invokedynamic (StringConcatFactory)
           uint16_t cpIdx = rdU2(code, pc + 1);
           const CpEntry& indy = cls.cp[cpIdx];
@@ -31944,6 +32537,7 @@ struct JvmJit {
             Inst* lam = emitHostCall(cur, "jvm_new_lambda", IT_W,
                                      {f->emitConstEnd(cur, (intptr_t)linfo, IT_W), buf, f->emitConstEnd(cur, (i64)ca.size(), IT_W)});
             blkNonNull.insert(lam);
+            instExactCls[lam] = linfo->synthCls;
             stk.push_back({lam, JT_REF});
             pc = nxt;
             continue;
@@ -32003,7 +32597,7 @@ struct JvmJit {
             stk.push_back({emitHostCall(cur, "jvm_sbuf_new", IT_W, {}), JT_REF});
           } else if (tc == rt.clsString) {
             stk.push_back({emitHostCall(cur, "jvm_new_strbox", IT_W, {}), JT_REF});
-          } else if (tc->instSize <= kMaxSmallBytes) {
+          } else if (hotAlloc && tc->instSize <= kMaxSmallBytes) {
             Inst* objR = emitInlineBumpAlloc(
                 cur, tc->instSize,
                 [&](Block* fastB, Inst* p, size_t) {
@@ -32044,7 +32638,7 @@ struct JvmJit {
                                              : elemSz == 4   ? 2
                                                              : 3;
           size_t maxInlineElems = (kMaxSmallBytes - sizeof(JHeader)) >> elemShift;
-          if (lenV->op == Op::Const && lenV->imm >= 0 && (size_t)lenV->imm <= maxInlineElems) {
+          if (hotAlloc && lenV->op == Op::Const && lenV->imm >= 0 && (size_t)lenV->imm <= maxInlineElems) {
             size_t total = sizeof(JHeader) + ((size_t)lenV->imm << elemShift);
             Inst* arrR = emitInlineBumpAlloc(
                 cur, total,
@@ -32175,6 +32769,7 @@ struct JvmJit {
             Inst* br = irEmitCondBr(f, nonNullB, match, okB, emitTrap(3, nullptr, nullptr), IRFunc::zeroLoc);
             br->aux = 999;
             cur = okB;
+            instExactCls[objPtr] = tc;
             stk.push_back({objPtr, JT_REF});
           } else {
             Inst* c = emitHostCall(cur, "jvm_checkcast", IT_W, {objPtr, f->emitConstEnd(cur, (intptr_t)tc, IT_W)});
@@ -32207,8 +32802,10 @@ struct JvmJit {
             stk.push_back({ext(cur, Op::SExt, c, 32), JT_INT});
           }
         } else if (op == 0xc2) {
+          blkHmProbe.map = nullptr;
           emitHostCall(cur, "jvm_monitorenter", IT_VOID, {pop().v});
         } else if (op == 0xc3) {
+          blkHmProbe.map = nullptr;
           emitHostCall(cur, "jvm_monitorexit", IT_VOID, {pop().v});
         } else
           return false;
@@ -32219,6 +32816,11 @@ struct JvmJit {
         irEmitBr(f, cur, tgtMap[(size_t)pcToBlk[endPc]], IRFunc::zeroLoc);
       }
       return true;
+    };
+    auto lowerOneBlock = [&](size_t bi, Block* startBlk, const std::vector<Block*>& tgtMap,
+                             const std::vector<uint8_t>& bcePc, const std::vector<uint8_t>& nullFreePc,
+                             const std::vector<uint8_t>& noSextPc, bool isSlowCopy = false) -> bool {
+      return lowerOneBlockImpl(lowerOneBlockImpl, bi, startBlk, tgtMap, bcePc, nullFreePc, noSextPc, isSlowCopy, nullptr);
     };
 
     auto emitSimdOuterLoop = [&](const SimdOuterLoop& S, Block* guardB, Block* slowHdr,
@@ -32753,6 +33355,7 @@ struct JvmJit {
       // Select outermost eligible BCE loops strictly inside this region (not overlapping selected SIMD loops).
       std::vector<size_t> selLoops;
       if (depth < 3 && clonedBlocks < kMaxClonedBlocks) {
+        std::vector<uint8_t> elig(bceLoops.size(), 0);
         for (size_t li = 0; li < bceLoops.size(); li++) {
           const BceLoop& L = bceLoops[li];
           if (!isRoot && L.body.size() >= regBlks.size())
@@ -32765,30 +33368,28 @@ struct JvmJit {
             }
           if (!subset)
             continue;
-          // Ensure L has at least one check not already eliminated.
-          bool addsWork = false;
+          // Ensure L has at least one check not already eliminated (skip cloning big outer loops for null-only checks).
+          bool addsBce = false, addsNull = false;
           for (const BceAccess& a : L.bceAcc)
             if (!curBcePc[a.pc])
-              addsWork = true;
+              addsBce = true;
           for (const NullAccess& na : L.nullAcc)
             if (!curBcePc[na.pc] && !curNullPc[na.pc])
-              addsWork = true;
-          if (!addsWork)
+              addsNull = true;
+          if (!addsBce && (!addsNull || L.body.size() > 6))
             continue;
+          elig[li] = 1;
+        }
+        for (size_t li = 0; li < bceLoops.size(); li++) {
+          if (!elig[li])
+            continue;
+          const BceLoop& L = bceLoops[li];
           // Keep only outermost eligible loops at this level.
           bool enclosed = false;
           for (size_t lj = 0; lj < bceLoops.size(); lj++) {
-            if (lj == li || bceLoops[lj].body.size() <= L.body.size())
+            if (lj == li || !elig[lj] || bceLoops[lj].body.size() <= L.body.size())
               continue;
-            if (!isRoot && bceLoops[lj].body.size() >= regBlks.size())
-              continue;
-            bool jSub = true;
-            for (size_t b : bceLoops[lj].body)
-              if (!inReg[b] || simdClaimed[b]) {
-                jSub = false;
-                break;
-              }
-            if (jSub && bceLoops[lj].inLoop[L.hdr]) {
+            if (bceLoops[lj].inLoop[L.hdr]) {
               enclosed = true;
               break;
             }
@@ -32848,7 +33449,7 @@ struct JvmJit {
           std::vector<Block*> slowTgt = outerTgt;
           for (size_t lb : L.body)
             slowTgt[lb] = curBlks[lb];
-          if (!lowerOneBlock(b, curBlks[b], slowTgt, curBcePc, curNullPc, curNoSextPc))
+          if (!lowerOneBlock(b, curBlks[b], slowTgt, curBcePc, curNullPc, curNoSextPc, true))
             return false;
         }
       }
@@ -32888,22 +33489,37 @@ struct JvmJit {
     std::vector<uint8_t> emptyPc(len, 0);
     if (!lowerRegion(lowerRegion, allBlks, visited, rirBlk, rirBlk, emptyPc, emptyPc, emptyPc, 0, true))
       return false;
-    // Small acyclic leaf Java methods (HotSpot MaxInlineSize-style) benefit from inlining even under -Os.
+    // Small acyclic Java methods (HotSpot MaxInlineSize-style) benefit from inlining even under -Os.
     bool anyLoop = false;
     for (uint8_t fl : blkInLoop)
       if (fl) {
         anyLoop = true;
         break;
       }
-    if (!anyLoop && m.code.size() <= 96 && f->blocks.n <= 10 && !m.isSynchronized && m.exHandlers.empty() &&
+    if (!anyLoop && m.code.size() <= 96 && !m.isSynchronized && m.exHandlers.empty() &&
         m.name != "main" && m.name != "<clinit>") {
       uint32_t oobIdx = hostFnIdx.count("jvm_throw_oob") ? hostFnIdx["jvm_throw_oob"] : ~0u;
-      bool hasCall = false;
-      for (Block* b : f->blocks)
-        for (Inst* ins : b->insts)
-          if (ins->op == Op::Call && (u32)ins->imm != oobIdx)
-            hasCall = true;
-      if (!hasCall)
+      u32 nonTrapBlks = 0, intCalls = 0, hostCalls = 0;
+      bool selfRec = false;
+      for (Block* b : f->blocks) {
+        bool isTrapB = false;
+        for (Inst* ins : b->insts) {
+          if (ins->op != Op::Call)
+            continue;
+          u32 cid = (u32)ins->imm;
+          if (cid == oobIdx)
+            isTrapB = true;
+          else if (cid < nUserFuncs) {
+            if (cid == f->index)
+              selfRec = true;
+            intCalls++;
+          } else
+            hostCalls++;
+        }
+        if (!isTrapB)
+          nonTrapBlks++;
+      }
+      if (!selfRec && hostCalls == 0 && intCalls == 0 && nonTrapBlks <= 16)
         f->inlineHint = true;
     }
     return true;
@@ -32946,7 +33562,7 @@ struct JvmJit {
       if (c->isBuiltin || c->lambdaInfo)
         continue;
       for (auto& m : c->methods) {
-        if (m.code.empty() || (pendingOnly && (m.jitFn || m.jitFailed)))
+        if (m.code.empty() || m.name == "<clinit>" || (pendingOnly && (m.jitFn || m.jitFailed)))
           continue;
         m.symName = c->name + "$" + m.name + "$" + m.desc;
         IRFunc* f = vmAddIRFunc(M, m.symName.c_str(), toIRType(m.ret), {}, true);
@@ -32961,6 +33577,7 @@ struct JvmJit {
     }
     if (nFuncs == 0)
       return true;
+    nUserFuncs = M.funcs.n;
 
     // Conservative interprocedural exception analysis (noThrow & onlyImplicitRuntimeThrow)
     // so try blocks can emit direct RIR calls & CHA/PIC without setjmp() when sound.

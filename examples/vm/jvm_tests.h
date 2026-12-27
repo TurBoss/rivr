@@ -8224,6 +8224,269 @@ static int runJvmGapOptTests(bool verifyIr, bool dumpIr) {
     gHeap.freeAll();
   }
 
+  // 7. Round 3 optimizations: capturing lambda devirt/inlining, HashMap get->put reuse + probe-0 insert +
+  //    inline Integer key-eq + radix Arrays.sort(int[]), and ByteBuffer unaligned 32/64-bit BE/LE fast paths.
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    ClassWriter cw("GapRound3Test", "java/lang/Object");
+    uint16_t mLmf = cw.addMember(CP_Methodref, "java/lang/invoke/LambdaMetafactory", "metafactory",
+                                 "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+                                 "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)"
+                                 "Ljava/lang/invoke/CallSite;");
+    uint16_t mhLmf = cw.addMethodHandle(6, mLmf);
+    uint16_t mhLamA = cw.addMethodHandle(6, cw.addMember(CP_Methodref, "GapRound3Test", "lamScaleAdd", "(III)I"));
+    uint16_t mhLamB = cw.addMethodHandle(6, cw.addMember(CP_Methodref, "GapRound3Test", "lamArrAccum", "([II)I"));
+    uint16_t mtSam = cw.addMethodType("(I)I");
+    uint16_t bsmA = cw.addBootstrapMethod(mhLmf, {mtSam, mhLamA, mtSam});
+    uint16_t bsmB = cw.addBootstrapMethod(mhLmf, {mtSam, mhLamB, mtSam});
+    uint16_t idLamA = cw.addInvokeDynamic(bsmA, "applyAsInt", "(II)Ljava/util/function/IntUnaryOperator;");
+    uint16_t idLamB = cw.addInvokeDynamic(bsmB, "applyAsInt", "([I)Ljava/util/function/IntUnaryOperator;");
+    uint16_t mApply = cw.addMember(CP_InterfaceMethodref, "java/util/function/IntUnaryOperator", "applyAsInt", "(I)I");
+
+    uint16_t cHm = cw.addClass("java/util/HashMap"), cHs = cw.addClass("java/util/HashSet");
+    uint16_t mHmInit = cw.addMember(CP_Methodref, "java/util/HashMap", "<init>", "(I)V");
+    uint16_t mHmGetDef = cw.addMember(CP_Methodref, "java/util/HashMap", "getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mHmPut = cw.addMember(CP_Methodref, "java/util/HashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mHmSize = cw.addMember(CP_Methodref, "java/util/HashMap", "size", "()I");
+    uint16_t mHsInit = cw.addMember(CP_Methodref, "java/util/HashSet", "<init>", "()V");
+    uint16_t mHsAdd = cw.addMember(CP_Methodref, "java/util/HashSet", "add", "(Ljava/lang/Object;)Z");
+    uint16_t mHsSize = cw.addMember(CP_Methodref, "java/util/HashSet", "size", "()I");
+    uint16_t mIntVal = cw.addMember(CP_Methodref, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
+    uint16_t mIntUnbox = cw.addMember(CP_Methodref, "java/lang/Integer", "intValue", "()I");
+    uint16_t mSortI = cw.addMember(CP_Methodref, "java/util/Arrays", "sort", "([I)V");
+
+    uint16_t mBbAlloc = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "allocate", "(I)Ljava/nio/ByteBuffer;");
+    uint16_t mBbOrder = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "order", "(Ljava/nio/ByteOrder;)Ljava/nio/ByteBuffer;");
+    uint16_t fBoLe = cw.addMember(CP_Fieldref, "java/nio/ByteOrder", "LITTLE_ENDIAN", "Ljava/nio/ByteOrder;");
+    uint16_t fBoBe = cw.addMember(CP_Fieldref, "java/nio/ByteOrder", "BIG_ENDIAN", "Ljava/nio/ByteOrder;");
+    uint16_t mBbPutI = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "putInt", "(I)Ljava/nio/ByteBuffer;");
+    uint16_t mBbPutIAt = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "putInt", "(II)Ljava/nio/ByteBuffer;");
+    uint16_t mBbGetI = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "getInt", "()I");
+    uint16_t mBbGetIAt = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "getInt", "(I)I");
+    uint16_t mBbPutL = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "putLong", "(J)Ljava/nio/ByteBuffer;");
+    uint16_t mBbGetL = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "getLong", "()J");
+    uint16_t mBbPutD = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "putDouble", "(ID)Ljava/nio/ByteBuffer;");
+    uint16_t mBbGetD = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "getDouble", "(I)D");
+    uint16_t mBbFlip = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "flip", "()Ljava/nio/ByteBuffer;");
+    uint16_t mBbPos = cw.addMember(CP_Methodref, "java/nio/ByteBuffer", "position", "(I)Ljava/nio/ByteBuffer;");
+    uint16_t cUflow = cw.addClass("java/nio/BufferUnderflowException");
+    uint16_t cHexInt = cw.addInt(0x12345678);
+    uint16_t cBigLong = cw.addLong(0x0102030405060708LL);
+    uint16_t cDblVal = cw.addDouble(42.25);
+
+    {  // static int lamScaleAdd(int scale, int bias, int x) { return x * scale + bias; }
+      ByteBuf c;
+      c.put({0x1c, 0x1a, 0x68, 0x1b, 0x60, 0xac});
+      cw.addMethod(0x0009, "lamScaleAdd", "(III)I", 4, 3, std::move(c.b));
+    }
+    {  // static int lamArrAccum(int[] st, int x) { st[0] += x; return st[0]; }
+      ByteBuf c;
+      c.put({0x2a, 0x03, 0x2a, 0x03, 0x2e, 0x1b, 0x60, 0x4f, 0x2a, 0x03, 0x2e, 0xac});
+      cw.addMethod(0x0009, "lamArrAccum", "([II)I", 5, 2, std::move(c.b));
+    }
+    {  // testLambdaAndMap(): exercises two distinct capturing lambdas on IntUnaryOperator,
+       // HashMap getOrDefault->put reuse + probe-0 empty insert, HashSet.add with boxed Integer > 127, and radix sort (n=300).
+      // loc0=fA, loc1=fB, loc2=map, loc3=set, loc4=i, loc5=sum, loc6=key
+      ByteBuf c;
+      c.put({0x06, 0x08});  // scale=3, bias=5
+      c.op2(0xba, idLamA);
+      c.put({0x00, 0x00, 0x4b});
+      c.put({0x04, 0xbc, 10});  // new int[1]
+      c.op2(0xba, idLamB);
+      c.put({0x00, 0x00, 0x4c});
+      c.op2(0xbb, cHm);
+      c.put({0x59, 0x10, 64});
+      c.op2(0xb7, mHmInit);
+      c.put({0x4d});
+      c.op2(0xbb, cHs);
+      c.put({0x59});
+      c.op2(0xb7, mHsInit);
+      c.put({0x4e});
+      c.put({0x03, 0x36, 4, 0x03, 0x36, 5});  // i=0, sum=0
+      size_t lp = c.b.size();
+      c.put({0x15, 4, 0x10, 40});
+      size_t brEnd = c.br(0xa2);
+      // key = Integer.valueOf(200 + (i & 15)) (outside -128..127 cache!)
+      c.put({0x11, 0, 200, 0x15, 4, 0x10, 15, 0x7e, 0x60});
+      c.op2(0xb8, mIntVal);
+      c.put({0x3a, 6});
+      // int prev = map.getOrDefault(key, 0); map.put(key, fA.applyAsInt(prev) + 1);
+      c.put({0x2c, 0x19, 6, 0x03});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHmGetDef);
+      c.op2(0xb6, mIntUnbox);
+      c.put({0x2a, 0x5f});  // fA, prev
+      c.op2(0xb9, mApply);
+      c.put({0x02, 0x00, 0x04, 0x60});
+      c.op2(0xb8, mIntVal);
+      c.put({0x2c, 0x5f, 0x19, 6, 0x5f});
+      c.op2(0xb6, mHmPut);
+      c.put({0x57});
+      // sum += fB.applyAsInt(set.add(key) ? 10 : 1);
+      c.put({0x2d, 0x19, 6});
+      c.op2(0xb6, mHsAdd);
+      size_t brDup = c.br(0x99);
+      c.put({0x10, 10});
+      size_t brJ = c.br(0xa7);
+      c.patchBr(brDup, c.b.size());
+      c.put({0x04});
+      c.patchBr(brJ, c.b.size());
+      c.put({0x2b, 0x5f});
+      c.op2(0xb9, mApply);
+      c.put({0x02, 0x00, 0x15, 5, 0x60, 0x36, 5});
+      c.put({0x84, 4, 1});
+      c.patchBr(c.br(0xa7), lp);
+      c.patchBr(brEnd, c.b.size());
+      // Radix sort check on 300 ints including negatives, INT_MIN, INT_MAX:
+      // arr[k] = (k == 0) ? INT_MIN : (k == 1) ? INT_MAX : ((k * 37) % 500) - 250
+      c.put({0x11, 1, 44, 0xbc, 10, 0x3a, 6});  // int[300] in loc6
+      c.put({0x03, 0x36, 4});
+      size_t lp2 = c.b.size();
+      c.put({0x15, 4, 0x11, 1, 44});
+      size_t brEnd2 = c.br(0xa2);
+      c.put({0x19, 6, 0x15, 4, 0x15, 4, 0x10, 37, 0x68, 0x11, 1, 244, 0x70, 0x11, 0, 250, 0x64, 0x4f});
+      c.put({0x84, 4, 1});
+      c.patchBr(c.br(0xa7), lp2);
+      c.patchBr(brEnd2, c.b.size());
+      c.put({0x19, 6, 0x03});
+      c.op2(0x13, cw.addInt(INT32_MIN));
+      c.put({0x4f, 0x19, 6, 0x04});
+      c.op2(0x13, cw.addInt(INT32_MAX));
+      c.put({0x4f, 0x19, 6});
+      c.op2(0xb8, mSortI);
+      // Verify arr[0]==INT_MIN, arr[299]==INT_MAX, and arr[1] <= arr[150] <= arr[298] -> add 1000
+      c.put({0x19, 6, 0x03, 0x2e});
+      c.op2(0x13, cw.addInt(INT32_MIN));
+      size_t brBad1 = c.br(0xa0);
+      c.put({0x19, 6, 0x11, 1, 43, 0x2e});
+      c.op2(0x13, cw.addInt(INT32_MAX));
+      size_t brBad2 = c.br(0xa0);
+      c.put({0x19, 6, 0x04, 0x2e, 0x19, 6, 0x11, 0, 150, 0x2e});
+      size_t brBad3 = c.br(0xa3);
+      c.put({0x19, 6, 0x11, 0, 150, 0x2e, 0x19, 6, 0x11, 1, 42, 0x2e});
+      size_t brBad4 = c.br(0xa3);
+      c.put({0x15, 5, 0x11, 3, 232, 0x60, 0x36, 5});  // sum += 1000
+      c.patchBr(brBad1, c.b.size());
+      c.patchBr(brBad2, c.b.size());
+      c.patchBr(brBad3, c.b.size());
+      c.patchBr(brBad4, c.b.size());
+      // Return sum + map.size() + set.size() + map.getOrDefault(200, 0).intValue()
+      c.put({0x15, 5, 0x2c});
+      c.op2(0xb6, mHmSize);
+      c.put({0x60, 0x2d});
+      c.op2(0xb6, mHsSize);
+      c.put({0x60, 0x2c, 0x11, 0, 200});
+      c.op2(0xb8, mIntVal);
+      c.put({0x03});
+      c.op2(0xb8, mIntVal);
+      c.op2(0xb6, mHmGetDef);
+      c.op2(0xb6, mIntUnbox);
+      c.put({0x60, 0xac});
+      cw.addMethod(0x0009, "testLambdaAndMap", "()I", 8, 7, std::move(c.b));
+    }
+    {  // testByteBufferFast(): BE & LE relative + unaligned indexed getInt/putInt/getLong/putLong/getDouble/putDouble + underflow check.
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      // ByteBuffer bb = ByteBuffer.allocate(32); (default BIG_ENDIAN)
+      c.put({0x10, 32});
+      c.op2(0xb8, mBbAlloc);
+      c.put({0x4b});
+      // bb.putInt(0x12345678).putLong(0x0102030405060708L); bb.putDouble(13, 42.25); bb.flip();
+      c.put({0x2a});
+      c.op2(0x13, cHexInt);
+      c.op2(0xb6, mBbPutI);
+      c.op2(0x14, cBigLong);
+      c.op2(0xb6, mBbPutL);
+      c.put({0x57, 0x2a, 0x10, 13});
+      c.op2(0x14, cDblVal);
+      c.op2(0xb6, mBbPutD);
+      c.put({0x57, 0x2a, 0x10, 21});
+      c.op2(0xb6, mBbPos);
+      c.op2(0xb6, mBbFlip);
+      c.put({0x57});
+      // int a = bb.getInt(); long b = bb.getLong(); int d = (int)bb.getDouble(13);
+      c.put({0x2a});
+      c.op2(0xb6, mBbGetI);
+      c.put({0x3c, 0x2a});
+      c.op2(0xb6, mBbGetL);
+      c.put({0x41, 0x2a, 0x10, 13});
+      c.op2(0xb6, mBbGetD);
+      c.put({0x8e, 0x36, 4});
+      // Switch to LITTLE_ENDIAN, write unaligned at index 1, read back via getInt(1) and BE getInt(1) byte-swap!
+      c.put({0x2a});
+      c.op2(0xb2, fBoLe);
+      c.op2(0xb6, mBbOrder);
+      c.put({0x04});
+      c.op2(0x13, cHexInt);
+      c.op2(0xb6, mBbPutIAt);
+      c.put({0x57, 0x2a, 0x04});
+      c.op2(0xb6, mBbGetIAt);
+      c.put({0x36, 5});  // loc5 = 0x12345678
+      c.put({0x2a});
+      c.op2(0xb2, fBoBe);
+      c.op2(0xb6, mBbOrder);
+      c.put({0x04});
+      c.op2(0xb6, mBbGetIAt);
+      c.put({0x36, 6});  // loc6 = 0x78563412 (bswapped!)
+      // Trigger BufferUnderflowException on bb.position(20).getInt() inside try/catch -> +7
+      c.put({0x03, 0x36, 7});
+      uint16_t t0 = (uint16_t)c.b.size();
+      c.put({0x2a, 0x10, 20});
+      c.op2(0xb6, mBbPos);
+      c.op2(0xb6, mBbGetI);
+      c.put({0x57});
+      uint16_t e0 = (uint16_t)c.b.size();
+      size_t brOk = c.br(0xa7);
+      uint16_t h0 = (uint16_t)c.b.size();
+      c.put({0x57, 0x10, 7, 0x36, 7});
+      c.patchBr(brOk, c.b.size());
+      ex.push_back({t0, e0, h0, cUflow});
+      // Combine: (a == 0x12345678 ? 100 : 0) + (b == 0x0102030405060708L ? 200 : 0) + d(=42)
+      //        + (loc5 == 0x12345678 ? 300 : 0) + (loc6 == 0x78563412 ? 400 : 0) + loc7(=7) = 1049
+      c.put({0x15, 4, 0x15, 7, 0x60});
+      c.put({0x1b});
+      c.op2(0x13, cHexInt);
+      size_t b1 = c.br(0xa0);
+      c.put({0x10, 100, 0x60});
+      c.patchBr(b1, c.b.size());
+      c.put({0x20});
+      c.op2(0x14, cBigLong);
+      c.put({0x94});
+      size_t b2 = c.br(0x9a);
+      c.put({0x11, 0, 200, 0x60});
+      c.patchBr(b2, c.b.size());
+      c.put({0x15, 5});
+      c.op2(0x13, cHexInt);
+      size_t b3 = c.br(0xa0);
+      c.put({0x11, 1, 44, 0x60});
+      c.patchBr(b3, c.b.size());
+      c.put({0x15, 6});
+      c.op2(0x13, cw.addInt(0x78563412));
+      size_t b4 = c.br(0xa0);
+      c.put({0x11, 1, 144, 0x60});
+      c.patchBr(b4, c.b.size());
+      c.put({0xac});
+      cw.addMethod(0x0009, "testByteBufferFast", "()I", 8, 8, std::move(c.b), std::move(ex));
+    }
+
+    auto b = cw.finish();
+    if (!rt.loadBytes(b.data(), b.size()))
+      return fprintf(stderr, "FAIL GapRound3Test load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    JClass* tc = rt.findClass("GapRound3Test");
+    // Expected for testLambdaAndMap:
+    // fB accumulates +10 for i=0..15 (16 new keys -> 10,20,...,160; sum=1360) and +1 for i=16..39 (24 dups -> 161..184; sum=4140) => 5500
+    // + 1000 (radix sort) + 16 (map.size) + 16 (set.size) + key 200 value (3 hits: 0->6->24->78) = 6610
+    if (!runInterpAndJit(rt, tc, "testLambdaAndMap", "()I", 6610))
+      return 1;
+    if (!runInterpAndJit(rt, tc, "testByteBufferFast", "()I", 1049))
+      return 1;
+    gHeap.freeAll();
+  }
+
   return 0;
 }
 
