@@ -2227,32 +2227,37 @@ Working end to end on all targets:
     read formats, `os.date("*t")`/`time`/`difftime`/`execute`, string GC +
     ephemeron weak tables `__mode` + bounded incremental `collectgarbage`,
     unified `execBytecode` interpreter, compact 88B `LuaTable` + 24B
-    `PropICEntry` + flat open-addressed `TableExtra`/`FlatPropMap`/
-    `StrInternTable` + `TF_HAS_KEY0` index-0 slot + fast non-throwing
-    `execThreadFast` coroutine resume/yield) and RIR SSA JIT (host AVX-512/
-    AVX2/SSE2 detection, direct `IT_VF64` reduction + outer-loop early-exit
-    SPMD SIMD `trySpmdFor`, `tryHoistObjFor` & `tryHoistSpecCallFor`,
-    arbitrary-step `tryHoistFor` with indirect `numArr` & bitwise fusion,
-    fixed 2..4 multi-return via `VM::fastRet[4]`, `analyzePureIntBatch` pure-
-    integer `IT_W` specialization + `bit.*` SSA chains, `OP_TFORLOOP`/`OP_JMPF`
-    OSR + inline `ipairs`/`assert`/`string.sub`, integer-domain `OP_MOD`/
-    `OP_DIV`, inline bump `LuaTable` allocation, speculative side-exit
-    deoptimization `hostDeopt` with per-site liveness, monomorphic `ElemIC`
-    specialization, lazy host declarations, `OP_FORLOOP`/`OP_JMP` OSR with
-    TBAA, and polymorphic ICs). Passes 8 standard Lua benchmarks byte-for-byte
-    against Lua 5.1.5, Lua 5.5.1, and LuaJIT 2.1 with `--verify-ir` clean
-    (**16.86x** Lua 5.1.5, **10.93x** Lua 5.5.1, and **1.77x** LuaJIT 2.1
-    geomean, `16.3 ms` vs `28.9 ms`, `make bench-lua`), passes **510/515**
-    tests in upstream `LuaJIT-test-cleanup/test/test.lua` (100% of functional
-    `lang/`, `lib/` incl. `ffi`/`bit`, `opt/`, `trace/`, `bc/` tests with
-    `--verify-ir`; only 5 strict Lua-5.1 `lib/contents.lua` checks fail for
-    Lua 5.4 additions, vs 505/508 on LuaJIT 2.1), and matches MD5 byte-for-byte
-    with `--verify-ir` on all **30/30** upstream `LuaJIT-test-cleanup/bench/`
-    benchmarks at **1.05x** geomean vs LuaJIT 2.1 (up from `0.67x`; **17/30**
-    beat or tie LuaJIT 2.1, including `spectral-norm` 6.64x, `nsieve` 4.25x,
-    `scimark-lu` 2.91x, `binary-trees` 2.30x, `nbody` 1.80x, `recursive-ack`
-    1.61x, `scimark-sor` 1.60x, `scimark-fft` 1.46x, `sum-file` 1.44x,
-    `mandelbrot-bit` 1.15x, `coroutine-ring` 1.02x, `fasta` 1.02x).
+    `PropICEntry` + 64B `VmSlabPool` inline-24B `LuaString` + flat open-
+    addressed `TableExtra`/`FlatPropMap`/`StrInternTable` + `TF_HAS_KEY0`
+    index-0 slot + computed-goto threaded `execThreadFast` coroutine resume/
+    yield) and RIR SSA JIT (host AVX-512/AVX2/SSE2 detection, direct `IT_VF64`
+    reduction + outer-loop early-exit SPMD SIMD `trySpmdFor`, `tryHoistObjFor`
+    & `tryHoistSpecCallFor`, arbitrary-step `tryHoistFor` with indirect
+    `numArr` & bitwise fusion, `TF_INT_MODE` (`i64*`) integer tables, fixed
+    2..4 multi-return via `VM::fastRet[4]`, `analyzePureIntBatch` pure-integer
+    `IT_W` specialization + `bit.*` SSA chains, `OP_TFORLOOP`/`OP_JMPF` OSR +
+    inline `ipairs`/`assert`/`string.sub`/`EK_STR` `TableExtra` probe-0,
+    polymorphic higher-order `CallIC` libm intrinsics, forward-edge dominator
+    type/shape flow, intra-BB SSA register cache, slot-indexed TBAA, integer-
+    domain `OP_MOD`/`OP_DIV`, inline bump `LuaTable` allocation, speculative
+    side-exit deoptimization `hostDeopt` with per-site liveness, monomorphic
+    `ElemIC` specialization, lazy host declarations, `OP_FORLOOP`/`OP_JMP` OSR
+    with TBAA, and polymorphic ICs). Passes 8 standard Lua benchmarks
+    byte-for-byte against Lua 5.1.5, Lua 5.5.1, and LuaJIT 2.1 with
+    `--verify-ir` clean (**1.71x** LuaJIT 2.1, `17.0 ms` vs `29.1 ms`,
+    `make bench-lua`), passes **510/515** tests in upstream
+    `LuaJIT-test-cleanup/test/test.lua` (100% of functional `lang/`, `lib/`
+    incl. `ffi`/`bit`, `opt/`, `trace/`, `bc/` tests with `--verify-ir`; only
+    5 strict Lua-5.1 `lib/contents.lua` checks fail for Lua 5.4 additions, vs
+    505/508 on LuaJIT 2.1), and matches MD5 byte-for-byte with `--verify-ir`
+    on all **30/30** upstream `LuaJIT-test-cleanup/bench/` benchmarks at
+    **1.25x** geomean vs LuaJIT 2.1 (up from `0.67x` -> `1.05x` -> `1.25x`;
+    **22/30** beat LuaJIT 2.1, including `spectral-norm` 6.74x, `nsieve`
+    4.23x, `scimark-lu` 2.88x, `binary-trees` 1.94x, `nbody` 1.78x,
+    `euler14-bit` 1.74x, `fannkuch` 1.71x, `scimark-sor` 1.62x,
+    `recursive-ack` 1.60x, `scimark-fft` 1.48x, `sum-file` 1.41x,
+    `pidigits-nogmp` 1.29x, `nsieve-bit-fp` 1.18x, `nsieve-bit` 1.16x,
+    `mandelbrot-bit` 1.14x, `life` 1.08x, `revcomp` 1.07x, `mandelbrot` 1.06x).
   - `examples/vm/jsjit.cc` & `examples/vm/bench-js/`: ES6–ES2026 + Node/Web
     JavaScript VM (`??`, `&&=`/`||=`/`??=`, lazy `arguments`, `new.target`,
     `super.method`/`super[k]` in classes & object literals, computed/async/
@@ -2278,37 +2283,43 @@ Working end to end on all targets:
     `Set`/`Promise`/`Number` APIs, `Error` hierarchy with `{ cause }` &
     `.stack`, `encodeURI*`/`atob`/`btoa`/`TextEncoder`/`TextDecoder`/`URL`/
     `URLSearchParams`/`Date`, `console` formatting, `VmBigInt` Knuth-D
-    `BigInt`, ephemeron `WeakMap`/`WeakSet`, `Proxy`/`Reflect`, compacted
-    `JSOrderedHash` `Map`/`Set`, flat open-addressed `SmallU32Map`/
-    `PropBucket` + V8-style `OBJ_DICT` dictionary mode, unified
-    `execBytecode<IsGen>` interpreter, `nativeKind`/`nativeData` on
-    `JSObject`, `VmSlabPool` + mark-and-sweep GC) and RIR SSA JIT (host
-    AVX-512/AVX2/SSE2 detection, `IT_VF64` vector loops + 2x-ILP 16-lane
-    AVX-512 outer-loop lockstep SPMD `tryEmitLockstepSpmdLoop`, strided &
-    affine/bit-shift unboxed TypedArray loops, `tryEmitForOfFastLoop` dense
-    `for..of` loops, 32-bit bitwise/shift/`Math.imul`/`clz32`/`fround` `IT_W`
-    SSA chains, inline `Array.push`/`pop`/`String.charCodeAt`/`length`,
-    hoisted object-array & pairwise nested loops, unified `inferLocalTypes`
-    lattice, inline bump + `freeList` `JSObject` allocation & cached `objLit`
-    shapes, constructor specialization, 16 disjoint `JsTbaa` classes, lazy
-    host declarations, 3-tier `-O2`/`-Os`/`-O1` IR compaction, tiered OSR,
-    and polymorphic ICs). Passes 9 standard JS benchmarks byte-for-byte
-    against QuickJS and Node.js v26.8.1 (V8) with `--verify-ir` clean:
-    **23.72x** QuickJS and **2.55x** Node v26 geomean (`14.1 ms` vs
-    `36.1 ms`, 9/9 sweep, `make bench-js`), plus 1.94–6.31x Node v26 on
-    dense `for..of`, `OBJ_DICT` frequency maps, strided FFT, 32-bit bitwise,
-    and `Array.push`/`String.charCodeAt` patterns.
+    `BigInt`, ephemeron `WeakMap`/`WeakSet`, `Proxy`/`Reflect`, standard-
+    layout compacted `JSOrderedHash` `Map`/`Set`, 48B inline-23B `JSString`,
+    64B inline-4 `JSArray` bump pool, cached `{value, done}` generator
+    results, flat open-addressed `SmallU32Map`/`PropBucket` + V8-style
+    `OBJ_DICT` dictionary mode, unified `execBytecode<IsGen>` interpreter,
+    `nativeKind`/`nativeData` on `JSObject`, `VmSlabPool` + mark-and-sweep GC)
+    and RIR SSA JIT (host AVX-512/AVX2/SSE2 detection, `IT_VF64` vector loops
+    + 2x-ILP 16-lane AVX-512 outer-loop lockstep SPMD
+    `tryEmitLockstepSpmdLoop`, strided & affine/bit-shift unboxed TypedArray
+    loops, `tryEmitForOfFastLoop` dense `for..of` loops, 32-bit bitwise/shift/
+    `Math.imul`/`clz32`/`fround` `IT_W` SSA chains, inline `OBJ_DICT`/
+    `Map.get`/`has`/`Set.has` probe-0 fast paths, inline `Array.push`/`pop`/
+    `NewArr`/`String.charCodeAt`/`length`, polymorphic higher-order `Math.*`
+    `CallIC`, coalesced tuple/swap bounds checks `tryEmitConstElemBurst`,
+    intra-BB local SSA cache + loop-invariant array hoisting across cold
+    branches, hoisted object-array & pairwise nested loops, unified
+    `inferLocalTypes` lattice, inline bump + `freeList` `JSObject` allocation
+    & cached `objLit` shapes, constructor specialization, 16 disjoint `JsTbaa`
+    classes, lazy host declarations, 3-tier `-O2`/`-Os`/`-O1` IR compaction,
+    tiered OSR, and polymorphic ICs). Passes 9 standard JS benchmarks
+    byte-for-byte against QuickJS and Node.js v26.8.1 (V8) with `--verify-ir`
+    clean: **24.08x** QuickJS and **2.62x** Node v26 geomean (`14.0 ms` vs
+    `36.7 ms`, `json_map` `7.0 ms` = 3.74x Node, 9/9 sweep, `make bench-js`),
+    plus **2.40x** geomean vs Node v26 across 7 Round 2 patterns (`bit-sieve`
+    5.00x, `k-nucleotide` 3.00x, `ray` 2.51x, `series` 2.37x, `revcomp` 2.30x,
+    `fannkuch-log` 1.99x, `chameneos-gen` 1.14x).
   - `examples/vm/jvm.cc` (+ `examples/vm/jvm_tests.h`) & `examples/vm/bench-jvm/`:
     multi-class Java 8–21 JVM (`-cp` + ZIP/DEFLATE `.jar` loader & `-jar`
-    `MANIFEST.MF`, `0xCAFEBABE`, thread-safe `<clinit>` once-init, O(1) flat
-    vtables, interface `default` methods, `invokedynamic`
-    `StringConcatFactory`, `LambdaMetafactory`, Java 16+ `record`
-    `ObjectMethods.bootstrap`, and Java 21 `SwitchBootstraps.typeSwitch`/
-    `enumSwitch`, `RuntimeVisibleAnnotations`, `Object.clone()`/`Cloneable`,
-    full JVM exception hierarchy + `aastore` check, `MethodHandle`/
-    `MethodHandles`/`MethodType`/`VarHandle` atomics, `ClassLoader`/
-    `getResourceAsStream` & full Reflection `Array`/`Modifier`, dynamic
-    `Proxy.newProxyInstance`, `ThreadLocal`/`InheritableThreadLocal`,
+    `MANIFEST.MF`, `0xCAFEBABE`, thread-safe `<clinit>` once-init, lazy
+    18-group builtin class & static registration, O(1) flat vtables, interface
+    `default` methods, `invokedynamic` `StringConcatFactory`,
+    `LambdaMetafactory`, Java 16+ `record` `ObjectMethods.bootstrap`, and
+    Java 21 `SwitchBootstraps.typeSwitch`/`enumSwitch`, `RuntimeVisibleAnnotations`,
+    `Object.clone()`/`Cloneable`, full JVM exception hierarchy + `aastore`
+    check, `MethodHandle`/`MethodHandles`/`MethodType`/`VarHandle` atomics,
+    `ClassLoader`/`getResourceAsStream` & full Reflection `Array`/`Modifier`,
+    dynamic `Proxy.newProxyInstance`, `ThreadLocal`/`InheritableThreadLocal`,
     GC-cleared `WeakReference`/`SoftReference`, real `pthread` `Thread` +
     thread-safe `GcHeap` + monitors + `wait`/`notify`, `java.util.stream` +
     `Collectors` + primitive streams, `Comparator` combinators,
@@ -2332,21 +2343,25 @@ Working end to end on all targets:
     `Base64`/`Scanner`/`Collections` wrappers, cached-`RxProg` `Pattern`/
     `Matcher` with flags/named groups/`appendReplacement`, cached
     `String.hashCode()`, compact `HashMap` without `states[]`, packed 16B
-    boxed primitives, O(1) large-object GC marking, unified `kBuiltinDescs[]`
-    table) and RIR method JIT (startup single-`IRModule` + dynamic lazy JIT
-    for runtime-loaded classes + lazy `jvmEnsureJitTramp` ABI trampolines for
-    FP/>6-arg calls, lazy host registration, counted-loop BCE & dominator/
-    branch-sensitive non-null propagation including field-backed, downward,
-    strided, bit-shift `i >>> k`, and scaled indices, 8-wide AVX-512 SPMD
-    outer-loop lockstep SIMD `IT_VF64`, per-field/per-array-type TBAA,
-    unified static + dynamic-length small `newarray` inline bump allocation,
+    boxed primitives, O(1) large-object GC marking, O(1) `kBuiltinDescs[]`
+    table) and RIR method JIT (`-O2 -Os` + leaf `inlineHint`, startup
+    single-`IRModule` + dynamic lazy JIT for runtime-loaded classes + lazy
+    `jvmEnsureJitTramp` ABI trampolines for FP/>6-arg calls, lazy host
+    registration, intra-BB local SSA cache + coalesced const-index & counted-
+    loop BCE & dominator/branch-sensitive non-null propagation including
+    field-backed, downward, strided, bit-shift `i >>> k`, and scaled indices,
+    8-wide AVX-512 SPMD outer-loop lockstep SIMD `IT_VF64`, direct `Math`/
+    `StrictMath` lowering, per-field/per-array-type TBAA, unified static +
+    `Op::MemSet` dynamic-length small `newarray` inline bump allocation,
     interprocedural `jitNoThrow` direct/inline calls inside `try` blocks,
-    exact-class `ArrayList`/`Iterator`/`HashMap`/`String`/`StringBuilder`
-    inlining, CHA + 4-way PIC devirtualization/inlining, JIT `try`/`catch` &
-    `ACC_SYNCHRONIZED`). Passes 9 `javac 26`-compiled Java benchmarks
-    byte-for-byte against OpenJDK 26 HotSpot with `--verify-ir` clean:
-    **3.04x** OpenJDK 26 geomean (`13.7 ms` vs `41.6 ms`, 9/9 sweep,
-    `make bench-jvm`).
+    loop-gated exact-class `ArrayList`/`Iterator`/`HashMap`/`HashSet`/
+    `String`/`StringBuilder` inlining, CHA + 4-way PIC devirtualization/
+    inlining, JIT `try`/`catch` & `ACC_SYNCHRONIZED`). Passes 9 `javac 26`-
+    compiled Java benchmarks byte-for-byte against OpenJDK 26 HotSpot with
+    `--verify-ir` clean: **3.63x** OpenJDK 26 geomean (`11.3 ms` vs `41.1 ms`,
+    `SpectralNorm` 8.19x at `4.7 ms`, `Mandelbrot` 6.85x, `NSieve` 5.94x,
+    `CollectionsBench` 3.69x, `FannkuchRedux` 3.04x, `Richards` 2.96x,
+    `SciMark` 2.64x, 9/9 sweep, `make bench-jvm`).
   - `Makefile`: `librivr-host`, `examples-vm`, `test-vm`, `bench-lua`,
     `bench-js`, and `bench-jvm` targets.
 - Performance, missed optimizations, and deduplication pass (2026-12-26):
