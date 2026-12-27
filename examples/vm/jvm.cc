@@ -882,6 +882,7 @@ static void jvmThrowNew(const char* clsName, const std::string& msg);
 static void jvmThrowObj(void* excObj);
 static void jvmEnsureClinit(JvmRuntime& rt, JClass* cls);
 static void jvmCompilePendingClasses(JvmRuntime& rt);
+static void* jvmEnsureJitTramp(JvmRuntime& rt, JMethod* m);
 static JVal interpret(JvmRuntime& rt, JClass& cls, JMethod& m, const std::vector<JVal>& args);
 static JVal invokeMethod(JvmRuntime& rt, JClass& cls, JMethod& m, const std::vector<JVal>& args);
 
@@ -6254,6 +6255,8 @@ static bool callJitFn(JMethod* m, const std::vector<JVal>& args, JVal& out) {
     }
     return true;
   }
+  if (gRt)
+    jvmEnsureJitTramp(*gRt, m);
   if (m->jitTramp) {
     size_t need = std::max(n, (m->isStatic ? 0 : 1) + m->params.size());
     uint64_t raw[32];
@@ -6359,9 +6362,15 @@ static uint64_t jvmInvokeMethodRaw(void* clsPtr, void* methodPtr, uint64_t* rawA
   if (!m->isStatic && !rawArgs[0])
     jvmThrowOob(0, 0, 0);
   if (gRt->jitEnabled && m->jitFn) {
-    if (m->jitTramp)
-      return ((uint64_t (*)(const uint64_t*))m->jitTramp)(rawArgs);
-    if (nargs <= 6) {
+    bool hasFp = false;
+    for (JType pt : m->params)
+      if (pt == JT_FLOAT || pt == JT_DOUBLE)
+        hasFp = true;
+    if (hasFp || nargs > 6) {
+      if (void* tr = jvmEnsureJitTramp(*gRt, m))
+        return ((uint64_t (*)(const uint64_t*))tr)(rawArgs);
+    }
+    if (!hasFp && nargs <= 6) {
       intptr_t a[6] = {};
       for (int32_t i = 0; i < nargs; i++)
         a[i] = (intptr_t)rawArgs[i];
@@ -32340,7 +32349,6 @@ struct JvmJit {
     }
 
     // Lower each method; any method that cannot be lowered cleanly falls back to interpreter.
-    std::vector<std::pair<JMethod*, std::string>> trampList;
     for (size_t ci = 0; ci < rt.classes.size(); ci++) {
       JClass* c = rt.classes[ci].get();
       if (c->isBuiltin)
@@ -32354,62 +32362,6 @@ struct JvmJit {
           f->exported = false;
           m.irFuncIdx = ~0u;
           m.jitFailed = true;
-        } else {
-          // Emit a tiny RIR ABI trampoline for methods with FP args or >6 args so callJitFn never drops to interpreter.
-          size_t totalArgs = (m.isStatic ? 0 : 1) + m.params.size();
-          bool hasFp = false;
-          for (JType pt : m.params)
-            if (pt == JT_FLOAT || pt == JT_DOUBLE)
-              hasFp = true;
-          if (hasFp || totalArgs > 6) {
-            std::string tname = m.symName + "$tramp";
-            IRFunc* tf = vmAddIRFunc(M, tname.c_str(), IT_W, {IT_W}, true);
-            Block* tb = tf->newBlock(nullptr);
-            Inst* argsPtr = tf->emitEnd(tb, Op::Arg, IT_W);
-            argsPtr->imm = 0;
-            std::vector<Inst*> cargs;
-            cargs.reserve(totalArgs);
-            size_t ai = 0;
-            if (!m.isStatic) {
-              Inst* r = tf->emitEnd(tb, Op::Load, IT_W, IRFunc::zeroLoc, argsPtr);
-              r->size = 8;
-              cargs.push_back(r);
-              ai++;
-            }
-            for (JType pt : m.params) {
-              Inst* ap = ai ? tf->emitEnd(tb, Op::Add, IT_W, IRFunc::zeroLoc, argsPtr, tf->emitConstEnd(tb, (i64)(ai * 8), IT_W)) : argsPtr;
-              Inst* v = nullptr;
-              if (pt == JT_FLOAT) {
-                Inst* raw = tf->emitEnd(tb, Op::Load, IT_W, IRFunc::zeroLoc, ap);
-                raw->size = 8;
-                v = tf->emitEnd(tb, Op::Bitcast, IT_F32, IRFunc::zeroLoc, raw);
-              } else if (pt == JT_DOUBLE) {
-                v = tf->emitEnd(tb, Op::Load, IT_F64, IRFunc::zeroLoc, ap);
-                v->size = 8;
-              } else {
-                v = tf->emitEnd(tb, Op::Load, IT_W, IRFunc::zeroLoc, ap);
-                v->size = 8;
-              }
-              cargs.push_back(v);
-              ai++;
-            }
-            Inst* call = tf->emitEnd(tb, Op::Call, toIRType(m.ret));
-            call->imm = m.irFuncIdx;
-            for (Inst* a : cargs)
-              addArg(call, a);
-            Inst* rv = nullptr;
-            if (m.ret == JT_VOID)
-              rv = tf->emitConstEnd(tb, 0, IT_W);
-            else if (m.ret == JT_FLOAT || m.ret == JT_DOUBLE)
-              rv = tf->emitEnd(tb, Op::Bitcast, IT_W, IRFunc::zeroLoc, call);
-            else if (m.ret == JT_INT) {
-              rv = tf->emitEnd(tb, Op::SExt, IT_W, IRFunc::zeroLoc, call);
-              rv->imm = 32;
-            } else
-              rv = call;
-            tf->emitEnd(tb, Op::Ret, IT_VOID, IRFunc::zeroLoc, rv);
-            trampList.push_back({&m, std::move(tname)});
-          }
         }
       }
     }
@@ -32438,8 +32390,6 @@ struct JvmJit {
           m.jitFn = outImg.lookup(outObj, m.symName.c_str());
           m.irFuncIdx = ~0u;
         }
-    for (const auto& tp : trampList)
-      tp.first->jitTramp = outImg.lookup(outObj, tp.second.c_str());
     if (!pendingOnly) {
       rt.jitEnabled = true;
       rt.jitVerifyIr = verifyIr;
@@ -32452,6 +32402,81 @@ struct JvmJit {
     return compileInto(rt, img, obj, verifyIr, dumpIr, false);
   }
 };
+
+static void* jvmEnsureJitTramp(JvmRuntime& rt, JMethod* m) {
+  if (!m || !m->jitFn || !rt.jitEnabled)
+    return nullptr;
+  if (m->jitTramp)
+    return m->jitTramp;
+  std::unique_ptr<Target> T = vmMakeHostTarget(true);
+  if (!T)
+    return nullptr;
+  IRModule M;
+  vmInitModule(M, *T);
+  Vec<JitSym> syms;
+  IRFunc* tgt = vmAddIRFunc(M, "_tgt", toIRType(m->ret), {}, false);
+  if (!m->isStatic)
+    tgt->paramTy.push(IT_W);
+  for (JType pt : m->params)
+    tgt->paramTy.push(toIRType(pt));
+  tgt->nparams = tgt->paramTy.n;
+  syms.push(JitSym{"_tgt", m->jitFn});
+  IRFunc* tf = vmAddIRFunc(M, "_tramp", IT_W, {IT_W}, true);
+  Block* tb = tf->newBlock(nullptr);
+  Inst* argsPtr = tf->emitEnd(tb, Op::Arg, IT_W);
+  argsPtr->imm = 0;
+  std::vector<Inst*> cargs;
+  cargs.reserve(tgt->nparams);
+  size_t ai = 0;
+  if (!m->isStatic) {
+    Inst* r = tf->emitEnd(tb, Op::Load, IT_W, IRFunc::zeroLoc, argsPtr);
+    r->size = 8;
+    cargs.push_back(r);
+    ai++;
+  }
+  for (JType pt : m->params) {
+    Inst* ap = ai ? tf->emitEnd(tb, Op::Add, IT_W, IRFunc::zeroLoc, argsPtr, tf->emitConstEnd(tb, (i64)(ai * 8), IT_W)) : argsPtr;
+    Inst* v = nullptr;
+    if (pt == JT_FLOAT) {
+      Inst* raw = tf->emitEnd(tb, Op::Load, IT_W, IRFunc::zeroLoc, ap);
+      raw->size = 8;
+      v = tf->emitEnd(tb, Op::Bitcast, IT_F32, IRFunc::zeroLoc, raw);
+    } else if (pt == JT_DOUBLE) {
+      v = tf->emitEnd(tb, Op::Load, IT_F64, IRFunc::zeroLoc, ap);
+      v->size = 8;
+    } else {
+      v = tf->emitEnd(tb, Op::Load, IT_W, IRFunc::zeroLoc, ap);
+      v->size = 8;
+    }
+    cargs.push_back(v);
+    ai++;
+  }
+  Inst* call = tf->emitEnd(tb, Op::Call, toIRType(m->ret));
+  call->imm = tgt->index;
+  for (Inst* a : cargs)
+    addArg(call, a);
+  Inst* rv = nullptr;
+  if (m->ret == JT_VOID)
+    rv = tf->emitConstEnd(tb, 0, IT_W);
+  else if (m->ret == JT_FLOAT || m->ret == JT_DOUBLE)
+    rv = tf->emitEnd(tb, Op::Bitcast, IT_W, IRFunc::zeroLoc, call);
+  else if (m->ret == JT_INT) {
+    rv = tf->emitEnd(tb, Op::SExt, IT_W, IRFunc::zeroLoc, call);
+    rv->imm = 32;
+  } else
+    rv = call;
+  tf->emitEnd(tb, Op::Ret, IT_VOID, IRFunc::zeroLoc, rv);
+  auto oj = std::make_unique<JvmRuntime::OwnedJit>();
+  CompileOptions opt;
+  opt.optLevel = 1;
+  opt.verifyIr = rt.jitVerifyIr;
+  StrBuf err;
+  if (!jitCompileIR(M, *T, opt, oj->img, oj->obj, &err, &syms))
+    return nullptr;
+  m->jitTramp = oj->img.lookup(oj->obj, "_tramp");
+  rt.extraJits.push_back(std::move(oj));
+  return m->jitTramp;
+}
 
 static void jvmCompilePendingClasses(JvmRuntime& rt) {
   if (!rt.jitEnabled)

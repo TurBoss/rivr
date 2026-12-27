@@ -7826,12 +7826,12 @@ static int runJvmGapOptTests(bool verifyIr, bool dumpIr) {
     JMethod* mSum8 = rt.findMethod(tc, "sum8", "(IIIIIIII)I");
     JMethod* mMix8 = rt.findMethod(tc, "mix8", "(IDFJIDFI)D");
     for (JMethod* m : {mMixFp, mFPair, mSum8, mMix8})
-      if (!m || !m->jitFn || !m->jitTramp)
-        return fprintf(stderr, "FAIL GapTrampTest: %s missing jitFn/jitTramp\n", m ? m->name.c_str() : "?"), 1;
+      if (!m || !m->jitFn)
+        return fprintf(stderr, "FAIL GapTrampTest: %s missing jitFn\n", m ? m->name.c_str() : "?"), 1;
     {
       std::vector<JVal> a = {JVal::ofDouble(2.5), JVal::ofFloat(4.0f), JVal::ofDouble(1.25), JVal::ofInt(7)};
       JVal jr;
-      if (!callJitFn(mMixFp, a, jr))
+      if (!callJitFn(mMixFp, a, jr) || !mMixFp->jitTramp)
         return fprintf(stderr, "FAIL callJitFn(mixFp) returned false\n"), 1;
       double iv = interpret(rt, *tc, *mMixFp, a).d();
       if (iv != jr.d() || iv != 18.25)
