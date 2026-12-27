@@ -10,6 +10,7 @@ const i64 X32 = 0x4000_0000;
 
 pub const i64 NR_READ = X32 + 0;
 pub const i64 NR_WRITE = X32 + 1;
+pub const i64 NR_SENDFILE = X32 + 40;
 pub const i64 NR_CLOSE = X32 + 3;
 pub const i64 NR_LSEEK = X32 + 8;
 pub const i64 NR_MMAP = X32 + 9;

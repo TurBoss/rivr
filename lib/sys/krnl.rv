@@ -52,9 +52,26 @@ pub const u8 KRNL_OP_GROUPS = 73;
 pub const u32 KRNL_GROUPS_SET = 1;
 pub const u8 KRNL_OP_UMASK = 74;
 pub const u8 KRNL_OP_LINK = 75;
+pub const u8 KRNL_OP_EVENT_SET = 76;
 pub const u8 KRNL_OP_ROOT = 77;
 pub const u8 KRNL_OP_BIND_MOUNT = 78, KRNL_OP_UNAME = 79;
 pub const u32 KRNL_MOUNT_SESSION = 0, KRNL_MOUNT_BIND = 1, KRNL_MOUNT_DETACH = 2;
+
+// krnl abi::EventSetOp and PollEvents
+pub const u32 KRNL_EV_CREATE = 0;
+pub const u32 KRNL_EV_ADD = 1;
+pub const u32 KRNL_EV_MOD = 2;
+pub const u32 KRNL_EV_DEL = 3;
+pub const u32 KRNL_EV_WAIT = 4;
+pub const u16 KRNL_POLL_EDGE = 1 << 8;
+pub const u16 KRNL_POLL_ONESHOT = 1 << 9;
+pub const u32 KRNL_POLL_FOREVER = 0xFFFFFFFF;
+
+pub struct KrnlEventItem {
+    u64 user_data;
+    i32 fd;
+    u16 events, reserved;
+}
 
 // krnl abi::FileControl
 pub const u32 KRNL_FILE_STAT = 0;
@@ -830,6 +847,84 @@ pub fn i64 krnl_write_now(i64 fd, *u8 buf, i64 n) {
     krnl_copy(g_krnl_shm_buf, buf, n);
     krnl_errno(krnl_ring_call_flags(KRNL_OP_WRITE, KRNL_SQE_SHM | KRNL_SQE_WAIT_REPLY |
         KRNL_SQE_NONBLOCK, fd as u32, 0, n as u32, 0, 0, g_krnl_shm_id as u64, 0))
+}
+
+// Zero-copy SHM transfer from in_fd directly into out_fd via the shared g_krnl_shm_id window:
+// ext2-srv/blk-srv DMA directly into g_krnl_shm_id and net-srv transmits directly from the same
+// physical SHM pages with zero user-space copies.
+pub fn i64 krnl_sendfile(i64 out_fd, i64 in_fd, *i64 offset, i64 count) {
+    if (count <= 0)
+        return 0;
+    *KrnlFd ki = krnl_fd(in_fd);
+    *KrnlFd ko = krnl_fd(out_fd);
+    if (ki == null || ko == null)
+        return -9;  // EBADF
+    if (!krnl_ensure_shm())
+        return -12;  // ENOMEM
+
+    u64 foff = 0;
+    bool hold_pos = offset == null;
+    if offset != null {
+        if (*offset < 0)
+            return -22;  // EINVAL
+        foff = *offset as u64;
+    } else if krnl_position(in_fd, KRNL_POSITION_HOLD, &foff) != 0 {
+        hold_pos = false;
+    }
+
+    i64 in_max = if (ki.chunk > 0) ki.chunk else KRNL_SHM_SMALL;
+    i64 out_max = if (ko.wchunk > 0) ko.wchunk else KRNL_HALF_PAGE;
+    i64 chunk = min(count, min(in_max, out_max));
+    if (chunk > KRNL_SHM_BYTES)
+        chunk = KRNL_SHM_BYTES;
+
+    i64 nr = KRNL_ERR_AGAIN;
+    while true {
+        nr = krnl_ring_call_flags(KRNL_OP_READ, KRNL_SQE_SHM | KRNL_SQE_WAIT_REPLY, in_fd as u32, 0,
+            chunk as u32, 0, 0, g_krnl_shm_id as u64, foff);
+        if (nr == KRNL_ERR_AGAIN)
+            continue;
+        if nr == KRNL_ERR_INVAL && chunk > KRNL_SHM_SMALL {
+            ki.chunk = KRNL_SHM_SMALL;
+            chunk = min(count, min(ki.chunk, out_max));
+            continue;
+        }
+        break;
+    }
+    if nr <= 0 {
+        if (hold_pos)
+            krnl_position(in_fd, KRNL_POSITION_SET, &foff);
+        return krnl_io_error(nr);
+    }
+
+    bool nb = (krnl_ring_call(KRNL_OP_FILE_STATUS, out_fd as u32, 0, 0, 0) & (1 << 24)) != 0;
+    u8 wflags = KRNL_SQE_SHM | KRNL_SQE_WAIT_REPLY | (if (nb) KRNL_SQE_NONBLOCK else 0);
+    i64 wlen = nr;
+    i64 nw = KRNL_ERR_AGAIN;
+    while true {
+        nw = krnl_ring_call_flags(KRNL_OP_WRITE, wflags, out_fd as u32, 0, wlen as u32, 0, 0,
+            g_krnl_shm_id as u64, 0);
+        if (nw == KRNL_ERR_AGAIN)
+            continue;
+        if nw == KRNL_ERR_INVAL && wlen > KRNL_HALF_PAGE {
+            ko.wchunk = KRNL_HALF_PAGE;
+            wlen = KRNL_HALF_PAGE;
+            continue;
+        }
+        break;
+    }
+    if nw > 0 {
+        if offset != null {
+            *offset += nw;
+        } else if hold_pos {
+            foff += nw as u64;
+            krnl_position(in_fd, KRNL_POSITION_SET, &foff);
+        }
+        return nw;
+    }
+    if (hold_pos)
+        krnl_position(in_fd, KRNL_POSITION_SET, &foff);
+    krnl_write_error(nw)
 }
 
 // All of it, unless the pipe does not block. The kernel copies from buf and waits for room.

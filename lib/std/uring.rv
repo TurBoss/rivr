@@ -13,7 +13,9 @@ pub const u8 IORING_OP_READV = 1;
 pub const u8 IORING_OP_WRITEV = 2;
 pub const u8 IORING_OP_FSYNC = 3;
 pub const u8 IORING_OP_POLL_ADD = 6;
+pub const u8 IORING_OP_POLL_REMOVE = 7;
 pub const u8 IORING_OP_TIMEOUT = 11;
+pub const u8 IORING_OP_TIMEOUT_REMOVE = 12;
 pub const u8 IORING_OP_ACCEPT = 13;
 pub const u8 IORING_OP_CONNECT = 16;
 pub const u8 IORING_OP_OPENAT = 18;
@@ -106,13 +108,23 @@ pub struct Ring {
     u32 sq_mask, sq_entries, cq_mask, cq_entries, sq_local_tail, features;
     bool single_mmap;
 
+    Ring() {
+        ring_fd = -1;
+    }
+
     Ring(u32 entries) {
         ring_fd = -1;
+        init(entries);
+    }
+
+    fn bool init(u32 entries) {
+        cleanup();
+        err = 0;
         IoUringParams p;
         i64 fd = syscall(NR_IO_URING_SETUP, entries as i64, &p);
         if fd < 0 {
             err = fd;
-            return;
+            return false;
         }
         ring_fd = fd;
         features = p.features;
@@ -129,7 +141,7 @@ pub struct Ring {
         sq_ptr = ring_mmap(sq_ring_sz, fd, IORING_OFF_SQ_RING, &err);
         if sq_ptr == null {
             cleanup();
-            return;
+            return false;
         }
         if single_mmap {
             cq_ptr = sq_ptr;
@@ -137,14 +149,14 @@ pub struct Ring {
             cq_ptr = ring_mmap(cq_ring_sz, fd, IORING_OFF_CQ_RING, &err);
             if cq_ptr == null {
                 cleanup();
-                return;
+                return false;
             }
         }
         sqes_sz = p.sq_entries as i64 * sizeof(IoUringSqe) as i64;
         sqes = ring_mmap(sqes_sz, fd, IORING_OFF_SQES, &err) as *IoUringSqe;
         if sqes == null {
             cleanup();
-            return;
+            return false;
         }
 
         sq_head = &sq_ptr[p.sq_off.head as isize] as *volatile u32;
@@ -160,6 +172,7 @@ pub struct Ring {
         cqes = &cq_ptr[p.cq_off.cqes as isize] as *IoUringCqe;
 
         sq_local_tail = *sq_tail;
+        true
     }
 
     ~Ring() {
@@ -314,6 +327,28 @@ pub struct Ring {
         s
     }
 
+    fn *IoUringSqe prep_poll_add(i64 fd, u32 poll_mask, u64 tag) {
+        *IoUringSqe s = get_sqe();
+        if (s == null)
+            return null;
+        s.opcode = IORING_OP_POLL_ADD;
+        s.fd = fd as i32;
+        s.op_flags = poll_mask;
+        s.user_data = tag;
+        s
+    }
+
+    fn *IoUringSqe prep_poll_remove(u64 target_tag, u64 tag) {
+        *IoUringSqe s = get_sqe();
+        if (s == null)
+            return null;
+        s.opcode = IORING_OP_POLL_REMOVE;
+        s.fd = -1;
+        s.addr = target_tag;
+        s.user_data = tag;
+        s
+    }
+
     fn *IoUringSqe prep_timeout(*Timespec ts, u32 count, u64 tag) {
         *IoUringSqe s = get_sqe();
         if (s == null)
@@ -323,6 +358,17 @@ pub struct Ring {
         s.addr = ts as usize as u64;
         s.len = 1;
         s.off = count as u64;
+        s.user_data = tag;
+        s
+    }
+
+    fn *IoUringSqe prep_timeout_remove(u64 target_tag, u64 tag) {
+        *IoUringSqe s = get_sqe();
+        if (s == null)
+            return null;
+        s.opcode = IORING_OP_TIMEOUT_REMOVE;
+        s.fd = -1;
+        s.addr = target_tag;
         s.user_data = tag;
         s
     }

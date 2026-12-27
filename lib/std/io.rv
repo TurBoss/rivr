@@ -23,6 +23,47 @@ pub fn i64 read(i64 fd, *u8 p, i64 n) return syscall(NR_READ, fd, p, n);
 
 pub fn i64 write(i64 fd, *u8 p, i64 n) return syscall(NR_WRITE, fd, p, n);
 
+// zero-copy transfer of up to count bytes from in_fd to out_fd; when offset is non-null, reads
+// from *offset and advances *offset without changing in_fd's file position. Falls back to
+// read/write when the kernel does not support sendfile on the target or descriptor pair.
+pub fn i64 sendfile(i64 out_fd, i64 in_fd, *i64 offset, i64 count) {
+    if (count <= 0)
+        return 0;
+    if NR_SENDFILE >= 0 {
+        i64 r = -ENOSYS;
+        if offset == null {
+            r = syscall(NR_SENDFILE, out_fd, in_fd, 0, count);
+        } else if sizeof(usize) == 8 || TIME64 || NR_SENDFILE == 71 || NR_SENDFILE > 0x40000000 {
+            r = syscall(NR_SENDFILE, out_fd, in_fd, offset, count);
+        } else if *offset >= 0 && *offset <= 0x7fffffff {
+            i32 off32 = *offset as i32;
+            r = syscall(NR_SENDFILE, out_fd, in_fd, &off32, count);
+            if (r > 0)
+                *offset = off32 as i64;
+        }
+        if (r != -ENOSYS && r != -EINVAL)
+            return r;
+    }
+    [16384]u8 buf;
+    i64 want = if (count < sizeof(buf) as i64) count else sizeof(buf) as i64;
+    if (offset != null)
+        if (lseek(in_fd, *offset, SEEK_SET) < 0)
+            return -EINVAL;
+    i64 nr = read(in_fd, &buf[0], want);
+    if (nr <= 0)
+        return nr;
+    i64 nw = write(out_fd, &buf[0], nr);
+    if nw > 0 {
+        if (offset != null)
+            *offset += nw;
+        else if (nw < nr)
+            lseek(in_fd, nw - nr, SEEK_CUR);
+    } else if offset == null {
+        lseek(in_fd, -nr, SEEK_CUR);
+    }
+    nw
+}
+
 // read up to n bytes from path in one operation; returns byte count or -errno
 pub fn i64 readfile(*u8 path, *u8 p, i64 n) {
     i64 fd = open(path, O_RDONLY);

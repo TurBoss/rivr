@@ -1,0 +1,191 @@
+// rivr - std.evloop overlay for krnl microkernel (OpCode::kEventSet with poll() fallback)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import sys;
+import std.errno;
+import std.io;
+import std.vector;
+
+pub const u16 EV_READ = 1;
+pub const u16 EV_WRITE = 2;
+pub const u16 EV_HUP = 4;
+pub const u16 EV_ERR = 8;
+
+pub struct EvReady {
+    i64 fd;
+    u64 tag;
+    u16 events;
+}
+
+struct EvWatch {
+    i64 fd;
+    u64 tag;
+    u16 want;
+}
+
+fn u16 ev_to_krnl(u16 ev) {
+    u16 m = 0;
+    if ((ev & EV_READ) != 0)
+        m |= POLLIN as u16;
+    if ((ev & EV_WRITE) != 0)
+        m |= POLLOUT as u16;
+    m
+}
+
+fn u16 krnl_to_ev(u16 rev) {
+    u16 out = 0;
+    if ((rev & POLLIN as u16) != 0)
+        out |= EV_READ;
+    if ((rev & POLLOUT as u16) != 0)
+        out |= EV_WRITE;
+    if ((rev & POLLHUP as u16) != 0)
+        out |= EV_HUP;
+    if ((rev & POLLNVAL as u16) != 0)
+        out |= EV_ERR;
+    out
+}
+
+// Persistent O(ready) event loop backed by krnl OpCode::kEventSet (epoll-style ready queue),
+// transparently falling back to poll() if kEventSet is unavailable.
+pub struct EventLoop {
+    i64 es_fd;
+    Vec<EvWatch> watches;
+    Vec<PollFd> pfds;
+    Vec<isize> pslots;
+    Vec<KrnlEventItem> items;
+
+    EventLoop(bool prefer_async = true) {
+        es_fd = -1;
+        if prefer_async {
+            i64 fd = krnl_ring_call(KRNL_OP_EVENT_SET, 0, 0, 0, KRNL_EV_CREATE);
+            if (fd >= 0)
+                es_fd = fd;
+        }
+    }
+
+    ~EventLoop() {
+        if es_fd >= 0 {
+            krnl_close(es_fd);
+            es_fd = -1;
+        }
+    }
+
+    fn bool is_async() return es_fd >= 0;
+
+    fn *u8 backend_name() return if (es_fd >= 0) "eventset" else "poll";
+
+    private fn isize find_slot(i64 fd) {
+        for (isize i = 0; i < watches.len(); i += 1)
+            if (watches.data()[i].fd == fd)
+                return i;
+        -1
+    }
+
+    fn bool add(i64 fd, u16 events, u64 tag) {
+        if (fd < 0)
+            return false;
+        isize idx = find_slot(fd);
+        if (idx >= 0)
+            return mod(fd, events, tag);
+        if es_fd >= 0 {
+            i64 r = krnl_ring_call(KRNL_OP_EVENT_SET, es_fd as u32, 0, 0, KRNL_EV_ADD, tag,
+                fd as u64, ev_to_krnl(events) as u64);
+            if (r < 0 && r != KRNL_ERR_EXISTS)
+                return false;
+        }
+        for (isize i = 0; i < watches.len(); i += 1) {
+            if watches.data()[i].fd < 0 {
+                watches.data()[i].fd = fd;
+                watches.data()[i].tag = tag;
+                watches.data()[i].want = events;
+                return true;
+            }
+        }
+        EvWatch w = { .fd = fd, .tag = tag, .want = events };
+        watches.push(w);
+        true
+    }
+
+    fn bool mod(i64 fd, u16 events, u64 tag) {
+        isize idx = find_slot(fd);
+        if (idx < 0)
+            return add(fd, events, tag);
+        *EvWatch w = &watches.data()[idx];
+        if (w.want == events && w.tag == tag)
+            return true;
+        if es_fd >= 0 {
+            i64 r = krnl_ring_call(KRNL_OP_EVENT_SET, es_fd as u32, 0, 0, KRNL_EV_MOD, tag,
+                fd as u64, ev_to_krnl(events) as u64);
+            if (r < 0)
+                return false;
+        }
+        w.want = events;
+        w.tag = tag;
+        true
+    }
+
+    fn del(i64 fd) {
+        isize idx = find_slot(fd);
+        if (idx < 0)
+            return;
+        if (es_fd >= 0)
+            krnl_ring_call(KRNL_OP_EVENT_SET, es_fd as u32, 0, 0, KRNL_EV_DEL, 0, fd as u64, 0);
+        watches.data()[idx].fd = -1;
+        watches.data()[idx].want = 0;
+    }
+
+    private fn i64 wait_poll(*EvReady out, isize max_out, i64 timeout_ms) {
+        pfds.clear();
+        pslots.clear();
+        for (isize i = 0; i < watches.len(); i += 1) {
+            *EvWatch w = &watches.data()[i];
+            if (w.fd < 0 || w.want == 0)
+                continue;
+            PollFd p = { .fd = w.fd as i32, .events = ev_to_krnl(w.want) as i16 };
+            pfds.push(p);
+            pslots.push(i);
+        }
+        i64 nr = poll(pfds.data(), pfds.len(), timeout_ms);
+        if (nr <= 0)
+            return nr;
+        isize n = 0;
+        for (isize i = 0; i < pfds.len() && n < max_out; i += 1) {
+            i16 rev = pfds.data()[i].revents;
+            if (rev == 0)
+                continue;
+            *EvWatch w = &watches.data()[pslots.data()[i]];
+            out[n].fd = w.fd;
+            out[n].tag = w.tag;
+            out[n].events = krnl_to_ev(rev as u16);
+            n += 1;
+        }
+        n as i64
+    }
+
+    fn i64 wait(*EvReady out, isize max_out, i64 timeout_ms) {
+        if (max_out <= 0)
+            return 0;
+        if (es_fd < 0)
+            return wait_poll(out, max_out, timeout_ms);
+        items.clear();
+        KrnlEventItem zero;
+        for (isize i = 0; i < max_out; i += 1)
+            items.push(zero);
+        u32 tmo = if (timeout_ms < 0) KRNL_POLL_FOREVER else timeout_ms as u32;
+        i64 nr = KRNL_ERR_AGAIN;
+        while (nr == KRNL_ERR_AGAIN)
+            nr = krnl_ring_call(KRNL_OP_EVENT_SET, es_fd as u32, items.data() as usize as u64,
+                max_out as u32, KRNL_EV_WAIT, 0, tmo as u64);
+        if (nr < 0)
+            return krnl_errno(nr);
+        if (nr > max_out as i64)
+            nr = max_out as i64;
+        for (isize i = 0; i < nr as isize; i += 1) {
+            out[i].fd = items.data()[i].fd as i64;
+            out[i].tag = items.data()[i].user_data;
+            out[i].events = krnl_to_ev(items.data()[i].events);
+        }
+        nr
+    }
+}

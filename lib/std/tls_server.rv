@@ -1,0 +1,1144 @@
+// rivr - std.tls_server: non-blocking RFC 8446 TLS 1.3 server
+// Supports TLS_CHACHA20_POLY1305_SHA256 (0x1303) & TLS_AES_128_GCM_SHA256 (0x1301),
+// X25519 (0x001d) & secp256r1 (0x0017) key exchange, ECDSA P-256 (0x0403) & Ed25519 (0x0807)
+// server keys, PEM cert/key loading, and ephemeral self-signed X.509v3 certificate generation.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std.alloc;
+import std.crypto;
+import std.crypto.chacha;
+import std.crypto.ed25519;
+import std.crypto.sha;
+import std.crypto.tls13;
+import std.crypto.x509;
+import std.errno;
+import std.int;
+import std.io;
+import std.string;
+import std.vector;
+
+pub const u8 TLS_KEY_NONE = 0;
+pub const u8 TLS_KEY_P256 = 1;
+pub const u8 TLS_KEY_ED25519 = 2;
+
+pub const u8 TLS_S_CLIENT_HELLO = 0;
+pub const u8 TLS_S_CLIENT_FIN = 1;
+pub const u8 TLS_S_OPEN = 2;
+pub const u8 TLS_S_CLOSED = 3;
+pub const u8 TLS_S_ERROR = 4;
+
+const isize TLS_MAX_REC_IN = 16384 + 256;
+const isize TLS_MAX_HANDSHAKE = 65536;
+
+// --- ASN.1 DER Builder Helpers ---
+
+fn der_push_len(*Vec<u8> out, isize n) {
+    if n < 0x80 {
+        out.push(n as u8);
+    } else if n < 0x100 {
+        out.push(0x81);
+        out.push(n as u8);
+    } else if n < 0x10000 {
+        out.push(0x82);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+    } else {
+        out.push(0x83);
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+    }
+}
+
+fn der_wrap(*Vec<u8> out, u8 tag, *u8 data, isize len) {
+    out.push(tag);
+    der_push_len(out, len);
+    if (len > 0)
+        out.append(data, len);
+}
+
+fn der_wrap_vec(*Vec<u8> out, u8 tag, *Vec<u8> inner) {
+    der_wrap(out, tag, inner.data(), inner.len());
+}
+
+fn der_wrap_uint(*Vec<u8> out, *u8 be, isize len) {
+    isize off = 0;
+    while (off + 1 < len && be[off] == 0)
+        off += 1;
+    bool pad = (be[off] & 0x80) != 0;
+    isize n = (len - off) + (if (pad) 1 else 0);
+    out.push(DER_INTEGER);
+    der_push_len(out, n);
+    if (pad)
+        out.push(0);
+    out.append(&be[off], len - off);
+}
+
+fn der_wrap_bitstring(*Vec<u8> out, *u8 data, isize len) {
+    out.push(DER_BIT_STRING);
+    der_push_len(out, len + 1);
+    out.push(0);  // 0 unused bits
+    out.append(data, len);
+}
+
+fn der_encode_ecdsa_sig(*u8 r32, *u8 s32, *Vec<u8> out) {
+    Vec<u8> seq;
+    der_wrap_uint(&seq, r32, 32);
+    der_wrap_uint(&seq, s32, 32);
+    der_wrap_vec(out, DER_SEQUENCE, &seq);
+}
+
+// --- Base64 & PEM Decoder ---
+
+fn i32 pem_b64_val(u8 c) {
+    if (c >= 'A' && c <= 'Z')
+        return (c - 'A') as i32;
+    if (c >= 'a' && c <= 'z')
+        return (c - 'a' + 26) as i32;
+    if (c >= '0' && c <= '9')
+        return (c - '0' + 52) as i32;
+    if (c == '+')
+        return 62;
+    if (c == '/')
+        return 63;
+    -1
+}
+
+fn bool pem_b64_decode(*u8 src, isize len, *Vec<u8> out) {
+    u32 acc = 0;
+    i32 bits = 0;
+    for (isize i = 0; i < len; i += 1) {
+        u8 c = src[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+            continue;
+        if (c == '=')
+            break;
+        i32 v = pem_b64_val(c);
+        if (v < 0)
+            return false;
+        acc = (acc << 6) | (v as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> (bits as u32)) & 0xff) as u8);
+        }
+    }
+    true
+}
+
+fn bool pem_extract_block(Str pem, Str label, isize start_pos, *Vec<u8> der_out, *isize next_pos) {
+    String begin_s, end_s;
+    begin_s.append_c("-----BEGIN ");
+    begin_s.append(label);
+    begin_s.append_c("-----");
+    end_s.append_c("-----END ");
+    end_s.append(label);
+    end_s.append_c("-----");
+
+    isize bp = pem.find(begin_s.view(), start_pos);
+    if (bp < 0)
+        return false;
+    isize body = bp + begin_s.len();
+    isize ep = pem.find(end_s.view(), body);
+    if (ep < 0)
+        return false;
+    der_out.clear();
+    if (!pem_b64_decode(&pem.p[body], ep - body, der_out))
+        return false;
+    *next_pos = ep + end_s.len();
+    der_out.len() > 0
+}
+
+fn bool read_whole_file(*u8 path, *Vec<u8> out) {
+    i64 fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return false;
+    out.clear();
+    [4096]u8 buf;
+    while out.len() < 1024 * 1024 {
+        i64 r = read(fd, &buf[0], sizeof(buf) as i64);
+        if r > 0 {
+            out.append(&buf[0], r as isize);
+        } else if r == 0 {
+            break;
+        } else if r != -EINTR {
+            close(fd);
+            return false;
+        }
+    }
+    close(fd);
+    out.len() > 0
+}
+
+// --- Server Context (Certificate Chain + Private Key) ---
+
+const [7]u8 OID_EC_PUBKEY = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const [8]u8 OID_PRIME256V1 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const [8]u8 OID_ECDSA_WITH_SHA256 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+const [3]u8 OID_ED25519 = [0x2b, 0x65, 0x70];
+const [3]u8 OID_CN = [0x55, 0x04, 0x03];
+const [3]u8 OID_EXT_BC = [0x55, 0x1d, 0x13];
+const [3]u8 OID_EXT_KU = [0x55, 0x1d, 0x0f];
+const [3]u8 OID_EXT_SAN = [0x55, 0x1d, 0x11];
+const [3]u8 OID_EXT_EKU = [0x55, 0x1d, 0x25];
+const [8]u8 OID_SERVER_AUTH = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+
+fn bool oid_is(DerSlice s, *u8 oid, isize n) {
+    s.n == n && mem_eq(s.p, oid, n)
+}
+
+pub struct TlsServerCtx {
+    Vec<u8> cert_blob;
+    Vec<isize> cert_offs, cert_lens;
+    u8 key_kind;
+    [32]u8 priv_key;
+    [65]u8 pub_key;
+
+    ~TlsServerCtx() {
+        wipe_bytes(&priv_key[0], sizeof(priv_key));
+    }
+
+    fn bool ok() return key_kind != TLS_KEY_NONE && cert_offs.len() > 0;
+
+    fn u16 sig_scheme() {
+        if (key_kind == TLS_KEY_ED25519) TLS13_SIG_ED25519 else TLS13_SIG_ECDSA_P256_SHA256
+    }
+
+    private fn add_cert_der(*u8 der, isize len) {
+        cert_offs.push(cert_blob.len());
+        cert_lens.push(len);
+        cert_blob.append(der, len);
+    }
+
+    private fn bool parse_sec1_p256(*u8 der, isize len) {
+        DerReader r = der_reader(der, len);
+        DerSlice seq, ver, oct;
+        if (!der_expect(&r, DER_SEQUENCE, &seq))
+            return false;
+        DerReader sr = der_sub(seq);
+        if (!der_expect(&sr, DER_INTEGER, &ver) || ver.n != 1 || ver.p[0] != 1)
+            return false;
+        if (!der_expect(&sr, DER_OCTET_STRING, &oct) || oct.n <= 0 || oct.n > 32)
+            return false;
+        mem_set(&priv_key[0], 0, 32);
+        mem_copy(&priv_key[32 - oct.n], oct.p, oct.n);
+        if (!p256_base_mul(&priv_key[0], &pub_key[0]))
+            return false;
+        key_kind = TLS_KEY_P256;
+        true
+    }
+
+    private fn bool parse_pkcs8(*u8 der, isize len) {
+        DerReader r = der_reader(der, len);
+        DerSlice seq, ver, alg, key_oct;
+        if (!der_expect(&r, DER_SEQUENCE, &seq))
+            return false;
+        DerReader sr = der_sub(seq);
+        if (!der_expect(&sr, DER_INTEGER, &ver) || ver.n != 1 || ver.p[0] != 0)
+            return false;
+        if (!der_expect(&sr, DER_SEQUENCE, &alg))
+            return false;
+        if (!der_expect(&sr, DER_OCTET_STRING, &key_oct))
+            return false;
+
+        DerReader ar = der_sub(alg);
+        DerSlice oid;
+        if (!der_expect(&ar, DER_OID, &oid))
+            return false;
+        if oid_is(oid, &OID_ED25519[0], sizeof(OID_ED25519) as isize) {
+            DerReader kr = der_sub(key_oct);
+            DerSlice seed;
+            if (!der_expect(&kr, DER_OCTET_STRING, &seed) || seed.n != 32)
+                return false;
+            mem_copy(&priv_key[0], seed.p, 32);
+            ed25519_public(&pub_key[0], &priv_key[0]);
+            key_kind = TLS_KEY_ED25519;
+            return true;
+        }
+        if oid_is(oid, &OID_EC_PUBKEY[0], sizeof(OID_EC_PUBKEY) as isize) {
+            DerSlice curve;
+            if (!der_expect(&ar, DER_OID, &curve) || !oid_is(curve, &OID_PRIME256V1[0],
+                    sizeof(OID_PRIME256V1) as isize))
+                return false;
+            return parse_sec1_p256(key_oct.p, key_oct.n);
+        }
+        false
+    }
+
+    fn bool load_pem_files(*u8 cert_path, *u8 key_path) {
+        cert_blob.clear();
+        cert_offs.clear();
+        cert_lens.clear();
+        key_kind = TLS_KEY_NONE;
+
+        Vec<u8> cfile, kfile, der;
+        if (!read_whole_file(cert_path, &cfile) || !read_whole_file(key_path, &kfile))
+            return false;
+        defer wipe_bytes(kfile.data(), kfile.len());
+        defer wipe_bytes(der.data(), der.len());
+
+        // Load one or more PEM certificates (or raw DER if no PEM header)
+        Str cs(cfile.data(), cfile.len());
+        isize pos = 0;
+        while (pem_extract_block(cs, Str("CERTIFICATE"), pos, &der, &pos))
+            add_cert_der(der.data(), der.len());
+        if (cert_offs.len() == 0 && cfile.len() > 4 && cfile.data()[0] == DER_SEQUENCE)
+            add_cert_der(cfile.data(), cfile.len());
+        if (cert_offs.len() == 0)
+            return false;
+
+        // Load PKCS#8 or SEC1 private key (PEM or raw DER)
+        Str ks(kfile.data(), kfile.len());
+        pos = 0;
+        if (pem_extract_block(ks, Str("PRIVATE KEY"), 0, &der, &pos))
+            return parse_pkcs8(der.data(), der.len());
+        if (pem_extract_block(ks, Str("EC PRIVATE KEY"), 0, &der, &pos))
+            return parse_sec1_p256(der.data(), der.len());
+        if kfile.len() > 4 && kfile.data()[0] == DER_SEQUENCE {
+            if (parse_pkcs8(kfile.data(), kfile.len()))
+                return true;
+            return parse_sec1_p256(kfile.data(), kfile.len());
+        }
+        false
+    }
+
+    // Generate an ephemeral self-signed X.509v3 ECDSA P-256 certificate valid for localhost
+    fn bool generate_self_signed(*u8 cn) {
+        cert_blob.clear();
+        cert_offs.clear();
+        cert_lens.clear();
+        key_kind = TLS_KEY_NONE;
+
+        if (!p256_keygen(&priv_key[0], &pub_key[0]))
+            return false;
+        key_kind = TLS_KEY_P256;
+
+        [8]u8 serial;
+        if (!rand_bytes(&serial[0], 8))
+            return false;
+        serial[0] = (serial[0] & 0x7f) | 0x01;  // positive non-zero serial
+
+        // AlgorithmIdentifier: ecdsa-with-SHA256
+        Vec<u8> sig_alg_in, sig_alg;
+        der_wrap(&sig_alg_in, DER_OID, &OID_ECDSA_WITH_SHA256[0],
+            sizeof(OID_ECDSA_WITH_SHA256) as isize);
+        der_wrap_vec(&sig_alg, DER_SEQUENCE, &sig_alg_in);
+
+        // Name: SEQUENCE { SET { SEQUENCE { OID CN, UTF8String cn } } }
+        Vec<u8> atv_in, atv, rdn, name;
+        der_wrap(&atv_in, DER_OID, &OID_CN[0], sizeof(OID_CN) as isize);
+        der_wrap(&atv_in, DER_UTF8_STRING, cn, strlen(cn) as isize);
+        der_wrap_vec(&atv, DER_SEQUENCE, &atv_in);
+        der_wrap_vec(&rdn, DER_SET, &atv);
+        der_wrap_vec(&name, DER_SEQUENCE, &rdn);
+
+        // Validity: 2025-01-01 .. 2036-01-01 (UTCTime)
+        Vec<u8> val_in, validity;
+        der_wrap(&val_in, DER_UTC_TIME, "250101000000Z", 13);
+        der_wrap(&val_in, DER_UTC_TIME, "360101000000Z", 13);
+        der_wrap_vec(&validity, DER_SEQUENCE, &val_in);
+
+        // SubjectPublicKeyInfo: SEQUENCE { SEQUENCE { ecPublicKey, prime256v1 }, BIT STRING pub65 }
+        Vec<u8> pk_alg_in, pk_alg, spki_in, spki;
+        der_wrap(&pk_alg_in, DER_OID, &OID_EC_PUBKEY[0], sizeof(OID_EC_PUBKEY) as isize);
+        der_wrap(&pk_alg_in, DER_OID, &OID_PRIME256V1[0], sizeof(OID_PRIME256V1) as isize);
+        der_wrap_vec(&pk_alg, DER_SEQUENCE, &pk_alg_in);
+        spki_in.append(pk_alg.data(), pk_alg.len());
+        der_wrap_bitstring(&spki_in, &pub_key[0], P256_PUB_SIZE);
+        der_wrap_vec(&spki, DER_SEQUENCE, &spki_in);
+
+        // Extensions: basicConstraints(CA=false), keyUsage(digitalSignature), EKU(serverAuth), SAN
+        Vec<u8> exts_in, exts_seq, exts_wrap;
+        // 1. basicConstraints (empty SEQUENCE => CA:FALSE)
+        {
+            Vec<u8> e, empty_seq;
+            der_wrap(&empty_seq, DER_SEQUENCE, null, 0);
+            der_wrap(&e, DER_OID, &OID_EXT_BC[0], sizeof(OID_EXT_BC) as isize);
+            u8 t = 0xff;
+            der_wrap(&e, DER_BOOLEAN, &t, 1);
+            der_wrap_vec(&e, DER_OCTET_STRING, &empty_seq);
+            der_wrap_vec(&exts_in, DER_SEQUENCE, &e);
+        }
+        // 2. keyUsage: digitalSignature (bit 0 = 0x80, 7 unused bits)
+        {
+            Vec<u8> e, ku;
+            [2]u8 ku_val = [7, 0x80];
+            der_wrap(&ku, DER_BIT_STRING, &ku_val[0], 2);
+            der_wrap(&e, DER_OID, &OID_EXT_KU[0], sizeof(OID_EXT_KU) as isize);
+            u8 t = 0xff;
+            der_wrap(&e, DER_BOOLEAN, &t, 1);
+            der_wrap_vec(&e, DER_OCTET_STRING, &ku);
+            der_wrap_vec(&exts_in, DER_SEQUENCE, &e);
+        }
+        // 3. extKeyUsage: id-kp-serverAuth
+        {
+            Vec<u8> e, eku_in, eku;
+            der_wrap(&eku_in, DER_OID, &OID_SERVER_AUTH[0], sizeof(OID_SERVER_AUTH) as isize);
+            der_wrap_vec(&eku, DER_SEQUENCE, &eku_in);
+            der_wrap(&e, DER_OID, &OID_EXT_EKU[0], sizeof(OID_EXT_EKU) as isize);
+            der_wrap_vec(&e, DER_OCTET_STRING, &eku);
+            der_wrap_vec(&exts_in, DER_SEQUENCE, &e);
+        }
+        // 4. subjectAltName: DNS:localhost, IP:127.0.0.1
+        {
+            Vec<u8> e, san_in, san;
+            der_wrap(&san_in, 0x82, "localhost", 9);
+            [4]u8 ip = [127, 0, 0, 1];
+            der_wrap(&san_in, 0x87, &ip[0], 4);
+            der_wrap_vec(&san, DER_SEQUENCE, &san_in);
+            der_wrap(&e, DER_OID, &OID_EXT_SAN[0], sizeof(OID_EXT_SAN) as isize);
+            der_wrap_vec(&e, DER_OCTET_STRING, &san);
+            der_wrap_vec(&exts_in, DER_SEQUENCE, &e);
+        }
+        der_wrap_vec(&exts_seq, DER_SEQUENCE, &exts_in);
+        der_wrap_vec(&exts_wrap, 0xa3, &exts_seq);
+
+        // TBSCertificate
+        Vec<u8> tbs_in, tbs;
+        [5]u8 ver_v3 = [0xa0, 0x03, 0x02, 0x01, 0x02];
+        tbs_in.append(&ver_v3[0], sizeof(ver_v3));
+        der_wrap_uint(&tbs_in, &serial[0], 8);
+        tbs_in.append(sig_alg.data(), sig_alg.len());
+        tbs_in.append(name.data(), name.len());
+        tbs_in.append(validity.data(), validity.len());
+        tbs_in.append(name.data(), name.len());
+        tbs_in.append(spki.data(), spki.len());
+        tbs_in.append(exts_wrap.data(), exts_wrap.len());
+        der_wrap_vec(&tbs, DER_SEQUENCE, &tbs_in);
+
+        // Sign TBSCertificate with ECDSA P-256 + SHA-256
+        [SHA256_SIZE]u8 digest;
+        sha256(tbs.data(), tbs.len(), &digest[0]);
+        [32]u8 r, s;
+        if (!p256_ecdsa_sign_sha256(&priv_key[0], &digest[0], &r[0], &s[0]))
+            return false;
+        Vec<u8> sig_der;
+        der_encode_ecdsa_sig(&r[0], &s[0], &sig_der);
+
+        // Certificate = SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+        Vec<u8> cert_in, cert;
+        cert_in.append(tbs.data(), tbs.len());
+        cert_in.append(sig_alg.data(), sig_alg.len());
+        der_wrap_bitstring(&cert_in, sig_der.data(), sig_der.len());
+        der_wrap_vec(&cert, DER_SEQUENCE, &cert_in);
+        add_cert_der(cert.data(), cert.len());
+        true
+    }
+}
+
+// --- Non-Blocking TLS 1.3 Server Connection ---
+
+struct TlsBuf {
+    *u8 p;
+    isize n, cap;
+
+    fn reserve(isize need) {
+        if (need <= cap)
+            return;
+        isize nc = max(cap * 2, 4096);
+        while (nc < need)
+            nc *= 2;
+        *u8 q = alloc(nc as i64);
+        if (q == null)
+            throw "std.tls_server: out of memory";
+        if (n > 0)
+            mem_copy(q, p, n);
+        free(p);
+        p = q;
+        cap = nc;
+    }
+
+    fn append(*u8 s, isize len) {
+        if (len <= 0)
+            return;
+        reserve(n + len);
+        mem_copy(&p[n], s, len);
+        n += len;
+    }
+
+    fn consume(isize k) {
+        if k >= n {
+            n = 0;
+        } else if k > 0 {
+            mem_move(p, &p[k], n - k);
+            n -= k;
+        }
+    }
+
+    fn clear() {
+        n = 0;
+    }
+
+    fn destroy() {
+        if p != null {
+            wipe_bytes(p, cap);
+            free(p);
+        }
+        p = null;
+        n = cap = 0;
+    }
+}
+
+pub struct TlsServerConn {
+    *TlsServerCtx ctx;
+    u8 state;
+    u16 cipher;
+    [32]u8 c_key, s_key, c_hs_sec, c_app_sec, s_app_sec, sf_hash;
+    [12]u8 c_iv, s_iv;
+    u64 r_seq, w_seq;
+    Sha256 transcript;
+    TlsBuf net_in, net_out, app_in, hs_in;
+    isize net_out_off;
+    bool peer_eof;
+
+    TlsServerConn() {
+        ctx = null;
+        state = TLS_S_CLIENT_HELLO;
+        cipher = 0;
+        r_seq = w_seq = 0;
+        net_out_off = 0;
+        peer_eof = false;
+    }
+
+    ~TlsServerConn() {
+        destroy();
+    }
+
+    fn destroy() {
+        wipe_bytes(&c_key[0], sizeof(c_key));
+        wipe_bytes(&s_key[0], sizeof(s_key));
+        wipe_bytes(&c_hs_sec[0], sizeof(c_hs_sec));
+        wipe_bytes(&c_app_sec[0], sizeof(c_app_sec));
+        wipe_bytes(&s_app_sec[0], sizeof(s_app_sec));
+        wipe_bytes(&c_iv[0], sizeof(c_iv));
+        wipe_bytes(&s_iv[0], sizeof(s_iv));
+        net_in.destroy();
+        net_out.destroy();
+        app_in.destroy();
+        hs_in.destroy();
+    }
+
+    fn init(*TlsServerCtx server_ctx) {
+        ctx = server_ctx;
+        state = TLS_S_CLIENT_HELLO;
+        cipher = 0;
+        r_seq = w_seq = 0;
+        net_out_off = 0;
+        peer_eof = false;
+        transcript.init();
+        net_in.clear();
+        net_out.clear();
+        app_in.clear();
+        hs_in.clear();
+    }
+
+    fn bool is_open() return state == TLS_S_OPEN;
+    fn bool is_closed() return state == TLS_S_CLOSED;
+    fn bool is_error() return state == TLS_S_ERROR;
+    fn bool has_net_out() return net_out_off < net_out.n;
+    fn isize net_out_len() return net_out.n - net_out_off;
+    fn *u8 net_out_ptr() return &net_out.p[net_out_off];
+
+    fn consume_net_out(isize n) {
+        net_out_off += n;
+        if net_out_off >= net_out.n {
+            net_out.clear();
+            net_out_off = 0;
+        } else if net_out_off >= 32768 {
+            net_out.consume(net_out_off);
+            net_out_off = 0;
+        }
+    }
+
+    fn isize app_in_len() return app_in.n;
+    fn *u8 app_in_ptr() return app_in.p;
+
+    fn consume_app_in(isize n) {
+        app_in.consume(n);
+    }
+
+    private fn fail_alert(u8 desc) {
+        if state == TLS_S_CLIENT_HELLO {
+            [7]u8 rec = [TLS_REC_ALERT, 0x03, 0x03, 0x00, 0x02, 2, desc];
+            net_out.append(&rec[0], 7);
+        } else if state == TLS_S_CLIENT_FIN || state == TLS_S_OPEN {
+            [2]u8 al = [2, desc];
+            seal_and_queue(TLS_REC_ALERT, &al[0], 2);
+        }
+        state = TLS_S_ERROR;
+    }
+
+    private fn bool seal_and_queue(u8 inner_type, *u8 data, isize len) {
+        isize off = 0;
+        [5 + 16384 + 17]u8 rec;
+        while off < len || (len == 0 && off == 0) {
+            isize chunk = min(len - off, 16384);
+            isize rlen = tls13_seal_record_cipher(cipher, &s_key[0], &s_iv[0], w_seq, inner_type,
+                &data[off], chunk, &rec[0]);
+            if (rlen < 0)
+                return false;
+            w_seq += 1;
+            net_out.append(&rec[0], rlen);
+            off += chunk;
+            if (len == 0)
+                break;
+        }
+        true
+    }
+
+    fn bool write_app(*u8 data, isize len) {
+        if (state != TLS_S_OPEN)
+            return false;
+        if (len <= 0)
+            return true;
+        seal_and_queue(TLS_REC_APPDATA, data, len)
+    }
+
+    fn bool send_close_notify() {
+        if (state != TLS_S_OPEN)
+            return false;
+        [2]u8 al = [1, 0];
+        bool ok = seal_and_queue(TLS_REC_ALERT, &al[0], 2);
+        state = TLS_S_CLOSED;
+        ok
+    }
+
+    private fn bool handle_client_hello(*u8 msg, isize mlen) {
+        if ctx == null || !ctx.ok() {
+            fail_alert(80);
+            return false;
+        }
+        // msg[0] == 1 (ClientHello), msg[1..4] == length
+        if mlen < 4 + 2 + 32 + 1 + 2 + 2 + 2 {
+            fail_alert(50);
+            return false;
+        }
+        isize p = 4 + 2 + 32;  // skip handshake hdr, legacy_version, client_random
+        isize sid_len = msg[p] as isize;
+        p += 1;
+        if sid_len > 32 || p + sid_len + 2 > mlen {
+            fail_alert(50);
+            return false;
+        }
+        [32]u8 sid;
+        if (sid_len > 0)
+            mem_copy(&sid[0], &msg[p], sid_len);
+        p += sid_len;
+
+        isize cs_len = load_be16(&msg[p]) as isize;
+        p += 2;
+        if cs_len < 2 || (cs_len & 1) != 0 || p + cs_len + 1 > mlen {
+            fail_alert(50);
+            return false;
+        }
+        u16 chosen_cipher = 0;
+        for (isize i = 0; i < cs_len; i += 2) {
+            u16 cs = load_be16(&msg[p + i]);
+            if (cs == TLS13_CHACHA20_POLY1305_SHA256 || cs == TLS13_AES_128_GCM_SHA256)
+                if (chosen_cipher == 0)
+                    chosen_cipher = cs;
+        }
+        p += cs_len;
+
+        isize comp_len = msg[p] as isize;
+        p += 1;
+        if comp_len < 1 || p + comp_len + 2 > mlen {
+            fail_alert(50);
+            return false;
+        }
+        p += comp_len;
+
+        isize ext_total = load_be16(&msg[p]) as isize;
+        p += 2;
+        if p + ext_total != mlen {
+            fail_alert(50);
+            return false;
+        }
+
+        bool has_tls13 = false, has_x25519 = false, has_p256 = false;
+        bool has_sig_match = false, saw_sig_ext = false, want_alpn_http11 = false;
+        [32]u8 cli_x25519;
+        [65]u8 cli_p256;
+        u16 my_sig = ctx.sig_scheme();
+
+        isize ext_end = p + ext_total;
+        while p + 4 <= ext_end {
+            u16 etype = load_be16(&msg[p]);
+            isize elen = load_be16(&msg[p + 2]) as isize;
+            p += 4;
+            if p + elen > ext_end {
+                fail_alert(50);
+                return false;
+            }
+            if etype == 0x002b && elen >= 3 {
+                isize vlen = msg[p] as isize;
+                if (1 + vlen == elen && (vlen & 1) == 0)
+                    for (isize i = 0; i < vlen; i += 2)
+                        if (load_be16(&msg[p + 1 + i]) == 0x0304)
+                            has_tls13 = true;
+            } else if etype == 0x0033 && elen >= 2 {
+                isize ktotal = load_be16(&msg[p]) as isize;
+                isize kp = p + 2, kend = p + 2 + ktotal;
+                if kend <= p + elen {
+                    while kp + 4 <= kend {
+                        u16 grp = load_be16(&msg[kp]);
+                        isize klen = load_be16(&msg[kp + 2]) as isize;
+                        kp += 4;
+                        if (kp + klen > kend)
+                            break;
+                        if grp == TLS13_GROUP_X25519 && klen == 32 && !has_x25519 {
+                            mem_copy(&cli_x25519[0], &msg[kp], 32);
+                            has_x25519 = true;
+                        } else if grp == TLS13_GROUP_SECP256R1 && klen == 65 && msg[kp] == 0x04 &&
+                                !has_p256 {
+                            mem_copy(&cli_p256[0], &msg[kp], 65);
+                            has_p256 = true;
+                        }
+                        kp += klen;
+                    }
+                }
+            } else if etype == 0x000d && elen >= 2 {
+                saw_sig_ext = true;
+                isize slen = load_be16(&msg[p]) as isize;
+                if (2 + slen == elen && (slen & 1) == 0)
+                    for (isize i = 0; i < slen; i += 2)
+                        if (load_be16(&msg[p + 2 + i]) == my_sig)
+                            has_sig_match = true;
+            } else if etype == 0x0010 && elen >= 2 {
+                isize alen = load_be16(&msg[p]) as isize;
+                isize ap = p + 2, aend = p + 2 + alen;
+                if aend <= p + elen {
+                    while ap < aend {
+                        isize plen = msg[ap] as isize;
+                        ap += 1;
+                        if (ap + plen > aend)
+                            break;
+                        if (plen == 8 && mem_eq(&msg[ap], "http/1.1", 8))
+                            want_alpn_http11 = true;
+                        ap += plen;
+                    }
+                }
+            }
+            p += elen;
+        }
+
+        if !has_tls13 || chosen_cipher == 0 {
+            fail_alert(70);  // protocol_version / handshake_failure
+            return false;
+        }
+        if !has_x25519 && !has_p256 {
+            fail_alert(40);  // handshake_failure
+            return false;
+        }
+        if saw_sig_ext && !has_sig_match {
+            fail_alert(40);
+            return false;
+        }
+
+        // Compute ECDHE key exchange (prefer X25519 if offered, else secp256r1)
+        u16 chosen_grp = if (has_x25519) TLS13_GROUP_X25519 else TLS13_GROUP_SECP256R1;
+        [32]u8 eph_priv, shared, srv_rand;
+        [65]u8 eph_pub;
+        isize eph_pub_len = 0;
+        defer {
+            wipe_bytes(&eph_priv[0], sizeof(eph_priv));
+            wipe_bytes(&shared[0], sizeof(shared));
+        }
+        if !rand_bytes(&srv_rand[0], 32) {
+            fail_alert(80);
+            return false;
+        }
+        if chosen_grp == TLS13_GROUP_X25519 {
+            if !rand_bytes(&eph_priv[0], 32) {
+                fail_alert(80);
+                return false;
+            }
+            x25519_public(&eph_pub[0], &eph_priv[0]);
+            x25519(&shared[0], &eph_priv[0], &cli_x25519[0]);
+            u8 nz = 0;
+            for (isize i = 0; i < 32; i += 1)
+                nz |= shared[i];
+            if nz == 0 {
+                fail_alert(47);
+                return false;
+            }
+            eph_pub_len = 32;
+        } else {
+            if !p256_keygen(&eph_priv[0], &eph_pub[0]) ||
+                    !p256_ecdh(&eph_priv[0], &cli_p256[0], &shared[0]) {
+                fail_alert(47);
+                return false;
+            }
+            eph_pub_len = 65;
+        }
+
+        cipher = chosen_cipher;
+        transcript.init();
+        transcript.update(msg, mlen);
+
+        // 1. Build ServerHello
+        Vec<u8> sh, sh_exts;
+        [4]u8 sh_hdr = [0x02, 0, 0, 0];
+        sh.append(&sh_hdr[0], 4);
+        tls_push_u16(&sh, 0x0303);
+        sh.append(&srv_rand[0], 32);
+        sh.push(sid_len as u8);
+        if (sid_len > 0)
+            sh.append(&sid[0], sid_len);
+        tls_push_u16(&sh, cipher);
+        sh.push(0);  // compression = null
+
+        // supported_versions (0x002b) = 0x0304
+        [6]u8 sv = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
+        sh_exts.append(&sv[0], 6);
+        // key_share (0x0033)
+        tls_push_u16(&sh_exts, 0x0033);
+        tls_push_u16(&sh_exts, (4 + eph_pub_len) as u16);
+        tls_push_u16(&sh_exts, chosen_grp);
+        tls_push_u16(&sh_exts, eph_pub_len as u16);
+        sh_exts.append(&eph_pub[0], eph_pub_len);
+
+        tls_push_u16(&sh, sh_exts.len() as u16);
+        sh.append(sh_exts.data(), sh_exts.len());
+        store_be24(&sh.data()[1], (sh.len() - 4) as u32);
+        transcript.update(sh.data(), sh.len());
+
+        // Queue plaintext ServerHello record
+        [5]u8 rec_hdr = [TLS_REC_HANDSHAKE, 0x03, 0x03, (sh.len() >> 8) as u8, sh.len() as u8];
+        net_out.append(&rec_hdr[0], 5);
+        net_out.append(sh.data(), sh.len());
+
+        // Middlebox compatibility CCS only when client sent non-empty legacy_session_id
+        if sid_len > 0 {
+            [6]u8 ccs = [TLS_REC_CCS, 0x03, 0x03, 0x00, 0x01, 0x01];
+            net_out.append(&ccs[0], 6);
+        }
+
+        // Derive handshake secrets & keys
+        [32]u8 ch_sh_hash, early, hs_sec, s_hs;
+        defer {
+            wipe_bytes(&early[0], sizeof(early));
+            wipe_bytes(&hs_sec[0], sizeof(hs_sec));
+            wipe_bytes(&s_hs[0], sizeof(s_hs));
+        }
+        Sha256 snap1 = transcript;
+        snap1.finish(&ch_sh_hash[0]);
+        tls13_early_secret(&early[0]);
+        tls13_handshake_secrets(&early[0], &shared[0], &ch_sh_hash[0], &hs_sec[0], &c_hs_sec[0],
+            &s_hs[0]);
+        tls13_derive_traffic_keys_cipher(cipher, &c_hs_sec[0], &c_key[0], &c_iv[0]);
+        tls13_derive_traffic_keys_cipher(cipher, &s_hs[0], &s_key[0], &s_iv[0]);
+        r_seq = 0;
+        w_seq = 0;
+
+        // Build encrypted server handshake flight: EE || Certificate || CertificateVerify || Finished
+        Vec<u8> flight;
+
+        // 2. EncryptedExtensions (type 8)
+        Vec<u8> ee, ee_exts;
+        if want_alpn_http11 {
+            tls_push_u16(&ee_exts, 0x0010);
+            tls_push_u16(&ee_exts, 11);
+            tls_push_u16(&ee_exts, 9);
+            ee_exts.push(8);
+            ee_exts.append("http/1.1", 8);
+        }
+        [4]u8 ee_hdr = [8, 0, 0, 0];
+        ee.append(&ee_hdr[0], 4);
+        tls_push_u16(&ee, ee_exts.len() as u16);
+        if (ee_exts.len() > 0)
+            ee.append(ee_exts.data(), ee_exts.len());
+        store_be24(&ee.data()[1], (ee.len() - 4) as u32);
+        transcript.update(ee.data(), ee.len());
+        flight.append(ee.data(), ee.len());
+
+        // 3. Certificate (type 11)
+        Vec<u8> cert_entries, cert_msg;
+        for (isize i = 0; i < ctx.cert_offs.len(); i += 1) {
+            isize clen = ctx.cert_lens.data()[i];
+            *u8 cptr = &ctx.cert_blob.data()[ctx.cert_offs.data()[i]];
+            [3]u8 l24;
+            store_be24(&l24[0], clen as u32);
+            cert_entries.append(&l24[0], 3);
+            cert_entries.append(cptr, clen);
+            tls_push_u16(&cert_entries, 0);  // empty entry extensions
+        }
+        [4]u8 c_hdr = [11, 0, 0, 0];
+        cert_msg.append(&c_hdr[0], 4);
+        cert_msg.push(0);  // empty certificate_request_context
+        [3]u8 cl24;
+        store_be24(&cl24[0], cert_entries.len() as u32);
+        cert_msg.append(&cl24[0], 3);
+        cert_msg.append(cert_entries.data(), cert_entries.len());
+        store_be24(&cert_msg.data()[1], (cert_msg.len() - 4) as u32);
+        transcript.update(cert_msg.data(), cert_msg.len());
+        flight.append(cert_msg.data(), cert_msg.len());
+
+        // 4. CertificateVerify (type 15)
+        [32]u8 cv_hash;
+        Sha256 snap2 = transcript;
+        snap2.finish(&cv_hash[0]);
+
+        [130]u8 cv_content;
+        mem_set(&cv_content[0], 0x20, 64);
+        mem_copy(&cv_content[64], "TLS 1.3, server CertificateVerify", 33);
+        cv_content[97] = 0;
+        mem_copy(&cv_content[98], &cv_hash[0], 32);
+
+        Vec<u8> sig_bytes;
+        if ctx.key_kind == TLS_KEY_ED25519 {
+            [64]u8 esig;
+            ed25519_sign(&esig[0], &cv_content[0], 130, &ctx.priv_key[0], &ctx.pub_key[0]);
+            sig_bytes.append(&esig[0], 64);
+        } else {
+            [32]u8 dig, r, s;
+            sha256(&cv_content[0], 130, &dig[0]);
+            if !p256_ecdsa_sign_sha256(&ctx.priv_key[0], &dig[0], &r[0], &s[0]) {
+                fail_alert(80);
+                return false;
+            }
+            der_encode_ecdsa_sig(&r[0], &s[0], &sig_bytes);
+        }
+
+        Vec<u8> cv_msg;
+        [4]u8 cv_hdr = [15, 0, 0, 0];
+        cv_msg.append(&cv_hdr[0], 4);
+        tls_push_u16(&cv_msg, my_sig);
+        tls_push_u16(&cv_msg, sig_bytes.len() as u16);
+        cv_msg.append(sig_bytes.data(), sig_bytes.len());
+        store_be24(&cv_msg.data()[1], (cv_msg.len() - 4) as u32);
+        transcript.update(cv_msg.data(), cv_msg.len());
+        flight.append(cv_msg.data(), cv_msg.len());
+
+        // 5. Server Finished (type 20)
+        [32]u8 fin_thash, fin_key, verify_data;
+        defer wipe_bytes(&fin_key[0], sizeof(fin_key));
+        Sha256 snap3 = transcript;
+        snap3.finish(&fin_thash[0]);
+        [1]u8 empty;
+        hkdf_expand_label_sha256(&s_hs[0], "finished", 8, &empty[0], 0, &fin_key[0], 32);
+        hmac_sha256(&fin_key[0], 32, &fin_thash[0], 32, &verify_data[0]);
+
+        [36]u8 fin_msg;
+        fin_msg[0] = 20;
+        store_be24(&fin_msg[1], 32);
+        mem_copy(&fin_msg[4], &verify_data[0], 32);
+        transcript.update(&fin_msg[0], 36);
+        flight.append(&fin_msg[0], 36);
+
+        // Encrypt & queue server handshake flight
+        if !seal_and_queue(TLS_REC_HANDSHAKE, flight.data(), flight.len()) {
+            fail_alert(80);
+            return false;
+        }
+
+        // Snapshot transcript through server Finished & derive application traffic keys
+        Sha256 snap4 = transcript;
+        snap4.finish(&sf_hash[0]);
+        tls13_app_secrets(&hs_sec[0], &sf_hash[0], &c_app_sec[0], &s_app_sec[0]);
+
+        // Server switches to application write keys immediately; client read keys switch after client Finished
+        tls13_derive_traffic_keys_cipher(cipher, &s_app_sec[0], &s_key[0], &s_iv[0]);
+        w_seq = 0;
+        state = TLS_S_CLIENT_FIN;
+        true
+    }
+
+    private fn bool handle_client_fin(*u8 msg, isize mlen) {
+        if mlen != 36 || msg[0] != 20 || load_be24(&msg[1]) != 32 {
+            fail_alert(10);  // unexpected_message
+            return false;
+        }
+        [32]u8 cfin_key, expected;
+        defer wipe_bytes(&cfin_key[0], sizeof(cfin_key));
+        [1]u8 empty;
+        hkdf_expand_label_sha256(&c_hs_sec[0], "finished", 8, &empty[0], 0, &cfin_key[0], 32);
+        hmac_sha256(&cfin_key[0], 32, &sf_hash[0], 32, &expected[0]);
+        if !ct_eq(&msg[4], &expected[0], 32) {
+            fail_alert(51);  // decrypt_error
+            return false;
+        }
+        tls13_derive_traffic_keys_cipher(cipher, &c_app_sec[0], &c_key[0], &c_iv[0]);
+        r_seq = 0;
+        state = TLS_S_OPEN;
+        true
+    }
+
+    private fn bool handle_post_handshake(*u8 data, isize len) {
+        hs_in.append(data, len);
+        while hs_in.n >= 4 {
+            u8 htype = hs_in.p[0];
+            isize hlen = load_be24(&hs_in.p[1]) as isize;
+            if hlen > TLS_MAX_HANDSHAKE {
+                fail_alert(50);
+                return false;
+            }
+            if (hs_in.n < 4 + hlen)
+                break;
+            if htype == 24 && hlen == 1 {
+                // KeyUpdate (RFC 8446 Section 4.6.3)
+                u8 req = hs_in.p[4];
+                if req > 1 {
+                    fail_alert(47);
+                    return false;
+                }
+                [32]u8 next_c;
+                [1]u8 empty;
+                hkdf_expand_label_sha256(&c_app_sec[0], "traffic upd", 11, &empty[0], 0, &next_c[0],
+                    32);
+                mem_copy(&c_app_sec[0], &next_c[0], 32);
+                wipe_bytes(&next_c[0], 32);
+                tls13_derive_traffic_keys_cipher(cipher, &c_app_sec[0], &c_key[0], &c_iv[0]);
+                r_seq = 0;
+                if req == 1 {
+                    [5]u8 ku = [24, 0, 0, 1, 0];
+                    if !seal_and_queue(TLS_REC_HANDSHAKE, &ku[0], 5) {
+                        fail_alert(80);
+                        return false;
+                    }
+                    [32]u8 next_s;
+                    hkdf_expand_label_sha256(&s_app_sec[0], "traffic upd", 11, &empty[0], 0,
+                        &next_s[0], 32);
+                    mem_copy(&s_app_sec[0], &next_s[0], 32);
+                    wipe_bytes(&next_s[0], 32);
+                    tls13_derive_traffic_keys_cipher(cipher, &s_app_sec[0], &s_key[0], &s_iv[0]);
+                    w_seq = 0;
+                }
+            }
+            hs_in.consume(4 + hlen);
+        }
+        true
+    }
+
+    // Feed encrypted bytes read from the TCP socket; advances handshake and decrypts app data.
+    fn bool feed_net(*u8 data, isize len) {
+        if (state == TLS_S_ERROR || state == TLS_S_CLOSED)
+            return false;
+        if (len > 0)
+            net_in.append(data, len);
+
+        [TLS_MAX_REC_IN]u8 pt;
+        while net_in.n >= 5 && state != TLS_S_ERROR && state != TLS_S_CLOSED {
+            u8 rtype = net_in.p[0];
+            isize rlen = load_be16(&net_in.p[3]) as isize;
+            if rlen > TLS_MAX_REC_IN {
+                fail_alert(22);  // record_overflow
+                return false;
+            }
+            if (net_in.n < 5 + rlen)
+                break;
+
+            if state == TLS_S_CLIENT_HELLO {
+                if rtype == TLS_REC_CCS && rlen == 1 && net_in.p[5] == 1 {
+                    net_in.consume(6);
+                    continue;
+                }
+                if rtype != TLS_REC_HANDSHAKE {
+                    fail_alert(10);
+                    return false;
+                }
+                hs_in.append(&net_in.p[5], rlen);
+                net_in.consume(5 + rlen);
+                if hs_in.n > TLS_MAX_HANDSHAKE {
+                    fail_alert(50);
+                    return false;
+                }
+                if hs_in.n >= 4 {
+                    if hs_in.p[0] != 1 {
+                        fail_alert(10);
+                        return false;
+                    }
+                    isize ch_len = 4 + load_be24(&hs_in.p[1]) as isize;
+                    if ch_len > TLS_MAX_HANDSHAKE {
+                        fail_alert(50);
+                        return false;
+                    }
+                    if hs_in.n >= ch_len {
+                        Vec<u8> ch_copy;
+                        ch_copy.append(hs_in.p, ch_len);
+                        hs_in.consume(ch_len);
+                        if (!handle_client_hello(ch_copy.data(), ch_copy.len()))
+                            return false;
+                    }
+                }
+                continue;
+            }
+
+            // State TLS_S_CLIENT_FIN or TLS_S_OPEN: ignore legacy CCS records
+            if rtype == TLS_REC_CCS {
+                if rlen != 1 || net_in.p[5] != 1 {
+                    fail_alert(10);
+                    return false;
+                }
+                net_in.consume(6);
+                continue;
+            }
+            if rtype == TLS_REC_ALERT {
+                state = TLS_S_CLOSED;
+                net_in.consume(5 + rlen);
+                return true;
+            }
+            if rtype != TLS_REC_APPDATA {
+                fail_alert(10);
+                return false;
+            }
+
+            u8 inner_type = 0;
+            isize pt_len = tls13_open_record_cipher(cipher, &c_key[0], &c_iv[0], r_seq, net_in.p,
+                5 + rlen, &pt[0], &inner_type);
+            net_in.consume(5 + rlen);
+            if pt_len < 0 {
+                fail_alert(20);  // bad_record_mac
+                return false;
+            }
+            r_seq += 1;
+
+            if inner_type == TLS_REC_ALERT {
+                if (pt_len >= 2 && pt[0] == 1 && pt[1] == 0)
+                    peer_eof = true;
+                state = TLS_S_CLOSED;
+                return true;
+            }
+            if state == TLS_S_CLIENT_FIN {
+                if inner_type != TLS_REC_HANDSHAKE {
+                    fail_alert(10);
+                    return false;
+                }
+                hs_in.append(&pt[0], pt_len);
+                if hs_in.n >= 4 {
+                    isize flen = 4 + load_be24(&hs_in.p[1]) as isize;
+                    if flen > TLS_MAX_HANDSHAKE {
+                        fail_alert(50);
+                        return false;
+                    }
+                    if hs_in.n >= flen {
+                        Vec<u8> fin_copy;
+                        fin_copy.append(hs_in.p, flen);
+                        hs_in.consume(flen);
+                        if (!handle_client_fin(fin_copy.data(), fin_copy.len()))
+                            return false;
+                        // Any leftover bytes in hs_in after Finished are unexpected in hs flight
+                        if hs_in.n > 0 {
+                            fail_alert(10);
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                // TLS_S_OPEN
+                if inner_type == TLS_REC_APPDATA {
+                    if (pt_len > 0)
+                        app_in.append(&pt[0], pt_len);
+                } else if inner_type == TLS_REC_HANDSHAKE {
+                    if (!handle_post_handshake(&pt[0], pt_len))
+                        return false;
+                } else {
+                    fail_alert(10);
+                    return false;
+                }
+            }
+        }
+        state != TLS_S_ERROR
+    }
+}

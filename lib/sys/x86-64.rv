@@ -7,6 +7,7 @@ import statfs;
 
 pub const i64 NR_READ = 0;
 pub const i64 NR_WRITE = 1;
+pub const i64 NR_SENDFILE = 40;
 pub const i64 NR_CLOSE = 3;
 pub const i64 NR_LSEEK = 8;
 pub const i64 NR_MMAP = 9;

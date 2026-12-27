@@ -1,0 +1,280 @@
+// rivr - std.evloop: asynchronous event loop over Linux io_uring with poll() fallback
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std.errno;
+import std.io;
+import std.uring;
+import std.vector;
+
+pub const u16 EV_READ = 1;
+pub const u16 EV_WRITE = 2;
+pub const u16 EV_HUP = 4;
+pub const u16 EV_ERR = 8;
+
+pub struct EvReady {
+    i64 fd;
+    u64 tag;
+    u16 events;
+}
+
+struct EvWatch {
+    i64 fd;
+    u64 tag;
+    u32 gen;
+    u16 want;
+    bool armed;
+}
+
+const u64 EV_TAG_INTERNAL = 0;
+const u64 EV_TAG_TIMEOUT_BASE = 0x8000000000000000;
+
+fn u32 ev_to_poll_u32(u16 ev) {
+    u32 m = 0;
+    if ((ev & EV_READ) != 0)
+        m |= POLLIN as u32;
+    if ((ev & EV_WRITE) != 0)
+        m |= POLLOUT as u32;
+    m
+}
+
+fn u16 poll_to_ev(i32 rev) {
+    u16 out = 0;
+    if ((rev & POLLIN as i32) != 0)
+        out |= EV_READ;
+    if ((rev & POLLOUT as i32) != 0)
+        out |= EV_WRITE;
+    if ((rev & POLLHUP as i32) != 0)
+        out |= EV_HUP;
+    if ((rev & (POLLERR | POLLNVAL) as i32) != 0)
+        out |= EV_ERR;
+    out
+}
+
+fn u64 make_ud(u32 gen, isize slot) return ((gen as u64) << 32) | ((slot + 1) as u64);
+
+// Persistent O(ready) event loop backed by Linux io_uring (IORING_OP_POLL_ADD),
+// transparently falling back to poll() when io_uring_setup is unavailable.
+pub struct EventLoop {
+    Ring ring;
+    bool use_uring;
+    Vec<EvWatch> watches;
+    Vec<PollFd> pfds;
+    Vec<isize> pslots;
+    Timespec timeout_ts;
+    u64 timeout_seq;
+    bool timeout_armed;
+
+    EventLoop(bool prefer_async = true) {
+        use_uring = false;
+        timeout_seq = 0;
+        timeout_armed = false;
+        if (prefer_async && ring.init(256))
+            use_uring = true;
+    }
+
+    fn bool is_async() return use_uring;
+
+    fn *u8 backend_name() return if (use_uring) "io_uring" else "poll";
+
+    private fn isize find_slot(i64 fd) {
+        for (isize i = 0; i < watches.len(); i += 1)
+            if (watches.data()[i].fd == fd)
+                return i;
+        -1
+    }
+
+    private fn queue_poll_remove(u64 target_ud) {
+        if (!use_uring)
+            return;
+        if ring.prep_poll_remove(target_ud, EV_TAG_INTERNAL) == null {
+            ring.submit();
+            ring.prep_poll_remove(target_ud, EV_TAG_INTERNAL);
+        }
+    }
+
+    private fn queue_poll_add(isize idx) {
+        *EvWatch w = &watches.data()[idx];
+        u32 mask = ev_to_poll_u32(w.want);
+        u64 ud = make_ud(w.gen, idx);
+        if ring.prep_poll_add(w.fd, mask, ud) == null {
+            ring.submit();
+            if (ring.prep_poll_add(w.fd, mask, ud) == null)
+                return;
+        }
+        w.armed = true;
+    }
+
+    fn bool add(i64 fd, u16 events, u64 tag) {
+        if (fd < 0)
+            return false;
+        isize idx = find_slot(fd);
+        if (idx >= 0)
+            return mod(fd, events, tag);
+        isize free_idx = -1;
+        for (isize i = 0; i < watches.len(); i += 1) {
+            if watches.data()[i].fd < 0 {
+                free_idx = i;
+                break;
+            }
+        }
+        if free_idx >= 0 {
+            *EvWatch w = &watches.data()[free_idx];
+            w.fd = fd;
+            w.tag = tag;
+            w.gen += 1;
+            if (w.gen == 0 || (w.gen & 0x80000000) != 0)
+                w.gen = 1;
+            w.want = events;
+            w.armed = false;
+        } else {
+            EvWatch w = { .fd = fd, .tag = tag, .gen = 1, .want = events, .armed = false };
+            watches.push(w);
+        }
+        true
+    }
+
+    fn bool mod(i64 fd, u16 events, u64 tag) {
+        isize idx = find_slot(fd);
+        if (idx < 0)
+            return add(fd, events, tag);
+        *EvWatch w = &watches.data()[idx];
+        if (w.want == events && w.tag == tag)
+            return true;
+        if use_uring && w.armed {
+            queue_poll_remove(make_ud(w.gen, idx));
+            w.armed = false;
+        }
+        w.gen += 1;
+        if (w.gen == 0 || (w.gen & 0x80000000) != 0)
+            w.gen = 1;
+        w.want = events;
+        w.tag = tag;
+        true
+    }
+
+    fn del(i64 fd) {
+        isize idx = find_slot(fd);
+        if (idx < 0)
+            return;
+        *EvWatch w = &watches.data()[idx];
+        if use_uring && w.armed {
+            queue_poll_remove(make_ud(w.gen, idx));
+            w.armed = false;
+        }
+        w.fd = -1;
+        w.want = 0;
+        w.gen += 1;
+        if (w.gen == 0 || (w.gen & 0x80000000) != 0)
+            w.gen = 1;
+    }
+
+    private fn i64 wait_poll(*EvReady out, isize max_out, i64 timeout_ms) {
+        pfds.clear();
+        pslots.clear();
+        for (isize i = 0; i < watches.len(); i += 1) {
+            *EvWatch w = &watches.data()[i];
+            if (w.fd < 0 || w.want == 0)
+                continue;
+            PollFd p = { .fd = w.fd as i32, .events = ev_to_poll_u32(w.want) as i16 };
+            pfds.push(p);
+            pslots.push(i);
+        }
+        i64 nr = poll(pfds.data(), pfds.len(), timeout_ms);
+        if (nr <= 0)
+            return nr;
+        isize n = 0;
+        for (isize i = 0; i < pfds.len() && n < max_out; i += 1) {
+            i16 rev = pfds.data()[i].revents;
+            if (rev == 0)
+                continue;
+            *EvWatch w = &watches.data()[pslots.data()[i]];
+            out[n].fd = w.fd;
+            out[n].tag = w.tag;
+            out[n].events = poll_to_ev(rev as i32);
+            n += 1;
+        }
+        n as i64
+    }
+
+    private fn i64 wait_uring(*EvReady out, isize max_out, i64 timeout_ms) {
+        for (isize i = 0; i < watches.len(); i += 1) {
+            *EvWatch w = &watches.data()[i];
+            if (w.fd >= 0 && w.want != 0 && !w.armed)
+                queue_poll_add(i);
+        }
+
+        // Cancel any lingering timeout from a previous wait
+        if timeout_armed {
+            u64 old_tag = EV_TAG_TIMEOUT_BASE | timeout_seq;
+            if ring.prep_timeout_remove(old_tag, EV_TAG_INTERNAL) == null {
+                ring.submit();
+                ring.prep_timeout_remove(old_tag, EV_TAG_INTERNAL);
+            }
+            timeout_armed = false;
+        }
+
+        bool want_timeout = timeout_ms >= 0;
+        if want_timeout && ring.cq_ready() == 0 {
+            timeout_seq += 1;
+            timeout_ts.sec = timeout_ms / 1000;
+            timeout_ts.nsec = (timeout_ms % 1000) * 1000000;
+            u64 ttag = EV_TAG_TIMEOUT_BASE | timeout_seq;
+            if ring.prep_timeout(&timeout_ts, 1, ttag) == null {
+                ring.submit();
+                ring.prep_timeout(&timeout_ts, 1, ttag);
+            }
+            timeout_armed = true;
+        }
+
+        isize n = 0;
+        while n == 0 {
+            u32 wait_nr = if (ring.cq_ready() > 0) 0 else 1;
+            if ring.pending() > 0 || wait_nr > 0 {
+                i64 r = ring.submit_and_wait(wait_nr);
+                if (r < 0)
+                    return r;
+            }
+            IoUringCqe cqe;
+            bool timed_out = false;
+            while n < max_out && ring.peek_cqe(&cqe) {
+                u64 ud = cqe.user_data;
+                if (ud == EV_TAG_INTERNAL)
+                    continue;
+                if (ud & EV_TAG_TIMEOUT_BASE) != 0 {
+                    if ud == (EV_TAG_TIMEOUT_BASE | timeout_seq) {
+                        timeout_armed = false;
+                        timed_out = true;
+                    }
+                    continue;
+                }
+                u32 gen = (ud >> 32) as u32;
+                isize idx = ((ud & 0xffffffff) as isize) - 1;
+                if (idx < 0 || idx >= watches.len())
+                    continue;
+                *EvWatch w = &watches.data()[idx];
+                if (w.fd < 0 || w.gen != gen)
+                    continue;
+                w.armed = false;
+                u16 ev = if (cqe.res < 0) EV_ERR else poll_to_ev(cqe.res);
+                if (ev == 0)
+                    continue;
+                out[n].fd = w.fd;
+                out[n].tag = w.tag;
+                out[n].events = ev;
+                n += 1;
+            }
+            if (n > 0 || timed_out || timeout_ms == 0)
+                break;
+        }
+        n as i64
+    }
+
+    fn i64 wait(*EvReady out, isize max_out, i64 timeout_ms) {
+        if (max_out <= 0)
+            return 0;
+        if (use_uring)
+            return wait_uring(out, max_out, timeout_ms);
+        wait_poll(out, max_out, timeout_ms)
+    }
+}

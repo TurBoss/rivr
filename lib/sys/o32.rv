@@ -7,6 +7,7 @@ import mipsflags;
 pub const i64 NR_EXIT = 4001;
 pub const i64 NR_READ = 4003;
 pub const i64 NR_WRITE = 4004;
+pub const i64 NR_SENDFILE = 4207;
 pub const i64 NR_CLOSE = 4006;
 pub const i64 NR_EXECVE = 4011;
 pub const i64 NR_CHDIR = 4012;

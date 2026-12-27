@@ -8,6 +8,7 @@ import statfs;
 pub const i64 NR_EXIT = 1025;
 pub const i64 NR_READ = 1026;
 pub const i64 NR_WRITE = 1027;
+pub const i64 NR_SENDFILE = 1187;
 pub const i64 NR_CLOSE = 1029;
 pub const i64 NR_EXECVE = 1033;
 pub const i64 NR_CHDIR = 1034;

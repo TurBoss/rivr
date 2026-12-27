@@ -34,6 +34,8 @@ pub fn i64 read_full(i64 fd, *u8 buf, isize n) {
 }
 
 pub fn i64 write(i64 fd, *u8 p, i64 n) return krnl_write(fd, p, n);
+pub fn i64 sendfile(i64 out_fd, i64 in_fd, *i64 offset, i64 count) return krnl_sendfile(out_fd,
+    in_fd, offset, count);
 pub fn i64 readfile(*u8 path, *u8 p, i64 n) return krnl_readfile(path, p, n);
 pub fn i64 writefile(*u8 path, *u8 p, i64 n, i64 mode = 0o666) return krnl_writefile(path, p, n);
 

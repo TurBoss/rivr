@@ -33,6 +33,7 @@ pub const i64 NR_PIPE2 = 59;
 pub const i64 NR_GETDENTS64 = 61;
 pub const i64 NR_READ = 63;
 pub const i64 NR_WRITE = 64;
+pub const i64 NR_SENDFILE = 71;
 pub const i64 NR_READLINKAT = 78;
 pub const i64 NR_SYNC = 81;
 pub const i64 NR_EXIT = 93;
